@@ -1018,6 +1018,21 @@ impl MediaHelpersManager {
             {
                 live_cb.store(true, Ordering::Relaxed);
             }
+            if lower.contains("[merger]")
+                || lower.contains("[extractaudio]")
+                || lower.contains("[fixup")
+            {
+                let is_live = live_cb.load(Ordering::Relaxed);
+                if let Some(ref cb) = on_update {
+                    cb(HelperDownloadUpdate {
+                        total_bytes: None,
+                        downloaded_bytes: None,
+                        speed_bps: Some(0.0),
+                        is_live,
+                        status_text: "Merging formats...".to_string(),
+                    });
+                }
+            }
             if let Some(caps) = ytdlp_dest_rx().captures(trimmed)
                 && let Some(raw_path) = caps.get(1)
             {

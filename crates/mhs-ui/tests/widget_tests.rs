@@ -6,7 +6,10 @@ use mhs_core::models::{DownloadStatus, SegmentChunk};
 use mhs_storage::ThemeRegistry;
 use mhs_ui::widgets::layout::any_hitboxes_overlap;
 use mhs_ui::widgets::ribbon::{RibbonActionId, RibbonBar, RibbonHit};
-use mhs_ui::widgets::segment_map::{PieceState, SegmentMapBar, TORRENT_BITMAP_BUCKETS};
+use mhs_ui::widgets::segment_map::{
+    PieceState, SegmentMapBar, SegmentVisualState, TORRENT_BITMAP_BUCKETS,
+    classify_http_segment_state,
+};
 use mhs_ui::widgets::sidebar::{SidebarFilterId, SidebarHit, TransfersSidebar};
 use mhs_ui::widgets::sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
 use mhs_ui::widgets::tabs::{TabItem, TabNavKey, TabStrip};
@@ -126,6 +129,7 @@ fn make_row(idx: usize) -> DownloadRowView {
             0
         },
         segments: Vec::new(),
+        torrent_pieces: Vec::new(),
     }
 }
 
@@ -404,16 +408,16 @@ fn segment_map_128_http_and_512_torrent_bounds_and_non_overlap() {
                     _ => 0,
                 };
                 SegmentChunk {
-                    segment_index: i as i32,
+                    segment_index: (i + 1) as i32,
                     start_byte: start,
                     end_byte: end,
                     downloaded_bytes: downloaded,
                     segment_state: if downloaded == span {
-                        "Completed".to_string()
+                        "Completed.".to_string()
                     } else if downloaded > 0 {
-                        "Active".to_string()
+                        "Receiving data...".to_string()
                     } else {
-                        "Idle".to_string()
+                        "Paused".to_string()
                     },
                     ..Default::default()
                 }
@@ -445,7 +449,107 @@ fn segment_map_128_http_and_512_torrent_bounds_and_non_overlap() {
         let mut draw_list = DrawList::new();
         bar.build_http_draw_list(bounds, total, &segments, &palette, &mut draw_list);
         assert!(!draw_list.commands().is_empty());
+        assert!(draw_list.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::FillRoundedRect { color, .. } if color.token == ColorToken::ProgressBarTrack
+        )));
+        assert!(draw_list.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::StrokeRoundedRect { color, .. } if color.token == ColorToken::ProgressBarBorder
+        )));
+        let marker_count = draw_list
+            .commands()
+            .iter()
+            .filter(|c| matches!(
+                c,
+                DrawCommand::DrawLine { stroke_width, color, .. }
+                    if (*stroke_width - 1.5).abs() < 0.01 && color.token == ColorToken::SegmentMapMarker
+            ))
+            .count();
+        assert_eq!(marker_count, seg_count);
     }
+
+    // Verify classify_http_segment_state handles SegmentTable & FtpDownloader real labels
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Completed.".to_string(),
+                ..Default::default()
+            },
+            1.0
+        ),
+        SegmentVisualState::Completed
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Done".to_string(),
+                ..Default::default()
+            },
+            0.0
+        ),
+        SegmentVisualState::Completed
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Receiving data...".to_string(),
+                ..Default::default()
+            },
+            0.25
+        ),
+        SegmentVisualState::Active
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "FTP Receiving...".to_string(),
+                ..Default::default()
+            },
+            0.0
+        ),
+        SegmentVisualState::Active
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Connecting...".to_string(),
+                ..Default::default()
+            },
+            0.0
+        ),
+        SegmentVisualState::Active
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Paused".to_string(),
+                ..Default::default()
+            },
+            0.4
+        ),
+        SegmentVisualState::Paused
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Disconnect.".to_string(),
+                ..Default::default()
+            },
+            0.1
+        ),
+        SegmentVisualState::Error
+    );
+    assert_eq!(
+        classify_http_segment_state(
+            &SegmentChunk {
+                segment_state: "Error".to_string(),
+                ..Default::default()
+            },
+            0.0
+        ),
+        SegmentVisualState::Error
+    );
 
     // 512-bucket BitTorrent piece bitmap (across <512, ==512, and >512 pieces)
     for piece_count in [64usize, 512, 2048] {
@@ -921,22 +1025,28 @@ fn render_draw_list_live_d2d_warp_and_uia_provider() {
     let seg_bar = SegmentMapBar::new();
     let segs = vec![
         SegmentChunk {
-            segment_index: 0,
+            segment_index: 1,
             start_byte: 0,
             end_byte: 499_999,
             downloaded_bytes: 500_000,
-            segment_state: "Completed".to_string(),
+            segment_state: "Completed.".to_string(),
             ..Default::default()
         },
         SegmentChunk {
-            segment_index: 1,
+            segment_index: 2,
             start_byte: 500_000,
             end_byte: 999_999,
             downloaded_bytes: 250_000,
-            segment_state: "Active".to_string(),
+            segment_state: "Receiving data...".to_string(),
             ..Default::default()
         },
     ];
+    draw_list.fill_rounded_rect_horizontal_gradient(
+        RectF::new(736.0, 524.0, 320.0, 22.0),
+        3.0,
+        ColorToken::ProgressBarGradStart,
+        ColorToken::ProgressBarGradEnd,
+    );
     seg_bar.build_http_draw_list(
         RectF::new(736.0, 560.0, 520.0, 24.0),
         1_000_000,

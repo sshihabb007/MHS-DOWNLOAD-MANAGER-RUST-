@@ -11,7 +11,9 @@ use mhs_core::models::{
 };
 use mhs_core::secret::SecretString;
 use mhs_storage::ThemeRegistry;
-use mhs_ui::widgets::{DrawList, GridKeyModifiers, MemoryClipboard, PieceState, SpeedUnit};
+use mhs_ui::widgets::{
+    DrawCommand, DrawList, GridKeyModifiers, MemoryClipboard, PieceState, SpeedUnit,
+};
 use mhs_ui::windows::{
     AboutDialog, AddBrowserModal, AddDownloadDialog, AddDownloadMode, AutoUpdaterDialog,
     AutoUpdaterStage, BatchDownloadDialog, BrowserIntegrationModal, CategoryEditorModal,
@@ -122,22 +124,23 @@ fn sample_row(id: &str, status: DownloadStatus, is_torrent: bool) -> DownloadRow
         },
         segments: vec![
             SegmentChunk {
-                segment_index: 0,
+                segment_index: 1,
                 start_byte: 0,
                 end_byte: 5_242_879,
                 downloaded_bytes: 5_242_880,
-                segment_state: "completed".to_string(),
+                segment_state: "Completed.".to_string(),
                 ..Default::default()
             },
             SegmentChunk {
-                segment_index: 1,
+                segment_index: 2,
                 start_byte: 5_242_880,
                 end_byte: 10_485_759,
                 downloaded_bytes: 1_048_576,
-                segment_state: "downloading".to_string(),
+                segment_state: "Receiving data...".to_string(),
                 ..Default::default()
             },
         ],
+        torrent_pieces: Vec::new(),
     }
 }
 
@@ -538,6 +541,16 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
     let mut prog = ProgressDialog::new(&tor_row, SpeedUnit::MegaBytesPerSec);
     assert_eq!(prog.tabs.tabs().len(), 6, "torrent row exposes 3+3=6 tabs");
     prog.update_from_row(&tor_row, Some(&[PieceState::Completed, PieceState::Active]));
+    dl.clear();
+    prog.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::FillRoundedRectHorizontalGradient { .. }))
+    );
+    assert!(dl.contains_text("50.0%"));
+    assert!(dl.contains_text("Yes (SHA-1 Verified)"));
+    assert!(dl.contains_text("Start positions and download progress by connections"));
     assert_eq!(prog.toggle_speed_unit(), SpeedUnit::MegaBitsPerSec);
     assert!(prog.set_item_speed_limit_kbps(0).is_err());
     assert!(prog.set_item_speed_limit_kbps(512).is_ok());
@@ -2222,6 +2235,7 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
             assert_eq!(boxed.user_agent.as_deref(), Some("Chrome/130"));
             assert_eq!(boxed.post_body.as_deref(), Some("track=1"));
             assert_eq!(boxed.tab_id, 19);
+            assert_eq!(boxed.resume_supported, Some(true));
         }
         other => panic!("expected AddDownload, got {other:?}"),
     }
@@ -2282,14 +2296,196 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
         .unwrap();
     assert!(dl.contains_text("Browse..."));
 
-    // 3. ProgressDialog::new_standalone (596x474 expanded <-> 596x318 collapsed, Pause on Cancel)
+    // 3. ProgressDialog::new_standalone (596x474 expanded <-> 596x318 collapsed, Pause on Cancel, dual bars & connections table)
     let mut row = sample_row("prog-1", DownloadStatus::Downloading, false);
     row.is_ytdlp = true;
     row.percent = 42.5;
+    row.server_ip = "203.0.113.42".to_string();
+    row.server_country_code = "IN".to_string();
+    row.status_text = "Downloading audio (50%)...".to_string();
     let mut prog = ProgressDialog::new_standalone(&row, SpeedUnit::MegaBytesPerSec);
     assert!(prog.standalone);
+    assert_eq!(prog.server_ip, "203.0.113.42");
+    assert_eq!(prog.server_country_code, "IN");
     assert_eq!(prog.window_title(), "42.5% \u{2014} prog-1.zip");
     assert_eq!(prog.target_window_size_dip(), (596.0, 474.0));
+
+    // Expanded (596x474): verify BOTH Overall gradient bar + SegmentMapBar + 1-based Connections Table + colored Resume capability
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRoundedRectHorizontalGradient { start, end, .. }
+            if start.token == mhs_ui::ColorToken::ProgressBarGradStart
+                && end.token == mhs_ui::ColorToken::ProgressBarGradEnd
+    )));
+    assert!(dl.contains_text("42.5%"));
+    assert!(dl.contains_text("Downloading audio (50%)..."));
+    assert!(dl.contains_text("Yes   \u{2022}   Server: [IN] 203.0.113.42"));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::DrawText { color, .. } if color.token == mhs_ui::ColorToken::AccentGreen
+    )));
+    assert!(dl.contains_text("Start positions and download progress by connections"));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRect { color, .. } if color.token == mhs_ui::ColorToken::SegmentMapFill
+    )));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::DrawLine { stroke_width, color, .. }
+            if (*stroke_width - 1.5).abs() < 0.01 && color.token == mhs_ui::ColorToken::SegmentMapMarker
+    )));
+    let texts = dl.collect_texts();
+    assert!(
+        texts.contains(&"1"),
+        "expected 1-based segment index '1', got {texts:?}"
+    );
+    assert!(
+        texts.contains(&"2"),
+        "expected 1-based segment index '2', got {texts:?}"
+    );
+    assert!(dl.contains_text("0 B - "));
+    assert!(dl.contains_text("Completed."));
+    assert!(dl.contains_text("Receiving data..."));
+
+    // Empty segments + legacy raw percentage status_text -> top Overall bar still renders AND semantic Status / Single stream active shown
+    let mut empty_seg_row = sample_row("prog-empty", DownloadStatus::Downloading, false);
+    empty_seg_row.segments.clear();
+    empty_seg_row.status_text = "99.6%".to_string();
+    empty_seg_row.percent = 99.6;
+    empty_seg_row.speed_bps = 0.0;
+    empty_seg_row.resume_supported = false;
+    empty_seg_row.server_ip.clear();
+    empty_seg_row.server_country_code.clear();
+    prog.update_from_row(&empty_seg_row, None);
+    assert_eq!(prog.toggle_speed_unit(), SpeedUnit::MegaBitsPerSec);
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::FillRoundedRectHorizontalGradient { .. }))
+    );
+    let empty_texts = dl.collect_texts();
+    assert_eq!(
+        empty_texts.iter().filter(|&&t| t == "99.6%").count(),
+        1,
+        "raw '99.6%' must appear ONLY on the overall progress bar, never on Status or Connections Table: {empty_texts:?}"
+    );
+    assert!(dl.contains_text("Downloading"));
+    assert!(dl.contains_text("Single stream active"));
+    assert!(dl.contains_text("0 bps"));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::DrawText { color, .. } if color.token == mhs_ui::ColorToken::AccentAmber
+    )));
+
+    // Server IP without country code omits [cc] cleanly
+    let mut no_cc_row = empty_seg_row.clone();
+    no_cc_row.resume_supported = true;
+    no_cc_row.server_ip = "198.51.100.77".to_string();
+    prog.update_from_row(&no_cc_row, None);
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Yes   \u{2022}   Server: 198.51.100.77"));
+
+    // Rebuilding rich status message & fallback
+    let mut rebuild_row = empty_seg_row.clone();
+    rebuild_row.status = DownloadStatus::Rebuilding;
+    rebuild_row.status_text = "Merging video + audio...".to_string();
+    prog.update_from_row(&rebuild_row, None);
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Merging video + audio..."));
+
+    rebuild_row.status_text = "99.6%".to_string();
+    prog.update_from_row(&rebuild_row, None);
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Merging / Finalizing..."));
+
+    // Live indeterminate stream (total_bytes <= 0, downloaded > 0, active) -> "Live" bar & "Stream" row
+    let mut live_row = empty_seg_row.clone();
+    live_row.total_bytes = -1;
+    live_row.downloaded_bytes = 524_288;
+    live_row.percent = 0.0;
+    live_row.status_text.clear();
+    live_row.segments = vec![SegmentChunk {
+        segment_index: 1,
+        start_byte: 0,
+        end_byte: -1,
+        downloaded_bytes: 524_288,
+        segment_state: "Receiving data...".to_string(),
+        ..Default::default()
+    }];
+    prog.update_from_row(&live_row, None);
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Live"));
+    assert!(dl.contains_text("Stream"));
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::FillRoundedRectHorizontalGradient { .. }))
+    );
+
+    // Torrent row: SHA-1 Verified resume readout + torrent_pieces sync from row
+    let mut tor_prog_row = sample_row("prog-tor", DownloadStatus::Downloading, true);
+    tor_prog_row.torrent_pieces = vec![2, 1, 0, 2];
+    prog.update_from_row(&tor_prog_row, None);
+    assert_eq!(
+        prog.torrent_pieces,
+        vec![
+            PieceState::Completed,
+            PieceState::Active,
+            PieceState::Missing,
+            PieceState::Completed
+        ]
+    );
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 474.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Yes (SHA-1 Verified)"));
+    assert!(dl.contains_text("Peers: 14"));
+    assert!(dl.contains_text("Ratio: 0.10"));
+
+    // Restore original row and test collapse to 596x318
+    prog.update_from_row(&row, None);
     assert!(!prog.toggle_details());
     assert_eq!(prog.target_window_size_dip(), (596.0, 318.0));
     assert!(matches!(
@@ -2306,6 +2502,11 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
     assert!(dl.contains_text("Download status"));
     assert!(dl.contains_text("Show details >>"));
     assert!(dl.contains_text("Stop & Save MP4"));
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::FillRoundedRectHorizontalGradient { .. }))
+    );
 
     // 4. CompletionPopupDialog::new_standalone (590x285 single / 490x260 batch)
     let mut done1 = sample_row("done-s", DownloadStatus::Completed, false);

@@ -234,7 +234,7 @@ impl HlsDownloader {
                     item,
                     false,
                     cancel.clone(),
-                    None,
+                    progress_cb.clone(),
                 )
                 .await?;
             total_seg_count = total_seg_count.saturating_add(audio_seg_count);
@@ -252,7 +252,23 @@ impl HlsDownloader {
 
             if is_fmp4 && aud_probe.container == ContainerKind::Mp4 {
                 item.set_status(DownloadStatus::Rebuilding, "Merging HLS video + audio...");
-                let mux_outcome = mux_media_auto(&video_part_path, &audio_part_path, &target_full)?;
+                if let Some(ref cb) = progress_cb {
+                    cb(TransferProgress {
+                        status: DownloadStatus::Rebuilding,
+                        status_text: "Merging HLS video + audio...".to_string(),
+                        resume_supported: Some(false),
+                        preserve_byte_totals: true,
+                        ..Default::default()
+                    });
+                }
+                let vid_clone = video_part_path.clone();
+                let aud_clone = audio_part_path.clone();
+                let tgt_clone = target_full.clone();
+                let mux_outcome = tokio::task::spawn_blocking(move || {
+                    mux_media_auto(&vid_clone, &aud_clone, &tgt_clone)
+                })
+                .await
+                .map_err(|e| MhsError::Internal(format!("HLS mux task panicked: {e}")))??;
                 target_full = mux_outcome.output_path;
                 if let Some(leaf) = target_full.file_name().and_then(|s| s.to_str()) {
                     item.file_name = leaf.to_string();
@@ -268,7 +284,19 @@ impl HlsDownloader {
         let (final_sha256, final_bytes) = if !muxed_audio && !inline_video_sha.is_empty() {
             (inline_video_sha, inline_video_bytes)
         } else {
-            compute_file_sha256_and_len(&target_full)?
+            if let Some(ref cb) = progress_cb {
+                cb(TransferProgress {
+                    status: DownloadStatus::Rebuilding,
+                    status_text: "Finalizing...".to_string(),
+                    resume_supported: Some(false),
+                    preserve_byte_totals: true,
+                    ..Default::default()
+                });
+            }
+            let sha_path = target_full.clone();
+            tokio::task::spawn_blocking(move || compute_file_sha256_and_len(&sha_path))
+                .await
+                .map_err(|e| MhsError::Internal(format!("HLS SHA-256 task panicked: {e}")))??
         };
 
         if cfg.write_zone_identifier {
@@ -374,6 +402,7 @@ impl HlsDownloader {
             let w_cancel = batch_cancel.clone();
             let pcb = progress_cb.clone();
             let label = label_prefix.to_string();
+            let upd_main = update_main_bytes;
 
             workers.spawn(async move {
                 loop {
@@ -462,10 +491,18 @@ impl HlsDownloader {
                             speed_bps: acc_now as f64 / elapsed_sec,
                             eta_seconds: None,
                             active_workers: concurrency,
+                            status: if upd_main {
+                                DownloadStatus::Downloading
+                            } else {
+                                DownloadStatus::Rebuilding
+                            },
                             status_text: format!(
                                 "{label} {done_now}/{} ({concurrency}x)",
                                 segs.len()
                             ),
+                            resume_supported: Some(false),
+                            preserve_byte_totals: !upd_main,
+                            ..Default::default()
                         });
                     }
                 }
@@ -500,10 +537,17 @@ impl HlsDownloader {
             return Err(err);
         }
 
-        item.set_status(
-            DownloadStatus::Rebuilding,
-            &format!("Assembling {seg_count} segments..."),
-        );
+        let asm_status = format!("Assembling {seg_count} segments...");
+        item.set_status(DownloadStatus::Rebuilding, &asm_status);
+        if let Some(ref cb) = progress_cb {
+            cb(TransferProgress {
+                status: DownloadStatus::Rebuilding,
+                status_text: asm_status,
+                resume_supported: Some(false),
+                preserve_byte_totals: true,
+                ..Default::default()
+            });
+        }
 
         let temp_assembling = PathBuf::from(format!("{}.assembling", output_file_path.display()));
         if has_reparse_point_in_path(&temp_assembling) {
@@ -545,8 +589,13 @@ impl HlsDownloader {
             item.downloaded_bytes = bytes_i64;
             item.total_bytes = bytes_i64;
         }
+        let done_status = if update_main_bytes {
+            DownloadStatus::Downloading
+        } else {
+            DownloadStatus::Rebuilding
+        };
         item.set_status(
-            DownloadStatus::Downloading,
+            done_status,
             &format!("{label_prefix} {seg_count}/{seg_count}"),
         );
 

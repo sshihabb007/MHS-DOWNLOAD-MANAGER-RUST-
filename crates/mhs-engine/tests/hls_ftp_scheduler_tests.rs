@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{any, get};
+use bytes::Bytes;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use futures_util::stream;
 use mhs_core::error::MhsError;
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
 use mhs_core::secret::SecretString;
@@ -20,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 
 use mhs_engine::{
-    DownloadPostProcessor, FtpDownloader, FtpTlsMode, HlsDownloader, OverlappedDiskPool,
-    QueueScheduler, compute_retry_backoff_secs, current_quota_window_bytes, is_quota_exceeded,
+    BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine, FtpDownloader, FtpTlsMode,
+    HlsDownloader, OverlappedDiskPool, QueueScheduler, TransferProgress,
+    compute_retry_backoff_secs, current_quota_window_bytes, is_quota_exceeded,
     is_remote_sync_update_available, next_scheduled_wake_time, record_quota_bytes,
     resolve_canonical_queue_name, validate_ftp_url, validate_post_queue_command,
 };
@@ -2171,4 +2174,319 @@ async fn post_processor_round1_regressions() {
         .expect_err("checksum mismatch must fail");
     assert!(matches!(sum_err, MhsError::ChecksumMismatch { .. }));
     assert_eq!(bad_sum_item.status(), DownloadStatus::Error);
+}
+
+fn parse_range_header_bounds(headers: &HeaderMap, total: usize) -> Option<(usize, usize)> {
+    let raw = headers.get(header::RANGE)?.to_str().ok()?;
+    let spec = raw.strip_prefix("bytes=")?;
+    let (s_str, e_str) = spec.split_once('-')?;
+    let start: usize = s_str.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e_str.trim().is_empty() {
+        total - 1
+    } else {
+        e_str.trim().parse::<usize>().ok()?.min(total - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+#[tokio::test]
+async fn companion_audio_parallel_ranges_telemetry_staging_and_cancel_cleanup() {
+    let video_mp4 = Arc::new(build_progressive_single_track_mp4(
+        true,
+        &vec![0xAA; 530_000],
+    ));
+    let audio_mp4 = Arc::new(build_progressive_single_track_mp4(
+        false,
+        &vec![0xBB; 300_000],
+    ));
+    assert!(video_mp4.len() >= 524_288);
+    assert!(audio_mp4.len() > 262_144);
+
+    let audio_range_hits = Arc::new(AtomicUsize::new(0));
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+
+    let v_clone = video_mp4.clone();
+    let a_clone = audio_mp4.clone();
+    let a_hits = audio_range_hits.clone();
+    let slow_notify = slow_started.clone();
+
+    let router = Router::new()
+        .route(
+            "/video.mp4",
+            any(move |req: Request<Body>| {
+                let data = v_clone.clone();
+                async move {
+                    let total = data.len();
+                    if let Some((start, end)) = parse_range_header_bounds(req.headers(), total) {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_LENGTH, end - start + 1)
+                            .body(Body::from(data[start..=end].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, total)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/audio.m4a",
+            any(move |req: Request<Body>| {
+                let data = a_clone.clone();
+                let hits = a_hits.clone();
+                async move {
+                    let total = data.len();
+                    if let Some((start, end)) = parse_range_header_bounds(req.headers(), total) {
+                        if end.saturating_sub(start) > 0 {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_LENGTH, end - start + 1)
+                            .body(Body::from(data[start..=end].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, total)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/slow_audio.m4a",
+            any(move |req: Request<Body>| {
+                let notify = slow_notify.clone();
+                let audio_len = audio_mp4.len();
+                async move {
+                    if let Some((start, end)) = parse_range_header_bounds(req.headers(), audio_len)
+                    {
+                        if start == 0 && end == 0 {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_RANGE, format!("bytes 0-0/{audio_len}"))
+                                .header(header::CONTENT_LENGTH, 1)
+                                .body(Body::from(vec![0u8]))
+                                .unwrap();
+                        }
+                        notify.notify_one();
+                        let s = stream::pending::<Result<Bytes, std::io::Error>>();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{audio_len}"),
+                            )
+                            .header(header::CONTENT_LENGTH, end - start + 1)
+                            .body(Body::from_stream(s))
+                            .unwrap();
+                    }
+                    notify.notify_one();
+                    let s = stream::pending::<Result<Bytes, std::io::Error>>();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes 0-{}/{audio_len}", audio_len - 1),
+                        )
+                        .header(header::CONTENT_LENGTH, audio_len)
+                        .body(Body::from_stream(s))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let addr = start_axum_server(router).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = AppConfig::default();
+    let policy = loopback_policy(cfg.clone());
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(policy.clone(), pool.clone(), relay);
+    let pp = DownloadPostProcessor::new(policy).with_disk_pool(pool);
+
+    // 1. Primary video transfer with audio_companion_url must stay at .mhs.part and emit telemetry
+    let stage1_events = Arc::new(Mutex::new(Vec::<TransferProgress>::new()));
+    let s1_clone = stage1_events.clone();
+    let pcb1: mhs_engine::ProgressCallback = Arc::new(move |p| {
+        s1_clone.lock().unwrap().push(p);
+    });
+
+    let mut item = DownloadItem {
+        url: format!("http://{addr}/video.mp4"),
+        file_name: "yt_1080p.mp4".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        audio_companion_url: format!("http://{addr}/audio.m4a"),
+        max_connections: 4,
+        ..Default::default()
+    };
+
+    let outcome = engine
+        .download_item(&mut item, CancellationToken::new(), Some(pcb1))
+        .await
+        .expect("primary video stage completes to .mhs.part");
+
+    assert!(
+        outcome.target_path.to_string_lossy().ends_with(".mhs.part"),
+        "primary download with companion audio must not promote video-only .mhs.part early: {}",
+        outcome.target_path.display()
+    );
+    assert!(
+        !tmp.path().join("yt_1080p.mp4").exists(),
+        "final .mp4 must not exist before Stage 4 mux completes"
+    );
+    assert!(
+        outcome.sha256_hex.is_empty(),
+        "SHA-256 on video-only .mhs.part must be skipped when companion audio mux follows"
+    );
+
+    let s1 = stage1_events.lock().unwrap().clone();
+    assert!(
+        s1.iter().any(|p| p.status == DownloadStatus::Downloading
+            && p.status_text == "Downloading"
+            && p.resume_supported == Some(true)
+            && p.segments
+                .as_ref()
+                .is_some_and(|segs| !segs.is_empty() && segs[0].segment_index == 1)),
+        "expected Downloading telemetry with 1-based segments and Downloading label"
+    );
+    assert!(
+        s1.iter().all(|p| !p.status_text.trim_end().ends_with('%')),
+        "raw percentage strings must not be emitted as status_text"
+    );
+    let last_s1 = s1.last().expect("final exit tick emitted");
+    assert_eq!(last_s1.status, DownloadStatus::Rebuilding);
+    assert_eq!(last_s1.status_text, "Finalizing...");
+    assert_eq!(last_s1.speed_bps, 0.0);
+    assert_eq!(last_s1.active_workers, 0);
+    assert_eq!(last_s1.downloaded_bytes, outcome.total_bytes);
+
+    // 2. Stage 4 post-processor runs parallel ranged companion audio, emits Rebuilding ticks preserving byte totals, and muxes
+    let stage4_events = Arc::new(Mutex::new(Vec::<TransferProgress>::new()));
+    let s4_clone = stage4_events.clone();
+    let pcb4: mhs_engine::ProgressCallback = Arc::new(move |p| {
+        s4_clone.lock().unwrap().push(p);
+    });
+    let mut cfg_mut = cfg.clone();
+    let post = pp
+        .process(
+            &mut item,
+            &mut cfg_mut,
+            &outcome.target_path,
+            &[],
+            CancellationToken::new(),
+            Some(pcb4),
+        )
+        .await
+        .expect("Stage 4 parallel companion audio + mux succeeds");
+
+    assert!(
+        audio_range_hits.load(Ordering::Relaxed) >= 2,
+        "companion audio (>256 KiB) must use multiple ranged slice requests"
+    );
+    assert!(post.mux_outcome.is_some());
+    assert!(post.final_path.exists());
+    let muxed = inspect_media_file(&post.final_path).unwrap();
+    assert!(muxed.has_video && muxed.has_audio);
+    assert!(!outcome.target_path.exists(), ".mhs.part deleted after mux");
+
+    let s4 = stage4_events.lock().unwrap().clone();
+    assert!(
+        s4.iter()
+            .all(|p| p.preserve_byte_totals && p.status == DownloadStatus::Rebuilding)
+    );
+    assert!(
+        s4.iter()
+            .any(|p| p.status_text.starts_with("Downloading audio"))
+    );
+    assert!(
+        s4.iter()
+            .any(|p| p.status_text == "Merging video + audio...")
+    );
+    assert!(s4.iter().any(|p| p.status_text == "Verifying checksum..."));
+
+    let leftover_mux_dirs: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".mhs-mux-"))
+        .collect();
+    assert!(
+        leftover_mux_dirs.is_empty(),
+        "leftover .mhs-mux-* temp dirs found"
+    );
+
+    // 3. Cancellation mid-companion-audio cleans up .mhs-mux-* and companion_audio_raw.part
+    let video_part_cancel = tmp.path().join("cancel_vid.mp4.mhs.part");
+    std::fs::write(&video_part_cancel, video_mp4.as_ref()).unwrap();
+    let mut cancel_item = DownloadItem {
+        url: format!("http://{addr}/video.mp4"),
+        file_name: "cancel_vid.mp4".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        audio_companion_url: format!("http://{addr}/slow_audio.m4a"),
+        max_connections: 4,
+        ..Default::default()
+    };
+    let cancel_tok = CancellationToken::new();
+    let killer_tok = cancel_tok.clone();
+    let killer = tokio::spawn(async move {
+        slow_started.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        killer_tok.cancel();
+    });
+
+    let mut cfg_cancel = cfg;
+    let cancel_err = pp
+        .process(
+            &mut cancel_item,
+            &mut cfg_cancel,
+            &video_part_cancel,
+            &[],
+            cancel_tok,
+            None,
+        )
+        .await
+        .expect_err("mid-companion-audio cancellation must return Cancelled");
+    killer.await.unwrap();
+    assert!(
+        matches!(cancel_err, MhsError::Cancelled),
+        "got {cancel_err:?}"
+    );
+
+    let mux_dirs_after_cancel: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".mhs-mux-"))
+        .collect();
+    assert!(
+        mux_dirs_after_cancel.is_empty(),
+        "RAII guard must delete .mhs-mux-* on companion audio cancellation"
+    );
+    assert!(
+        !tmp.path().join("cancel_vid.mp4").exists(),
+        "cancelled companion audio must never promote video-only .mp4"
+    );
 }

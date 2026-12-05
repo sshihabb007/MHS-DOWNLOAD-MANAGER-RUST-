@@ -8,7 +8,8 @@ use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
     Button, ButtonVariant, Checkbox, DrawList, ModalDialogFrame, PieceState, PointF, RectF,
-    SegmentMapBar, Slider, SpeedSparkline, SpeedUnit, TabItem, TabStrip, TextDrawStyle, TextInput,
+    SegmentMapBar, SegmentVisualState, Slider, SpeedSparkline, SpeedUnit, TabItem, TabStrip,
+    TextDrawStyle, TextInput, classify_http_segment_state,
 };
 
 use super::{
@@ -76,6 +77,8 @@ pub struct ProgressDialog {
     pub speed_bps: f64,
     pub eta_seconds: i64,
     pub resume_supported: bool,
+    pub server_ip: String,
+    pub server_country_code: String,
     pub torrent_active_peers: i32,
     pub torrent_uploaded_bytes: i64,
     pub torrent_listen_port: i32,
@@ -150,7 +153,12 @@ impl ProgressDialog {
             stop_live_recording: false,
             deferred_rename_input,
             item_checksum_input,
-            torrent_pieces: Vec::new(),
+            torrent_pieces: row
+                .torrent_pieces
+                .iter()
+                .copied()
+                .map(PieceState::from)
+                .collect(),
             segments: row.segments.clone(),
             total_bytes: row.total_bytes,
             downloaded_bytes: row.downloaded_bytes,
@@ -160,6 +168,8 @@ impl ProgressDialog {
             speed_bps: row.speed_bps,
             eta_seconds: row.eta_seconds,
             resume_supported: row.resume_supported,
+            server_ip: row.server_ip.clone(),
+            server_country_code: row.server_country_code.clone(),
             torrent_active_peers: row.torrent_active_peers,
             torrent_uploaded_bytes: row.torrent_uploaded_bytes,
             torrent_listen_port: row.torrent_listen_port,
@@ -188,7 +198,12 @@ impl ProgressDialog {
     }
 
     pub fn window_title(&self) -> String {
-        format!("{:.1}% \u{2014} {}", self.percent, self.file_name)
+        let pct = if self.percent.is_finite() {
+            self.percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        format!("{pct:.1}% \u{2014} {}", self.file_name)
     }
 
     pub fn is_active(&self) -> bool {
@@ -237,6 +252,7 @@ impl ProgressDialog {
     pub fn update_from_row(&mut self, row: &DownloadRowView, pieces: Option<&[PieceState]>) {
         self.url = row.url.clone();
         self.file_name = row.file_name.clone();
+        self.is_torrent = row.is_torrent;
         self.is_ytdlp = row.is_ytdlp;
         self.segments = row.segments.clone();
         self.total_bytes = row.total_bytes;
@@ -247,12 +263,21 @@ impl ProgressDialog {
         self.speed_bps = row.speed_bps;
         self.eta_seconds = row.eta_seconds;
         self.resume_supported = row.resume_supported;
+        self.server_ip = row.server_ip.clone();
+        self.server_country_code = row.server_country_code.clone();
         self.torrent_active_peers = row.torrent_active_peers;
         self.torrent_uploaded_bytes = row.torrent_uploaded_bytes;
         self.torrent_listen_port = row.torrent_listen_port;
         self.sparkline.push_sample(row.speed_bps);
         if let Some(p) = pieces {
-            self.torrent_pieces = p.to_vec();
+            if self.torrent_pieces != p {
+                self.torrent_pieces.clear();
+                self.torrent_pieces.extend_from_slice(p);
+            }
+        } else if !row.torrent_pieces.is_empty() {
+            self.torrent_pieces.clear();
+            self.torrent_pieces
+                .extend(row.torrent_pieces.iter().copied().map(PieceState::from));
         }
     }
 
@@ -353,15 +378,10 @@ impl ProgressDialog {
                     ColorToken::AccentCyan,
                 );
                 let mut y = body.y + 24.0;
-                draw_kv_row(
-                    draw_list,
-                    body.x,
-                    y,
-                    body.width,
-                    "Status:",
-                    &self.status_text,
-                );
+                let status_display = normalize_progress_status_text(self.status, &self.status_text);
+                draw_kv_row(draw_list, body.x, y, body.width, "Status:", status_display);
                 y += 20.0;
+                let pct = self.clamped_percent();
                 draw_kv_row(
                     draw_list,
                     body.x,
@@ -369,31 +389,39 @@ impl ProgressDialog {
                     body.width,
                     "Transferred:",
                     &format!(
-                        "{} / {} ({:.1}%)",
+                        "{} / {} ({pct:.1}%)",
                         format_bytes_compact(self.downloaded_bytes),
                         format_bytes_compact(self.total_bytes),
-                        self.percent
                     ),
                 );
                 y += 20.0;
-                let speed_txt =
-                    format_speed(self.speed_bps, self.sparkline.unit().as_mhs_unit_str());
+                let speed_txt = self.formatted_speed_text();
                 let eta_txt = format_eta(self.eta_seconds);
-                draw_kv_row(
-                    draw_list,
-                    body.x,
-                    y,
-                    (body.width - 84.0).max(100.0),
+                let rate_key_w = (body.width * 0.34).clamp(90.0, 210.0);
+                draw_list.draw_text(
+                    RectF::new(body.x, y, rate_key_w, 20.0),
                     "Rate / ETA:",
+                    TextDrawStyle::default()
+                        .with_size(12.0)
+                        .with_weight(600)
+                        .with_alignment(TextAlignment::Leading),
+                    ColorToken::TextSecondary,
+                );
+                draw_list.draw_text(
+                    RectF::new(
+                        body.x + rate_key_w + 8.0,
+                        y,
+                        (body.width - rate_key_w - 92.0).max(20.0),
+                        20.0,
+                    ),
                     &format!(
-                        "{}  |  ETA: {}",
-                        if speed_txt.is_empty() {
-                            "0 B/s"
-                        } else {
-                            &speed_txt
-                        },
+                        "{speed_txt}  |  ETA: {}",
                         if eta_txt.is_empty() { "--" } else { &eta_txt }
                     ),
+                    TextDrawStyle::default()
+                        .with_size(12.0)
+                        .with_alignment(TextAlignment::Leading),
+                    ColorToken::TextPrimary,
                 );
                 render_action_button(
                     "prog_unit_toggle",
@@ -405,40 +433,56 @@ impl ProgressDialog {
                     &mut hits,
                 );
                 y += 20.0;
-                draw_kv_row(
+                let (resume_txt, resume_color) = self.resume_capability_display();
+                draw_colored_kv_row(
                     draw_list,
                     body.x,
                     y,
                     body.width,
-                    "Resume / Mode:",
-                    if self.resume_supported { "Yes" } else { "No" },
+                    "Resume capability:",
+                    &resume_txt,
+                    resume_color,
                 );
-                y += 26.0;
+                y += 24.0;
 
-                let bar_rect = RectF::new(body.x, y, body.width, 26.0);
-                if self.is_torrent && !self.torrent_pieces.is_empty() {
-                    self.segment_bar.build_torrent_draw_list(
-                        bar_rect,
-                        &self.torrent_pieces,
-                        palette,
-                        draw_list,
-                    );
-                } else {
-                    self.segment_bar.build_http_draw_list(
-                        bar_rect,
-                        self.total_bytes,
-                        &self.segments,
-                        palette,
-                        draw_list,
-                    );
-                }
-                y += 34.0;
+                let overall_rect = RectF::new(body.x, y, body.width, 24.0);
+                self.draw_overall_progress_bar(overall_rect, draw_list);
+                y += 32.0;
 
                 if self.details_expanded && body.bottom() - y > 48.0 {
-                    let spark_rect =
-                        RectF::new(body.x, y, body.width, (body.bottom() - y).min(150.0));
-                    self.sparkline
-                        .build_draw_list(spark_rect, palette, draw_list);
+                    draw_list.draw_text(
+                        RectF::new(body.x, y, body.width, 18.0),
+                        "Start positions and download progress by connections (Dynamic Segmentation):",
+                        TextDrawStyle::default()
+                            .with_size(11.5)
+                            .with_alignment(TextAlignment::Leading),
+                        ColorToken::TextSecondary,
+                    );
+                    y += 20.0;
+                    let seg_rect = RectF::new(body.x, y, body.width, 18.0);
+                    if self.is_torrent && !self.torrent_pieces.is_empty() {
+                        self.segment_bar.build_torrent_draw_list(
+                            seg_rect,
+                            &self.torrent_pieces,
+                            palette,
+                            draw_list,
+                        );
+                    } else {
+                        self.segment_bar.build_http_draw_list(
+                            seg_rect,
+                            self.total_bytes,
+                            &self.segments,
+                            palette,
+                            draw_list,
+                        );
+                    }
+                    let table_y = seg_rect.bottom() + 6.0;
+                    if body.bottom() - table_y >= 40.0 {
+                        self.draw_connections_table(
+                            RectF::from_ltrb(body.x, table_y, body.right(), body.bottom()),
+                            draw_list,
+                        );
+                    }
                 }
             }
             ProgressTab::SpeedLimiter => {
@@ -638,14 +682,8 @@ impl ProgressDialog {
                 );
                 y += 22.0;
 
-                draw_kv_row(
-                    draw_list,
-                    body.x,
-                    y,
-                    body.width,
-                    "Status:",
-                    &self.status_text,
-                );
+                let status_display = normalize_progress_status_text(self.status, &self.status_text);
+                draw_kv_row(draw_list, body.x, y, body.width, "Status:", status_display);
                 y += 20.0;
                 draw_kv_row(
                     draw_list,
@@ -656,6 +694,7 @@ impl ProgressDialog {
                     &format_bytes_compact(self.total_bytes),
                 );
                 y += 20.0;
+                let pct = self.clamped_percent();
                 draw_kv_row(
                     draw_list,
                     body.x,
@@ -663,15 +702,13 @@ impl ProgressDialog {
                     body.width,
                     "Downloaded:",
                     &format!(
-                        "{} ({:.2}%)",
+                        "{} ({pct:.2}%)",
                         format_bytes_compact(self.downloaded_bytes),
-                        self.percent
                     ),
                 );
                 y += 20.0;
 
-                let speed_txt =
-                    format_speed(self.speed_bps, self.sparkline.unit().as_mhs_unit_str());
+                let speed_txt = self.formatted_speed_text();
                 let speed_key_w = (body.width * 0.34).clamp(90.0, 210.0);
                 draw_list.draw_text(
                     RectF::new(body.x, y, speed_key_w, 20.0),
@@ -689,11 +726,7 @@ impl ProgressDialog {
                         (body.width - speed_key_w - 92.0).max(20.0),
                         20.0,
                     ),
-                    if speed_txt.is_empty() {
-                        "0 B/sec"
-                    } else {
-                        &speed_txt
-                    },
+                    &speed_txt,
                     TextDrawStyle::default()
                         .with_size(12.0)
                         .with_alignment(TextAlignment::Leading),
@@ -721,33 +754,20 @@ impl ProgressDialog {
                 );
                 y += 20.0;
 
-                draw_kv_row(
+                let (resume_txt, resume_color) = self.resume_capability_display();
+                draw_colored_kv_row(
                     draw_list,
                     body.x,
                     y,
                     body.width,
                     "Resume capability:",
-                    if self.resume_supported { "Yes" } else { "No" },
+                    &resume_txt,
+                    resume_color,
                 );
                 y += 24.0;
 
-                let bar_rect = RectF::new(body.x, y, body.width, 22.0);
-                if self.is_torrent && !self.torrent_pieces.is_empty() {
-                    self.segment_bar.build_torrent_draw_list(
-                        bar_rect,
-                        &self.torrent_pieces,
-                        palette,
-                        draw_list,
-                    );
-                } else {
-                    self.segment_bar.build_http_draw_list(
-                        bar_rect,
-                        self.total_bytes,
-                        &self.segments,
-                        palette,
-                        draw_list,
-                    );
-                }
+                let overall_rect = RectF::new(body.x, y, body.width, 22.0);
+                self.draw_overall_progress_bar(overall_rect, draw_list);
                 y += 30.0;
 
                 // Controls strip: "<< Hide details" / "Show details >>" on left; Stop/Pause/Resume + Cancel on right
@@ -802,15 +822,36 @@ impl ProgressDialog {
                         super::DialogHitTarget::FooterButton("prog_stop_live".to_string()),
                     );
                 }
-                y += 36.0;
+                y += 35.0;
 
                 if self.details_expanded && body.bottom() - y > 40.0 {
-                    let avail_h = body.bottom() - y;
-                    let spark_h = (avail_h * 0.42).clamp(40.0, 58.0);
-                    let spark_rect = RectF::new(body.x, y, body.width, spark_h);
-                    self.sparkline
-                        .build_draw_list(spark_rect, palette, draw_list);
-                    let table_y = spark_rect.bottom() + 6.0;
+                    draw_list.draw_text(
+                        RectF::new(body.x, y, body.width, 18.0),
+                        "Start positions and download progress by connections (Dynamic Segmentation):",
+                        TextDrawStyle::default()
+                            .with_size(11.5)
+                            .with_alignment(TextAlignment::Leading),
+                        ColorToken::TextSecondary,
+                    );
+                    y += 19.0;
+                    let seg_rect = RectF::new(body.x, y, body.width, 18.0);
+                    if self.is_torrent && !self.torrent_pieces.is_empty() {
+                        self.segment_bar.build_torrent_draw_list(
+                            seg_rect,
+                            &self.torrent_pieces,
+                            palette,
+                            draw_list,
+                        );
+                    } else {
+                        self.segment_bar.build_http_draw_list(
+                            seg_rect,
+                            self.total_bytes,
+                            &self.segments,
+                            palette,
+                            draw_list,
+                        );
+                    }
+                    let table_y = seg_rect.bottom() + 5.0;
                     if body.bottom() - table_y >= 34.0 {
                         self.draw_connections_table(
                             RectF::from_ltrb(body.x, table_y, body.right(), body.bottom()),
@@ -963,11 +1004,117 @@ impl ProgressDialog {
         Ok(())
     }
 
+    fn clamped_percent(&self) -> f64 {
+        if self.percent.is_finite() {
+            self.percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn formatted_speed_text(&self) -> String {
+        if !self.speed_bps.is_finite() || self.speed_bps <= 1.0 {
+            return match self.sparkline.unit() {
+                SpeedUnit::MegaBitsPerSec => "0 bps".to_string(),
+                SpeedUnit::MegaBytesPerSec => "0 B/sec".to_string(),
+            };
+        }
+        let formatted = format_speed(self.speed_bps, self.sparkline.unit().as_mhs_unit_str());
+        if formatted.is_empty() {
+            match self.sparkline.unit() {
+                SpeedUnit::MegaBitsPerSec => "0 bps".to_string(),
+                SpeedUnit::MegaBytesPerSec => "0 B/sec".to_string(),
+            }
+        } else {
+            formatted
+        }
+    }
+
+    fn resume_capability_display(&self) -> (String, ColorToken) {
+        let color = if self.resume_supported || self.is_torrent {
+            ColorToken::AccentGreen
+        } else {
+            ColorToken::AccentAmber
+        };
+        let text = if self.is_torrent {
+            let ratio = if self.total_bytes > 0 {
+                (self.torrent_uploaded_bytes.max(0) as f64) / (self.total_bytes as f64)
+            } else {
+                0.0
+            };
+            format!(
+                "Yes (SHA-1 Verified)  \u{2022}  Peers: {}  \u{2022}  Ratio: {:.2}",
+                self.torrent_active_peers, ratio
+            )
+        } else if !self.server_ip.trim().is_empty() {
+            let yes_no = if self.resume_supported { "Yes" } else { "No" };
+            let ip = self.server_ip.trim();
+            let cc = self.server_country_code.trim();
+            let server = if cc.is_empty() {
+                ip.to_string()
+            } else {
+                format!("[{cc}] {ip}")
+            };
+            format!("{yes_no}   \u{2022}   Server: {server}")
+        } else if self.resume_supported {
+            "Yes".to_string()
+        } else {
+            "No".to_string()
+        };
+        (text, color)
+    }
+
+    fn draw_overall_progress_bar(&self, bar_rect: RectF, draw_list: &mut DrawList) {
+        if bar_rect.width < 2.0 || bar_rect.height < 2.0 {
+            return;
+        }
+        draw_list.fill_rounded_rect(bar_rect, 3.0, ColorToken::ProgressBarTrack);
+
+        let pct = self.clamped_percent();
+        let is_live_indeterminate =
+            self.total_bytes <= 0 && self.downloaded_bytes > 0 && self.is_active();
+        let fill_w = if is_live_indeterminate {
+            (bar_rect.width * 0.45).min(bar_rect.width)
+        } else if pct > 0.05 {
+            (bar_rect.width * (pct as f32 / 100.0)).min(bar_rect.width)
+        } else {
+            0.0
+        };
+
+        if fill_w > 0.0 {
+            draw_list.push_clip(bar_rect.inset(0.5, 0.5));
+            draw_list.fill_rounded_rect_horizontal_gradient(
+                RectF::new(bar_rect.x, bar_rect.y, fill_w, bar_rect.height),
+                3.0,
+                ColorToken::ProgressBarGradStart,
+                ColorToken::ProgressBarGradEnd,
+            );
+            draw_list.pop_clip();
+        }
+
+        draw_list.stroke_rounded_rect(bar_rect, 3.0, 1.0, ColorToken::ProgressBarBorder);
+
+        let label = if is_live_indeterminate {
+            "Live".to_string()
+        } else {
+            format!("{pct:.1}%")
+        };
+        draw_list.draw_text(
+            bar_rect,
+            &label,
+            TextDrawStyle::default()
+                .with_size(11.5)
+                .with_weight(700)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::ProgressBarLabelText,
+        );
+    }
+
     fn draw_connections_table(&self, rect: RectF, draw_list: &mut DrawList) {
         draw_list.fill_rect(rect, ColorToken::BackgroundMain);
         draw_list.stroke_rect(rect, 1.0, ColorToken::Border);
 
-        let hdr_rect = RectF::new(rect.x, rect.y, rect.width, 20.0);
+        let hdr_rect = RectF::new(rect.x, rect.y, rect.width, 19.0);
         draw_list.fill_rect(hdr_rect, ColorToken::GridHeaderBackground);
         draw_list.draw_line(
             PointF::new(rect.x, hdr_rect.bottom()),
@@ -977,9 +1124,9 @@ impl ProgressDialog {
         );
 
         let col_n_w = 34.0;
-        let col_range_w = (rect.width * 0.34).clamp(110.0, 200.0);
-        let col_dl_w = (rect.width * 0.24).clamp(80.0, 140.0);
-        let col_info_w = (rect.width - col_n_w - col_range_w - col_dl_w).max(60.0);
+        let col_range_w = (rect.width * 0.35).clamp(120.0, 210.0);
+        let col_dl_w = (rect.width * 0.22).clamp(80.0, 130.0);
+        let col_info_w = (rect.width - col_n_w - col_range_w - col_dl_w - 6.0).max(60.0);
 
         let hdr_style = TextDrawStyle::default()
             .with_size(11.0)
@@ -990,7 +1137,7 @@ impl ProgressDialog {
             (col_n_w, "N."),
             (col_range_w, "Byte Range"),
             (col_dl_w, "Downloaded"),
-            (col_info_w - 8.0, "Info"),
+            (col_info_w - 6.0, "Info"),
         ] {
             draw_list.draw_text(
                 RectF::new(cx, hdr_rect.y, w, hdr_rect.height),
@@ -1001,13 +1148,18 @@ impl ProgressDialog {
             cx += w;
         }
 
-        let row_h = 18.0;
-        let max_rows = ((rect.height - hdr_rect.height - 2.0).max(0.0) / row_h).floor() as usize;
+        let row_h = 16.0;
+        let max_rows = ((rect.height - hdr_rect.height - 1.0).max(0.0) / row_h).floor() as usize;
         let row_style = TextDrawStyle::default()
             .with_size(11.0)
             .with_alignment(TextAlignment::Leading);
 
         if self.segments.is_empty() {
+            let empty_status = if self.status == DownloadStatus::Downloading {
+                "Single stream active"
+            } else {
+                normalize_progress_status_text(self.status, &self.status_text)
+            };
             draw_list.draw_text(
                 RectF::new(
                     rect.x + 8.0,
@@ -1015,7 +1167,7 @@ impl ProgressDialog {
                     rect.width - 16.0,
                     row_h,
                 ),
-                &self.status_text,
+                empty_status,
                 row_style,
                 ColorToken::TextSecondary,
             );
@@ -1033,17 +1185,36 @@ impl ProgressDialog {
                     ColorToken::GridAlternate,
                 );
             }
-            let num_txt = format!("{}", seg.segment_index + 1);
-            let range_txt = if seg.end_byte >= seg.start_byte {
-                format!("{}-{}", seg.start_byte, seg.end_byte)
+            let num_txt = format!("{}", seg.segment_index.max(1));
+            let range_txt = if seg.end_byte < 0 {
+                "Stream".to_string()
             } else {
-                format!("{}-...", seg.start_byte)
+                format!(
+                    "{} - {}",
+                    format_bytes_compact(seg.start_byte),
+                    format_bytes_compact(seg.end_byte)
+                )
             };
             let dl_txt = format_bytes_compact(seg.downloaded_bytes);
-            let info_txt = if seg.segment_state.is_empty() {
-                &self.status_text
+            let info_txt = if seg.segment_state.trim().is_empty() {
+                normalize_progress_status_text(self.status, &self.status_text)
             } else {
-                &seg.segment_state
+                seg.segment_state.trim()
+            };
+            let ratio = if seg.total_span() > 0 {
+                (seg.downloaded_bytes.max(0) as f64 / seg.total_span() as f64).clamp(0.0, 1.0)
+                    as f32
+            } else {
+                0.0
+            };
+            let info_color = match classify_http_segment_state(seg, ratio) {
+                SegmentVisualState::Completed => ColorToken::AccentGreen,
+                SegmentVisualState::Active => ColorToken::AccentCyan,
+                SegmentVisualState::Paused => ColorToken::AccentAmber,
+                SegmentVisualState::Error => ColorToken::AccentRed,
+                SegmentVisualState::Available | SegmentVisualState::Idle => {
+                    ColorToken::TextSecondary
+                }
             };
 
             let mut rx = rect.x + 6.0;
@@ -1051,11 +1222,64 @@ impl ProgressDialog {
                 (col_n_w, num_txt.as_str(), ColorToken::TextSecondary),
                 (col_range_w, range_txt.as_str(), ColorToken::TextPrimary),
                 (col_dl_w, dl_txt.as_str(), ColorToken::TextPrimary),
-                (col_info_w - 8.0, info_txt, ColorToken::AccentCyan),
+                (col_info_w - 6.0, info_txt, info_color),
             ] {
                 draw_list.draw_text(RectF::new(rx, ry, w, row_h), val, row_style, tok);
                 rx += w;
             }
         }
+    }
+}
+
+fn draw_colored_kv_row(
+    draw_list: &mut DrawList,
+    x: f32,
+    y: f32,
+    width: f32,
+    key: &str,
+    value: &str,
+    value_color: ColorToken,
+) {
+    let key_w = (width * 0.34).clamp(90.0, 210.0);
+    draw_list.draw_text(
+        RectF::new(x, y, key_w, 20.0),
+        key,
+        TextDrawStyle::default()
+            .with_size(12.0)
+            .with_weight(600)
+            .with_alignment(TextAlignment::Leading),
+        ColorToken::TextSecondary,
+    );
+    draw_list.draw_text(
+        RectF::new(x + key_w + 8.0, y, (width - key_w - 8.0).max(20.0), 20.0),
+        value,
+        TextDrawStyle::default()
+            .with_size(12.0)
+            .with_weight(600)
+            .with_alignment(TextAlignment::Leading),
+        value_color,
+    );
+}
+
+#[inline]
+fn semantic_status_label(status: DownloadStatus) -> &'static str {
+    match status {
+        DownloadStatus::Downloading => "Downloading",
+        DownloadStatus::Connecting => "Connecting...",
+        DownloadStatus::Rebuilding => "Merging / Finalizing...",
+        DownloadStatus::Paused | DownloadStatus::WaitingRefresh => "Paused",
+        DownloadStatus::Completed => "Completed",
+        DownloadStatus::Queued => "Queued",
+        DownloadStatus::Error => "Error",
+    }
+}
+
+#[inline]
+fn normalize_progress_status_text(status: DownloadStatus, status_text: &str) -> &str {
+    let trimmed = status_text.trim();
+    if trimmed.is_empty() || (trimmed.ends_with('%') && !trimmed.chars().any(char::is_alphabetic)) {
+        semantic_status_label(status)
+    } else {
+        trimmed
     }
 }

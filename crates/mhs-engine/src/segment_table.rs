@@ -182,11 +182,11 @@ impl SegmentTable {
         }
 
         if total_bytes == Some(0) {
-            slots_vec[0].init_bounds(0, 0, OPEN_END, 0, SLOT_COMPLETED);
+            slots_vec[0].init_bounds(1, 0, OPEN_END, 0, SLOT_COMPLETED);
             return Self {
                 slots: slots_vec.into_boxed_slice(),
                 high_water_len: AtomicUsize::new(1),
-                next_segment_id: AtomicU32::new(1),
+                next_segment_id: AtomicU32::new(2),
                 max_segments: cap,
             };
         }
@@ -200,11 +200,11 @@ impl SegmentTable {
 
         if desired_conns == 1 {
             let end = total_bytes.map(|t| t - 1).unwrap_or(OPEN_END);
-            slots_vec[0].init_bounds(0, 0, end, 0, SLOT_PENDING);
+            slots_vec[0].init_bounds(1, 0, end, 0, SLOT_PENDING);
             return Self {
                 slots: slots_vec.into_boxed_slice(),
                 high_water_len: AtomicUsize::new(1),
-                next_segment_id: AtomicU32::new(1),
+                next_segment_id: AtomicU32::new(2),
                 max_segments: cap,
             };
         }
@@ -227,7 +227,7 @@ impl SegmentTable {
             } else {
                 (cursor.saturating_add(base_span).saturating_sub(1)).min(total - 1)
             };
-            slots_vec[count].init_bounds(count as u32, cursor, end, 0, SLOT_PENDING);
+            slots_vec[count].init_bounds((count + 1) as u32, cursor, end, 0, SLOT_PENDING);
             count += 1;
             cursor = end.saturating_add(1);
         }
@@ -235,7 +235,7 @@ impl SegmentTable {
         Self {
             slots: slots_vec.into_boxed_slice(),
             high_water_len: AtomicUsize::new(count),
-            next_segment_id: AtomicU32::new(count as u32),
+            next_segment_id: AtomicU32::new((count + 1) as u32),
             max_segments: cap,
         }
     }
@@ -258,14 +258,14 @@ impl SegmentTable {
         }
 
         struct ParsedSeg {
-            seg_index: u32,
+            raw_index: i32,
             start: u64,
             end: u64,
             downloaded_bytes: i64,
         }
 
         let mut parsed = Vec::with_capacity(segments.len());
-        for (idx, seg) in segments.iter().enumerate() {
+        for seg in segments {
             if seg.start_byte < 0 {
                 return Self::new(total_bytes, max_connections, max_segments, resume_supported);
             }
@@ -282,9 +282,8 @@ impl SegmentTable {
                 }
                 e
             };
-            let seg_index = u32::try_from(seg.segment_index.max(0)).unwrap_or(idx as u32);
             parsed.push(ParsedSeg {
-                seg_index,
+                raw_index: seg.segment_index,
                 start,
                 end,
                 downloaded_bytes: seg.downloaded_bytes,
@@ -315,6 +314,7 @@ impl SegmentTable {
             slots_vec.push(AtomicSegmentSlot::new_free());
         }
 
+        let needs_rebase = parsed.iter().any(|p| p.raw_index <= 0);
         let mut max_id = 0u32;
         for (slot_idx, ps) in parsed.iter().enumerate() {
             let max_span = ps.end - ps.start + 1;
@@ -332,14 +332,21 @@ impl SegmentTable {
             } else {
                 SLOT_PENDING
             };
-            max_id = max_id.max(ps.seg_index);
-            slots_vec[slot_idx].init_bounds(ps.seg_index, ps.start, ps.end, dl, state);
+            let seg_index = if needs_rebase {
+                (slot_idx + 1) as u32
+            } else {
+                u32::try_from(ps.raw_index).unwrap_or((slot_idx + 1) as u32)
+            };
+            max_id = max_id.max(seg_index);
+            slots_vec[slot_idx].init_bounds(seg_index, ps.start, ps.end, dl, state);
         }
 
         Self {
             slots: slots_vec.into_boxed_slice(),
             high_water_len: AtomicUsize::new(parsed.len()),
-            next_segment_id: AtomicU32::new(max_id.saturating_add(1).max(parsed.len() as u32)),
+            next_segment_id: AtomicU32::new(
+                max_id.saturating_add(1).max((parsed.len() + 1) as u32),
+            ),
             max_segments: cap,
         }
     }

@@ -61,6 +61,7 @@ fn make_bench_rows(count: usize) -> Vec<DownloadRowView> {
                 torrent_listen_port: 0,
                 active_workers: 4,
                 segments: Vec::new(),
+                torrent_pieces: Vec::new(),
             }
         })
         .collect()

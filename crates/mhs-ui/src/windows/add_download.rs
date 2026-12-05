@@ -722,6 +722,7 @@ impl AddDownloadDialog {
             auth_user,
             auth_password,
             max_connections: Some(self.max_connections),
+            resume_supported: self.resume_supported.or(base.resume_supported),
         }))
     }
 

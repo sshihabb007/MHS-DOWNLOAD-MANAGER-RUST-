@@ -135,10 +135,18 @@ pub enum ColorToken {
     CheckboxUncheckedBorder = 112,
     CheckboxListUncheckedFill = 113,
     CheckboxListUncheckedBorder = 114,
+    // Progress Dialog & Dynamic Segmentation Map
+    ProgressBarTrack = 115,
+    ProgressBarBorder = 116,
+    ProgressBarGradStart = 117,
+    ProgressBarGradEnd = 118,
+    SegmentMapFill = 119,
+    SegmentMapMarker = 120,
+    ProgressBarLabelText = 121,
 }
 
 impl ColorToken {
-    const COUNT: usize = 115;
+    const COUNT: usize = 122;
 
     #[inline]
     const fn index(self) -> usize {
@@ -953,6 +961,27 @@ fn derive_token_rgbs(preset: &ThemePreset, is_dark: bool) -> [RgbColor; ColorTok
         is_dark,
         RgbColor::new(0x94, 0x9B, 0xB2),
         RgbColor::new(0x64, 0x74, 0x8B),
+    );
+
+    // Progress Dialog & Dynamic Segmentation Map
+    out[ColorToken::ProgressBarTrack.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x18, 0x1B, 0x26),
+        RgbColor::new(0xE2, 0xE8, 0xF0),
+    );
+    out[ColorToken::ProgressBarBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x2A, 0x30, 0x44),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::ProgressBarGradStart.index()] = RgbColor::new(0x38, 0xBD, 0xF8);
+    out[ColorToken::ProgressBarGradEnd.index()] = RgbColor::new(0x8B, 0x5C, 0xF6);
+    out[ColorToken::SegmentMapFill.index()] = RgbColor::new(0x7C, 0x5C, 0xFF);
+    out[ColorToken::SegmentMapMarker.index()] = RgbColor::new(0x38, 0xBD, 0xF8);
+    out[ColorToken::ProgressBarLabelText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+        RgbColor::new(0x0F, 0x17, 0x2A),
     );
 
     out

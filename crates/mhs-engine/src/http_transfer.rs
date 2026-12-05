@@ -9,11 +9,12 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::wildcard_matches;
-use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
+use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
 use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
 use mhs_core::rate_limit::GcraLimiter;
-use mhs_net::{
-    HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_unexpected_html_error_payload,
+pub use mhs_net::{
+    HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
+    is_real_googlevideo_domain, is_unexpected_html_error_payload, sanitize_googlevideo_url,
 };
 use mhs_win32::{SparsePartFile, has_reparse_point_in_path, move_file_atomic};
 use reqwest::Method;
@@ -50,7 +51,32 @@ pub struct TransferProgress {
     pub speed_bps: f64,
     pub eta_seconds: Option<i64>,
     pub active_workers: usize,
+    pub status: DownloadStatus,
     pub status_text: String,
+    pub resume_supported: Option<bool>,
+    pub server_ip: Option<String>,
+    pub server_country_code: Option<String>,
+    pub segments: Option<Vec<SegmentChunk>>,
+    pub preserve_byte_totals: bool,
+}
+
+impl Default for TransferProgress {
+    fn default() -> Self {
+        Self {
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            active_workers: 0,
+            status: DownloadStatus::Downloading,
+            status_text: String::new(),
+            resume_supported: None,
+            server_ip: None,
+            server_country_code: None,
+            segments: None,
+            preserve_byte_totals: false,
+        }
+    }
 }
 
 /// Callback receiving throttled (`>= 250ms`) transfer progress snapshots.
@@ -83,114 +109,6 @@ pub fn is_googlevideo_url(raw_url: &str) -> bool {
     host == "googlevideo.com"
         || host.ends_with(".googlevideo.com")
         || u.path().to_ascii_lowercase().contains("/videoplayback")
-}
-
-/// Returns `true` if `raw_url` targets `googlevideo.com` or `*.googlevideo.com`.
-pub fn is_real_googlevideo_domain(raw_url: &str) -> bool {
-    let Ok(u) = Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    host == "googlevideo.com" || host.ends_with(".googlevideo.com")
-}
-
-/// Returns `true` when `raw_url` is a direct mobile/InnerTube GoogleVideo stream URL.
-pub fn is_direct_mobile_googlevideo_url(raw_url: &str) -> bool {
-    if !is_real_googlevideo_domain(raw_url) {
-        return false;
-    }
-    let Ok(u) = Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    let mut client_val = None;
-    let mut has_bui = false;
-    let mut dur_sec: Option<f64> = None;
-    for (k, v) in u.query_pairs() {
-        if k.eq_ignore_ascii_case("c") {
-            client_val = Some(v.into_owned());
-        } else if k.eq_ignore_ascii_case("bui") && !v.is_empty() {
-            has_bui = true;
-        } else if k.eq_ignore_ascii_case("dur")
-            && let Ok(d) = v.parse::<f64>()
-        {
-            dur_sec = Some(d);
-        }
-    }
-    match client_val.as_deref() {
-        Some(c) if c.eq_ignore_ascii_case("VISIONOS") => true,
-        Some(c) if c.eq_ignore_ascii_case("ANDROID") || c.eq_ignore_ascii_case("IOS") => {
-            !(has_bui && dur_sec.is_some_and(|d| d > 55.0))
-        }
-        _ => false,
-    }
-}
-
-/// Strips GoogleVideo throttling/streaming query params (`alr`, `rn`, `rbuf`, `ump`, `sabr`, and
-/// unsigned `range` unless listed in `sparams`) and extracts parsed `clen` if present.
-pub fn sanitize_googlevideo_url(raw_url: &str) -> (String, Option<u64>) {
-    let Ok(parsed) = Url::parse(raw_url.trim()) else {
-        return (raw_url.to_string(), None);
-    };
-    let Some(raw_query) = parsed.query() else {
-        return (raw_url.to_string(), None);
-    };
-    if raw_query.is_empty() {
-        return (raw_url.to_string(), None);
-    }
-
-    let mut parsed_clen: Option<u64> = None;
-    let mut range_is_signed = false;
-    let pairs: Vec<&str> = raw_query.split('&').filter(|p| !p.is_empty()).collect();
-
-    for &pair in &pairs {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        let decoded = percent_decode_lossy(v);
-        if k.eq_ignore_ascii_case("clen")
-            && let Ok(cl) = decoded.parse::<u64>()
-            && cl > 0
-        {
-            parsed_clen = Some(cl);
-        } else if k.eq_ignore_ascii_case("sparams") {
-            for sp in decoded.split(',') {
-                if sp.trim().eq_ignore_ascii_case("range") {
-                    range_is_signed = true;
-                }
-            }
-        }
-    }
-
-    let mut kept = Vec::with_capacity(pairs.len());
-    for &pair in &pairs {
-        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
-        if key.eq_ignore_ascii_case("alr")
-            || key.eq_ignore_ascii_case("rn")
-            || key.eq_ignore_ascii_case("rbuf")
-            || key.eq_ignore_ascii_case("ump")
-            || key.eq_ignore_ascii_case("sabr")
-        {
-            continue;
-        }
-        if !range_is_signed && key.eq_ignore_ascii_case("range") {
-            continue;
-        }
-        kept.push(pair);
-    }
-
-    let mut base = parsed.clone();
-    base.set_query(None);
-    base.set_fragment(None);
-    let mut out = base.to_string();
-    if !kept.is_empty() {
-        out.push('?');
-        out.push_str(&kept.join("&"));
-    }
-    if let Some(frag) = parsed.fragment() {
-        out.push('#');
-        out.push_str(frag);
-    }
-    (out, parsed_clen)
 }
 
 /// Returns GoogleVideo burst slice cap (`1 MiB` for audio, `4 MiB` for video), or `None` for non-GoogleVideo URLs.
@@ -246,34 +164,6 @@ pub fn parse_retry_after_secs(header_val: &str) -> Option<u64> {
         }
     }
     None
-}
-
-fn percent_decode_lossy(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn parse_content_range_header(raw: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -683,11 +573,31 @@ impl DynamicSegmentEngine {
                     target_path = new_target;
                 }
             }
-        } else if matches!(probe.status_code, 401 | 403)
-            && item.source_tab_id >= 0
-            && !is_direct_mobile_googlevideo_url(&effective_url)
-        {
-            direct_relay_fallback_status = Some(probe.status_code);
+        } else {
+            if !probe.server_ip.is_empty() {
+                item.server_ip = probe.server_ip.clone();
+                item.server_country_code = probe.server_country_code.clone();
+            }
+            if matches!(probe.status_code, 401 | 403)
+                && item.source_tab_id >= 0
+                && !is_direct_mobile_googlevideo_url(&effective_url)
+            {
+                direct_relay_fallback_status = Some(probe.status_code);
+            }
+        }
+
+        if is_real_googlevideo_domain(&effective_url) {
+            let (_, gv_clen) = sanitize_googlevideo_url(&effective_url);
+            if let Some(c) = gv_clen
+                && c > 0
+            {
+                if item.total_bytes <= 0
+                    && let Ok(c_i64) = i64::try_from(c)
+                {
+                    item.total_bytes = c_i64;
+                }
+                item.resume_supported = true;
+            }
         }
 
         // Zero-byte file fast path
@@ -814,8 +724,25 @@ impl DynamicSegmentEngine {
                 }
                 let _ = disk_len;
 
-                item.set_status(DownloadStatus::Downloading, "Receiving data...");
+                item.set_status(DownloadStatus::Downloading, "Downloading");
                 item.segments = table.to_persisted_segments(&item.part_file_path);
+                if let Some(ref pcb) = progress_cb {
+                    pcb(TransferProgress {
+                        downloaded_bytes: table.total_downloaded(),
+                        total_bytes: total_opt,
+                        speed_bps: 0.0,
+                        eta_seconds: None,
+                        active_workers: table.allocated_len(),
+                        status: DownloadStatus::Downloading,
+                        status_text: "Downloading".to_string(),
+                        resume_supported: Some(item.resume_supported),
+                        server_ip: (!item.server_ip.is_empty()).then(|| item.server_ip.clone()),
+                        server_country_code: (!item.server_country_code.is_empty())
+                            .then(|| item.server_country_code.clone()),
+                        segments: Some(item.segments.clone()),
+                        preserve_byte_totals: false,
+                    });
+                }
 
                 let gv_slice_cap = if item.resume_supported {
                     googlevideo_burst_slice_bytes(&effective_url)
@@ -951,6 +878,29 @@ impl DynamicSegmentEngine {
             None => part_file.len().map_err(map_win32)?,
         };
         self.disk_pool.flush_all(part_file.clone()).await?;
+        if item.has_companion_audio() {
+            drop(part_file);
+            let actual_len = std::fs::metadata(&part_path)?.len();
+            if actual_len != final_len {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "finalized .mhs.part length mismatch: expected {final_len} bytes, found {actual_len} bytes"
+                ))));
+            }
+            let len_i64 = i64::try_from(final_len).unwrap_or(i64::MAX);
+            item.total_bytes = len_i64;
+            item.downloaded_bytes = len_i64;
+            item.set_status(DownloadStatus::Rebuilding, "Downloading audio track...");
+            return Ok(TransferOutcome {
+                target_path: part_path,
+                total_bytes: final_len,
+                sha256_hex: String::new(),
+                used_browser_relay,
+                fell_back_to_single_stream,
+                restarted_from_overlap_mismatch,
+                steals_performed,
+            });
+        }
+
         let (sha256_hex, hashed_len) = self
             .disk_pool
             .compute_sha256_and_len(part_file.clone())
@@ -987,20 +937,60 @@ impl DynamicSegmentEngine {
         cancel: &CancellationToken,
         progress_cb: Option<ProgressCallback>,
     ) -> MhsResult<u64> {
+        let server_ip = (!item.server_ip.is_empty()).then(|| item.server_ip.clone());
+        let server_cc =
+            (!item.server_country_code.is_empty()).then(|| item.server_country_code.clone());
         let cb: Option<RelayProgressCallback> = progress_cb.map(|pcb| {
+            let started = Instant::now();
+            let rate_state = Arc::new(Mutex::new((started, 0u64, 0.0f64)));
             let arc: RelayProgressCallback = Arc::new(move |got, rep_total| {
+                let now = Instant::now();
+                let speed_bps = {
+                    let mut st = rate_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let dt_ms = now.saturating_duration_since(st.0).as_millis();
+                    if dt_ms >= 200 || st.2 <= 1.0 {
+                        let eff_ms = if st.2 <= 1.0 && dt_ms < 50 {
+                            now.saturating_duration_since(started).as_millis().max(100)
+                        } else {
+                            dt_ms.max(1)
+                        };
+                        let delta = got.saturating_sub(st.1);
+                        let inst = (delta as f64 * 1000.0) / (eff_ms as f64);
+                        st.2 = if st.2 <= 1.0 {
+                            inst
+                        } else {
+                            (st.2 * 0.65) + (inst * 0.35)
+                        };
+                        st.0 = now;
+                        st.1 = got;
+                    }
+                    st.2
+                };
                 let total_opt = if rep_total > 0 {
                     Some(rep_total as u64)
                 } else {
                     None
                 };
+                let eta_seconds = total_opt.and_then(|tot| {
+                    if tot > got && speed_bps > 10.0 {
+                        Some(((tot - got) as f64 / speed_bps) as i64)
+                    } else {
+                        None
+                    }
+                });
                 pcb(TransferProgress {
                     downloaded_bytes: got,
                     total_bytes: total_opt,
-                    speed_bps: 0.0,
-                    eta_seconds: None,
+                    speed_bps,
+                    eta_seconds,
                     active_workers: 1,
+                    status: DownloadStatus::Downloading,
                     status_text: "Receiving via Browser Bridge...".into(),
+                    resume_supported: Some(false),
+                    server_ip: server_ip.clone(),
+                    server_country_code: server_cc.clone(),
+                    segments: None,
+                    preserve_byte_totals: false,
                 });
             });
             arc
@@ -1358,20 +1348,25 @@ impl DynamicSegmentEngine {
                                     None
                                 }
                             });
-                            let pct = params.total_opt.map_or(0.0, |t| {
-                                if t == 0 {
-                                    100.0
-                                } else {
-                                    ((cur_bytes as f64 * 100.0) / t as f64).clamp(0.0, 100.0)
-                                }
-                            });
                             pcb(TransferProgress {
                                 downloaded_bytes: cur_bytes,
                                 total_bytes: params.total_opt,
                                 speed_bps: smoothed_bps,
                                 eta_seconds,
                                 active_workers: active_workers.len(),
-                                status_text: format!("{pct:.1}%"),
+                                status: DownloadStatus::Downloading,
+                                status_text: "Downloading".to_string(),
+                                resume_supported: Some(params.item.resume_supported),
+                                server_ip: (!params.item.server_ip.is_empty())
+                                    .then(|| params.item.server_ip.clone()),
+                                server_country_code: (!params.item.server_country_code.is_empty())
+                                    .then(|| params.item.server_country_code.clone()),
+                                segments: Some(
+                                    params
+                                        .table
+                                        .to_persisted_segments(&params.item.part_file_path),
+                                ),
+                                preserve_byte_totals: false,
                             });
                             last_progress_bytes = cur_bytes;
                             last_progress_at = check_now;
@@ -1392,6 +1387,34 @@ impl DynamicSegmentEngine {
             return Err(MhsError::Io(io::Error::other(
                 "One or more download segments terminated incomplete.",
             )));
+        }
+
+        if let Some(ref pcb) = params.progress_cb {
+            let completed_bytes = params.table.total_downloaded();
+            let effective_total = params
+                .total_opt
+                .filter(|&t| t > 0)
+                .unwrap_or(completed_bytes);
+            pcb(TransferProgress {
+                downloaded_bytes: effective_total,
+                total_bytes: Some(effective_total),
+                speed_bps: 0.0,
+                eta_seconds: None,
+                active_workers: 0,
+                status: DownloadStatus::Rebuilding,
+                status_text: "Finalizing...".to_string(),
+                resume_supported: Some(params.item.resume_supported),
+                server_ip: (!params.item.server_ip.is_empty())
+                    .then(|| params.item.server_ip.clone()),
+                server_country_code: (!params.item.server_country_code.is_empty())
+                    .then(|| params.item.server_country_code.clone()),
+                segments: Some(
+                    params
+                        .table
+                        .to_persisted_segments(&params.item.part_file_path),
+                ),
+                preserve_byte_totals: false,
+            });
         }
 
         Ok(CoordResult::Completed {
@@ -1713,10 +1736,27 @@ async fn run_segment_worker(
             });
         }
 
-        // Handle server ignoring Range (HTTP 200 instead of 206 Partial Content)
+        // Handle server ignoring Range (HTTP 200 instead of 206 Partial Content).
+        // Non-mobile googlevideo.com requests rewrite Range to `&range=start-end` and expect 200 OK slice bodies.
+        let uses_gv_query_range = is_real_googlevideo_domain(&ctx.effective_url)
+            && !is_direct_mobile_googlevideo_url(&ctx.effective_url)
+            && req_start.is_some()
+            && req_end.is_some();
         if ctx.resume_supported && status == 200 {
-            let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
-            return WorkerExitReason::Http200Fallback(pass_resp);
+            if uses_gv_query_range {
+                if let (Some(rs), Some(re)) = (req_start, req_end) {
+                    let expected_span = re.saturating_sub(rs).saturating_add(1);
+                    if let Some(cl) = resp.content_length()
+                        && cl > expected_span
+                    {
+                        let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
+                        return WorkerExitReason::Http200Fallback(pass_resp);
+                    }
+                }
+            } else {
+                let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
+                return WorkerExitReason::Http200Fallback(pass_resp);
+            }
         }
 
         if !ctx.resume_supported && status == 206 {

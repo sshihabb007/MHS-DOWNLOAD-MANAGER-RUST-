@@ -442,6 +442,34 @@ grid_alt = "#162A40"
         dark_rt.colorref(ColorToken::FooterPillGreenText),
         RgbColor::new(0x10, 0xB9, 0x81).to_colorref()
     );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::ProgressBarTrack),
+        RgbColor::new(0x18, 0x1B, 0x26).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::ProgressBarBorder),
+        RgbColor::new(0x2A, 0x30, 0x44).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::ProgressBarGradStart),
+        RgbColor::new(0x38, 0xBD, 0xF8).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::ProgressBarGradEnd),
+        RgbColor::new(0x8B, 0x5C, 0xF6).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::SegmentMapFill),
+        RgbColor::new(0x7C, 0x5C, 0xFF).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::SegmentMapMarker),
+        RgbColor::new(0x38, 0xBD, 0xF8).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::ProgressBarLabelText),
+        RgbColor::new(0xFF, 0xFF, 0xFF).to_colorref()
+    );
     let add_grad = dark_rt.ribbon_icon_gradient(RibbonIconKind::AddUrl, true);
     assert!((add_grad.top[1] - 232.0 / 255.0).abs() < 1e-4);
     let dis_dark = dark_rt.ribbon_icon_gradient(RibbonIconKind::Resume, false);
@@ -462,6 +490,18 @@ grid_alt = "#162A40"
     );
     let dis_light = light_rt.ribbon_icon_gradient(RibbonIconKind::Resume, false);
     assert!((dis_light.top[0] - 156.0 / 255.0).abs() < 1e-4);
+    assert_eq!(
+        light_rt.colorref(ColorToken::ProgressBarTrack),
+        RgbColor::new(0xE2, 0xE8, 0xF0).to_colorref()
+    );
+    assert_eq!(
+        light_rt.colorref(ColorToken::ProgressBarBorder),
+        RgbColor::new(0xCB, 0xD5, 0xE1).to_colorref()
+    );
+    assert_eq!(
+        light_rt.colorref(ColorToken::ProgressBarLabelText),
+        RgbColor::new(0x0F, 0x17, 0x2A).to_colorref()
+    );
 
     // Smoke-test Direct2D gradient brush, round stroke style & app logo ICO decoding on WARP
     let _lock = WIN32_HANDLE_TEST_LOCK
@@ -516,6 +556,34 @@ grid_alt = "#162A40"
             },
         )
         .expect("linear gradient brush must succeed on WARP");
+    let grad_start = dark_rt.rgb(ColorToken::ProgressBarGradStart).to_f32_rgba();
+    let grad_end = dark_rt.rgb(ColorToken::ProgressBarGradEnd).to_f32_rgba();
+    let horiz_bounds = D2D_RECT_F {
+        left: 100.0,
+        top: 8.0,
+        right: 260.0,
+        bottom: 30.0,
+    };
+    let _horiz_brush = b_cache
+        .get_or_create_horizontal_gradient_on_context(
+            dc,
+            warp.device_epoch(),
+            grad_start,
+            grad_end,
+            horiz_bounds,
+        )
+        .expect("horizontal gradient brush must succeed on WARP");
+    let hits_before = b_cache.cache_hits();
+    let _horiz_brush_cached = b_cache
+        .get_or_create_horizontal_gradient_on_context(
+            dc,
+            warp.device_epoch(),
+            grad_start,
+            grad_end,
+            horiz_bounds,
+        )
+        .expect("cached horizontal gradient brush reuse");
+    assert!(b_cache.cache_hits() > hits_before);
     let _ = target.end_draw_and_present(0).expect("present");
     drop(target);
     drop(logo_win);

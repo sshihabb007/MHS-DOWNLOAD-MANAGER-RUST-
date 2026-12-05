@@ -102,6 +102,8 @@ pub struct AddDownloadRequest {
     pub auth_user: Option<String>,
     pub auth_password: Option<String>,
     pub max_connections: Option<i32>,
+    #[serde(default)]
+    pub resume_supported: Option<bool>,
 }
 
 impl Default for AddDownloadRequest {
@@ -145,6 +147,7 @@ impl Default for AddDownloadRequest {
             auth_user: None,
             auth_password: None,
             max_connections: None,
+            resume_supported: None,
         }
     }
 }
@@ -251,6 +254,7 @@ struct ActiveTransferEntry {
     eta_seconds: i64,
     active_workers: usize,
     last_quota_bytes: u64,
+    torrent_pieces: Vec<u8>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -448,8 +452,11 @@ impl AppKernel {
         let auto_updater = Arc::new(AutoUpdater::new(policy.clone()));
         #[cfg(feature = "torrent")]
         let torrent_service = Arc::new(TorrentService::with_policy(cfg.clone(), policy.clone()));
-        let post_processor =
-            Arc::new(DownloadPostProcessor::new(policy.clone()).with_store(store.clone()));
+        let post_processor = Arc::new(
+            DownloadPostProcessor::new(policy.clone())
+                .with_store(store.clone())
+                .with_disk_pool(disk_pool.clone()),
+        );
 
         let mut scheduler = QueueScheduler::new();
         scheduler.initialize_periodic_sync_on_startup(&cfg, &items, Utc::now());
@@ -910,6 +917,9 @@ impl AppKernel {
             && sz >= 0
         {
             item.total_bytes = sz;
+        }
+        if let Some(resume) = req.resume_supported {
+            item.resume_supported = resume;
         }
         if let Some(ref r) = req.referer {
             item.referer = r.clone();
@@ -2065,6 +2075,7 @@ impl AppKernel {
                     eta_seconds: -1,
                     active_workers: 0,
                     last_quota_bytes: initial_bytes,
+                    torrent_pieces: Vec::new(),
                     join_handle: None,
                 },
             );
@@ -2788,7 +2799,7 @@ impl AppKernel {
         };
 
         let active_paths = self.collect_active_target_paths(&item_id);
-        let post = self
+        let post = match self
             .post_processor
             .process(
                 work_item,
@@ -2796,9 +2807,43 @@ impl AppKernel {
                 &primary_path,
                 &active_paths,
                 cancel.clone(),
-                Some(progress_cb),
+                Some(progress_cb.clone()),
             )
-            .await?;
+            .await
+        {
+            Ok(post) => post,
+            Err(MhsError::HttpStatus { status: 403, .. })
+                if !cancel.is_cancelled()
+                    && is_googlevideo_url(&work_item.audio_companion_url)
+                    && primary_path.is_file() =>
+            {
+                if let Some((_fresh_video, fresh_audio)) =
+                    self.try_refresh_googlevideo_url(work_item).await
+                    && let Some(next_audio) = fresh_audio
+                    && !next_audio.trim().is_empty()
+                {
+                    work_item.audio_companion_url = next_audio;
+                    self.sync_live_item_metadata(&item_id, run_id, work_item);
+                    let active_paths_retry = self.collect_active_target_paths(&item_id);
+                    self.post_processor
+                        .process(
+                            work_item,
+                            work_cfg,
+                            &primary_path,
+                            &active_paths_retry,
+                            cancel.clone(),
+                            Some(progress_cb),
+                        )
+                        .await?
+                } else {
+                    return Err(MhsError::HttpStatus {
+                        status: 403,
+                        message: "HTTP 403 Forbidden fetching companion audio stream".to_string(),
+                    });
+                }
+            }
+            Err(err) => return Err(err),
+        };
         Ok(post.final_path)
     }
 
@@ -2945,6 +2990,15 @@ impl AppKernel {
                 } else {
                     -1
                 };
+            let piece_cap = snap.piece_states.len().min(512);
+            if entry.torrent_pieces.len() != piece_cap
+                || entry.torrent_pieces != snap.piece_states[..piece_cap]
+            {
+                entry.torrent_pieces.clear();
+                entry
+                    .torrent_pieces
+                    .extend_from_slice(&snap.piece_states[..piece_cap]);
+            }
             let delta = snap.downloaded_bytes.saturating_sub(entry.last_quota_bytes);
             if snap.downloaded_bytes > entry.last_quota_bytes {
                 entry.last_quota_bytes = snap.downloaded_bytes;
@@ -3048,13 +3102,22 @@ impl AppKernel {
                     }
                 }
             }
+            let preserve_byte_totals = upd.downloaded_bytes.is_none() && upd.total_bytes.is_none();
             let dl = upd.downloaded_bytes.unwrap_or(0).max(0) as u64;
             let total = upd
                 .total_bytes
                 .and_then(|t| u64::try_from(t).ok())
                 .filter(|&t| t > 0);
             let speed = upd.speed_bps.unwrap_or(0.0);
-            let eta = if speed > 1.0
+            let is_merging =
+                upd.status_text.starts_with("Merging") || upd.status_text.starts_with("Finalizing");
+            let status = if is_merging {
+                DownloadStatus::Rebuilding
+            } else {
+                DownloadStatus::Downloading
+            };
+            let eta = if !preserve_byte_totals
+                && speed > 1.0
                 && let Some(t) = total
                 && t > dl
             {
@@ -3067,8 +3130,15 @@ impl AppKernel {
                 total_bytes: total,
                 speed_bps: speed,
                 eta_seconds: eta,
-                active_workers: 1,
+                active_workers: if status == DownloadStatus::Rebuilding {
+                    0
+                } else {
+                    1
+                },
+                status,
                 status_text: upd.status_text,
+                preserve_byte_totals,
+                ..Default::default()
             });
         })
     }
@@ -3089,8 +3159,13 @@ impl AppKernel {
             if let Some(it) = items.iter_mut().find(|i| i.id == item_id) {
                 it.url = work_item.url.clone();
                 it.file_name = work_item.file_name.clone();
+                it.audio_companion_url = work_item.audio_companion_url.clone();
                 it.is_torrent = work_item.is_torrent;
                 it.max_connections = work_item.max_connections;
+                it.resume_supported = work_item.resume_supported;
+                if work_item.total_bytes > 0 {
+                    it.total_bytes = work_item.total_bytes;
+                }
             }
         }
         self.snapshot_bus.advance_state_epoch();
@@ -3120,12 +3195,41 @@ impl AppKernel {
                 .find(|(k, _)| k.eq_ignore_ascii_case("itag"))
                 .and_then(|(_, v)| v.parse::<i32>().ok())
         });
+        let target_audio_itag = Url::parse(work_item.audio_companion_url.trim())
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("itag"))
+                    .and_then(|(_, v)| v.parse::<i32>().ok())
+            });
+        let resolve_fresh_audio = |preferred_url: &str| -> Option<String> {
+            if !preferred_url.trim().is_empty() {
+                return Some(preferred_url.to_string());
+            }
+            if let Some(a_itag) = target_audio_itag
+                && let Some(a_stream) = reply
+                    .streams
+                    .iter()
+                    .find(|s| s.itag == a_itag && s.has_audio && !s.url.trim().is_empty())
+            {
+                return Some(a_stream.url.clone());
+            }
+            None
+        };
 
         if let Some(itag) = target_itag
             && let Some(matched) = reply.streams.iter().find(|s| s.itag == itag)
         {
-            let audio = (!matched.audio_companion_url.trim().is_empty())
-                .then(|| matched.audio_companion_url.clone());
+            let audio = resolve_fresh_audio(&matched.audio_companion_url).or_else(|| {
+                if !work_item.audio_companion_url.trim().is_empty() {
+                    select_best_stream_pair(&reply, &work_item.quality_label, false)
+                        .1
+                        .map(|c| c.url)
+                        .filter(|u| !u.trim().is_empty())
+                } else {
+                    None
+                }
+            });
             return Some((matched.url.clone(), audio));
         }
 
@@ -3177,11 +3281,15 @@ impl AppKernel {
                 entry.speed_bps = prog.speed_bps;
                 entry.eta_seconds = prog.eta_seconds.unwrap_or(-1);
                 entry.active_workers = prog.active_workers;
-                let delta = prog.downloaded_bytes.saturating_sub(entry.last_quota_bytes);
-                if prog.downloaded_bytes > entry.last_quota_bytes {
-                    entry.last_quota_bytes = prog.downloaded_bytes;
+                if prog.preserve_byte_totals {
+                    0
+                } else {
+                    let delta = prog.downloaded_bytes.saturating_sub(entry.last_quota_bytes);
+                    if prog.downloaded_bytes > entry.last_quota_bytes {
+                        entry.last_quota_bytes = prog.downloaded_bytes;
+                    }
+                    delta
                 }
-                delta
             };
 
             let mut quota_tripped = false;
@@ -3206,11 +3314,30 @@ impl AppKernel {
             {
                 let mut items = kernel.items.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(it) = items.iter_mut().find(|i| i.id == item_id) {
-                    it.downloaded_bytes = i64::try_from(prog.downloaded_bytes).unwrap_or(i64::MAX);
-                    if let Some(total) = prog.total_bytes
-                        && total > 0
+                    if !prog.preserve_byte_totals {
+                        it.downloaded_bytes =
+                            i64::try_from(prog.downloaded_bytes).unwrap_or(i64::MAX);
+                        if let Some(total) = prog.total_bytes
+                            && total > 0
+                        {
+                            it.total_bytes = i64::try_from(total).unwrap_or(i64::MAX);
+                        }
+                    }
+                    if let Some(resume) = prog.resume_supported {
+                        it.resume_supported = resume;
+                    }
+                    if let Some(ref ip) = prog.server_ip
+                        && !ip.is_empty()
                     {
-                        it.total_bytes = i64::try_from(total).unwrap_or(i64::MAX);
+                        it.server_ip = ip.clone();
+                    }
+                    if let Some(ref cc) = prog.server_country_code
+                        && !cc.is_empty()
+                    {
+                        it.server_country_code = cc.clone();
+                    }
+                    if let Some(ref segs) = prog.segments {
+                        it.segments = segs.clone();
                     }
                     if quota_tripped {
                         it.set_status(DownloadStatus::Paused, "Paused (Quota limit reached)");
@@ -3222,7 +3349,7 @@ impl AppKernel {
                         } else {
                             "Downloading...".to_string()
                         };
-                        it.set_status(DownloadStatus::Downloading, &label);
+                        it.set_status(prog.status, &label);
                     }
                 }
             }
@@ -3230,6 +3357,8 @@ impl AppKernel {
             kernel.snapshot_bus.advance_state_epoch();
             if quota_tripped {
                 cancel.cancel();
+                kernel.publish_snapshot_immediate();
+            } else if prog.status == DownloadStatus::Rebuilding && prog.speed_bps == 0.0 {
                 kernel.publish_snapshot_immediate();
             } else {
                 kernel.publish_snapshot_coalesced();
@@ -3612,6 +3741,7 @@ impl AppKernel {
             torrent_listen_port: live.map_or(0, |l| l.listen_port),
             active_workers: live.map_or(0, |l| l.active_workers),
             segments: it.segments.clone(),
+            torrent_pieces: live.map_or_else(Vec::new, |l| l.torrent_pieces.clone()),
         }
     }
 

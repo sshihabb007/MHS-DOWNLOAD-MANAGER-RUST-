@@ -39,7 +39,7 @@ pub use layout::{
 pub use ribbon::{QueueDropdownItem, RibbonActionId, RibbonBar, RibbonDropdownAction, RibbonHit};
 pub use segment_map::{
     MAX_HTTP_SEGMENTS, PieceState, SegmentMapBar, SegmentRect, SegmentVisualState,
-    TORRENT_BITMAP_BUCKETS,
+    TORRENT_BITMAP_BUCKETS, classify_http_segment_state,
 };
 pub use sidebar::{LocalStorageCard, SidebarFilterId, SidebarHit, TransfersSidebar};
 pub use sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
@@ -318,6 +318,12 @@ pub enum DrawCommand {
         radius: f32,
         color: ThemeColor,
     },
+    FillRoundedRectHorizontalGradient {
+        rect: RectF,
+        radius: f32,
+        start: ThemeColor,
+        end: ThemeColor,
+    },
     StrokeRect {
         rect: RectF,
         stroke_width: f32,
@@ -491,6 +497,26 @@ impl DrawList {
             radius,
             color: color.into(),
         });
+    }
+
+    #[inline]
+    pub fn fill_rounded_rect_horizontal_gradient(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        start: impl Into<ThemeColor>,
+        end: impl Into<ThemeColor>,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands
+            .push(DrawCommand::FillRoundedRectHorizontalGradient {
+                rect,
+                radius,
+                start: start.into(),
+                end: end.into(),
+            });
     }
 
     #[inline]
@@ -816,6 +842,29 @@ pub fn render_draw_list(
                     .into();
                 unsafe {
                     dc.FillRoundedRectangle(&rr, brush);
+                }
+            }
+            DrawCommand::FillRoundedRectHorizontalGradient {
+                rect,
+                radius,
+                start,
+                end,
+            } => {
+                let rr = rect.to_d2d_rounded(radius);
+                let sc = start.resolve(palette);
+                let ec = end.resolve(palette);
+                let epoch = brushes.epoch();
+                let grad_brush: &ID2D1Brush = brushes
+                    .get_or_create_horizontal_gradient_on_context(
+                        dc,
+                        epoch,
+                        [sc.r, sc.g, sc.b, sc.a],
+                        [ec.r, ec.g, ec.b, ec.a],
+                        rect.to_d2d(),
+                    )?
+                    .into();
+                unsafe {
+                    dc.FillRoundedRectangle(&rr, grad_brush);
                 }
             }
             DrawCommand::StrokeRect {

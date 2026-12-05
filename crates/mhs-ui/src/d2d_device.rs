@@ -229,6 +229,7 @@ pub struct BrushCache {
     last_dc_raw: usize,
     brushes: HashMap<(u64, u32), ID2D1SolidColorBrush>,
     linear_gradients: HashMap<(u64, u32, u32, u32), ID2D1LinearGradientBrush>,
+    horizontal_gradients: HashMap<(u64, u32, u32), ID2D1LinearGradientBrush>,
     app_logo_bitmap: Option<(u64, ID2D1Bitmap1)>,
     round_stroke_style: Option<(usize, ID2D1StrokeStyle)>,
     cache_hits: u64,
@@ -264,6 +265,7 @@ impl BrushCache {
     pub fn clear(&mut self) {
         self.brushes.clear();
         self.linear_gradients.clear();
+        self.horizontal_gradients.clear();
         self.app_logo_bitmap = None;
         self.last_dc_raw = 0;
     }
@@ -272,6 +274,7 @@ impl BrushCache {
         if self.current_epoch != epoch {
             self.brushes.clear();
             self.linear_gradients.clear();
+            self.horizontal_gradients.clear();
             self.app_logo_bitmap = None;
             self.current_epoch = epoch;
         }
@@ -283,6 +286,7 @@ impl BrushCache {
         if self.last_dc_raw != 0 && self.last_dc_raw != dc_raw {
             self.brushes.clear();
             self.linear_gradients.clear();
+            self.horizontal_gradients.clear();
             self.app_logo_bitmap = None;
             self.current_epoch = self.current_epoch.wrapping_add(1);
         }
@@ -435,6 +439,93 @@ impl BrushCache {
         unsafe {
             brush.SetStartPoint(to_d2d_vec2(bounds.left, bounds.top));
             brush.SetEndPoint(to_d2d_vec2(bounds.left, bounds.bottom));
+        }
+        Ok(brush)
+    }
+
+    /// Returns a cached 2-stop horizontal [`ID2D1LinearGradientBrush`] (`0.0` -> `1.0`)
+    /// configured with `bounds` left-to-right start/end points (`(bounds.left, bounds.top)` to
+    /// `(bounds.right, bounds.top)`), cached cleanly per `device_epoch`.
+    pub fn get_or_create_horizontal_gradient_on_context(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        device_epoch: u64,
+        start_rgba: [f32; 4],
+        end_rgba: [f32; 4],
+        bounds: D2D_RECT_F,
+    ) -> MhsResult<&ID2D1LinearGradientBrush> {
+        let dc_raw = ctx.as_raw() as usize;
+        let dc_changed = self.last_dc_raw != 0 && self.last_dc_raw != dc_raw;
+        if dc_changed || self.current_epoch != device_epoch {
+            self.brushes.clear();
+            self.linear_gradients.clear();
+            self.horizontal_gradients.clear();
+            self.app_logo_bitmap = None;
+            self.current_epoch = if dc_changed && self.current_epoch == device_epoch {
+                device_epoch.wrapping_add(1)
+            } else {
+                device_epoch
+            };
+        }
+        self.last_dc_raw = dc_raw;
+
+        let key = (
+            self.current_epoch,
+            f32_rgba_to_u32(start_rgba),
+            f32_rgba_to_u32(end_rgba),
+        );
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.horizontal_gradients.entry(key)
+        {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: start_rgba[0],
+                        g: start_rgba[1],
+                        b: start_rgba[2],
+                        a: start_rgba[3],
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: end_rgba[0],
+                        g: end_rgba[1],
+                        b: end_rgba[2],
+                        a: end_rgba[3],
+                    },
+                },
+            ];
+            let rt: &ID2D1RenderTarget = ctx;
+            let collection = unsafe {
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            }
+            .map_err(|e| {
+                MhsError::Internal(format!(
+                    "CreateGradientStopCollection(horizontal) failed: {e}"
+                ))
+            })?;
+            let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: to_d2d_vec2(bounds.left, bounds.top),
+                endPoint: to_d2d_vec2(bounds.right, bounds.top),
+            };
+            let brush = unsafe { rt.CreateLinearGradientBrush(&grad_props, None, &collection) }
+                .map_err(|e| {
+                    MhsError::Internal(format!("CreateLinearGradientBrush(horizontal) failed: {e}"))
+                })?;
+            entry.insert(brush);
+        } else {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+        }
+
+        let brush = self
+            .horizontal_gradients
+            .get(&key)
+            .expect("inserted horizontal gradient");
+        unsafe {
+            brush.SetStartPoint(to_d2d_vec2(bounds.left, bounds.top));
+            brush.SetEndPoint(to_d2d_vec2(bounds.right, bounds.top));
         }
         Ok(brush)
     }

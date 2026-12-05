@@ -53,7 +53,8 @@ use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
     Button, ButtonVariant, Checkbox, ClipboardBackend, DrawList, Dropdown, ModalDialogFrame,
-    PointF, RectF, Slider, SpeedUnit, TabNavKey, TabStrip, TextDrawStyle, TextInput, TextInputKey,
+    PieceState, PointF, RectF, Slider, SpeedUnit, TabNavKey, TabStrip, TextDrawStyle, TextInput,
+    TextInputKey,
 };
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 0x0101;
@@ -608,7 +609,13 @@ impl UiRouter {
         if let Some(ActiveDialog::Progress(ref mut dlg)) = self.active
             && let Some(row) = snapshot.items.iter().find(|r| r.id == dlg.download_id)
         {
-            dlg.update_from_row(row, None);
+            let pieces: Vec<PieceState> = row
+                .torrent_pieces
+                .iter()
+                .copied()
+                .map(PieceState::from)
+                .collect();
+            dlg.update_from_row(row, (!pieces.is_empty()).then_some(pieces.as_slice()));
         }
         if let Some(ActiveDialog::AutoUpdater(ref mut dlg)) = self.active {
             dlg.apply_update_status(&snapshot.update_status);
@@ -3433,6 +3440,7 @@ fn placeholder_row() -> DownloadRowView {
         torrent_listen_port: 0,
         active_workers: 0,
         segments: Vec::new(),
+        torrent_pieces: Vec::new(),
     }
 }
 

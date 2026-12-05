@@ -715,6 +715,11 @@ impl DownloadItem {
         ((self.downloaded_bytes as f64 * 100.0) / self.total_bytes as f64).clamp(0.0, 100.0)
     }
 
+    /// Returns `true` when this download has a companion audio stream URL requiring post-muxing.
+    pub fn has_companion_audio(&self) -> bool {
+        !self.audio_companion_url.trim().is_empty()
+    }
+
     /// Summarizes boolean job/protocol flags as a [`DownloadCapabilities`] bitset.
     pub fn capabilities(&self) -> DownloadCapabilities {
         let mut flags = DownloadCapabilities::empty();

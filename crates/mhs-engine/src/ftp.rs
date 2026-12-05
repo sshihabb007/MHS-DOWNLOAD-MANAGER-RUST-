@@ -451,17 +451,51 @@ impl FtpDownloader {
                 opened
             };
 
+            item.resume_supported = true;
             item.set_status(
                 DownloadStatus::Downloading,
                 "Receiving multi-segment FTP data...",
             );
 
+            let server_ip_opt = (!item.server_ip.is_empty()).then(|| item.server_ip.clone());
+            let server_cc_opt =
+                (!item.server_country_code.is_empty()).then(|| item.server_country_code.clone());
             let total_downloaded = Arc::new(AtomicU64::new(
                 item.segments
                     .iter()
                     .map(|s| s.downloaded_bytes.max(0) as u64)
                     .sum(),
             ));
+            let seg_downloaded: Arc<Vec<AtomicU64>> = Arc::new(
+                item.segments
+                    .iter()
+                    .map(|s| AtomicU64::new(s.downloaded_bytes.max(0) as u64))
+                    .collect(),
+            );
+            let seg_progress_state = Arc::new(std::sync::Mutex::new((
+                item.segments.clone(),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            )));
+            if let Some(ref cb) = progress_cb {
+                let init_dl = total_downloaded.load(Ordering::Acquire);
+                cb(TransferProgress {
+                    downloaded_bytes: init_dl,
+                    total_bytes: Some(total_bytes),
+                    speed_bps: 0.0,
+                    eta_seconds: None,
+                    active_workers: desired_conns,
+                    status: DownloadStatus::Downloading,
+                    status_text: "Downloading".to_string(),
+                    resume_supported: Some(true),
+                    server_ip: server_ip_opt.clone(),
+                    server_country_code: server_cc_opt.clone(),
+                    segments: Some(item.segments.clone()),
+                    preserve_byte_totals: false,
+                });
+            }
+
             let batch_cancel = cancel.child_token();
             let started_at = Instant::now();
             let mut join_set: JoinSet<MhsResult<(usize, u64)>> = JoinSet::new();
@@ -485,6 +519,10 @@ impl FtpDownloader {
                 let item_lim = item_limiter.clone();
                 let glob_lim = self.global_limiter.clone();
                 let dl_counter = total_downloaded.clone();
+                let seg_dl_counters = seg_downloaded.clone();
+                let seg_state = seg_progress_state.clone();
+                let w_server_ip = server_ip_opt.clone();
+                let w_server_cc = server_cc_opt.clone();
                 let w_cancel = batch_cancel.clone();
                 let pcb = progress_cb.clone();
 
@@ -533,6 +571,9 @@ impl FtpDownloader {
 
                         write_buf.extend_from_slice(&read_buf[..n]);
                         cursor = cursor.saturating_add(n as u64);
+                        if let Some(seg_counter) = seg_dl_counters.get(seg_vec_idx) {
+                            seg_counter.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                         let cur_total = dl_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
 
                         if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
@@ -543,18 +584,57 @@ impl FtpDownloader {
                         }
 
                         if let Some(ref cb) = pcb {
-                            let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
-                            cb(TransferProgress {
-                                downloaded_bytes: cur_total,
-                                total_bytes: Some(total_bytes),
-                                speed_bps: cur_total as f64 / elapsed,
-                                eta_seconds: None,
-                                active_workers: desired_conns,
-                                status_text: format!(
-                                    "{:.1}%",
-                                    ((cur_total as f64 * 100.0) / total_bytes as f64).clamp(0.0, 100.0)
-                                ),
-                            });
+                            let segs_snapshot = {
+                                let mut guard = seg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let now = Instant::now();
+                                if now.saturating_duration_since(guard.1) >= Duration::from_millis(200) {
+                                    guard.1 = now;
+                                    for (idx, seg_entry) in guard.0.iter_mut().enumerate() {
+                                        if let Some(c) = seg_dl_counters.get(idx) {
+                                            let dl = c.load(Ordering::Relaxed);
+                                            seg_entry.downloaded_bytes = dl as i64;
+                                            let seg_len = seg_entry
+                                                .end_byte
+                                                .saturating_sub(seg_entry.start_byte)
+                                                .saturating_add(1)
+                                                .max(0) as u64;
+                                            seg_entry.segment_state = if seg_len > 0 && dl >= seg_len {
+                                                "Completed.".to_string()
+                                            } else if dl > 0 {
+                                                "FTP Receiving...".to_string()
+                                            } else {
+                                                "Connecting...".to_string()
+                                            };
+                                        }
+                                    }
+                                    Some(guard.0.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(segs) = segs_snapshot {
+                                let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
+                                let speed_bps = cur_total as f64 / elapsed;
+                                let eta_seconds = if speed_bps > 1.0 && total_bytes > cur_total {
+                                    Some(((total_bytes - cur_total) as f64 / speed_bps).round() as i64)
+                                } else {
+                                    None
+                                };
+                                cb(TransferProgress {
+                                    downloaded_bytes: cur_total,
+                                    total_bytes: Some(total_bytes),
+                                    speed_bps,
+                                    eta_seconds,
+                                    active_workers: desired_conns,
+                                    status: DownloadStatus::Downloading,
+                                    status_text: "Downloading".to_string(),
+                                    resume_supported: Some(true),
+                                    server_ip: w_server_ip.clone(),
+                                    server_country_code: w_server_cc.clone(),
+                                    segments: Some(segs),
+                                    preserve_byte_totals: false,
+                                });
+                            }
                         }
                     }
 
@@ -670,6 +750,28 @@ impl FtpDownloader {
             let mut write_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
             let mut spare_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
             let started_at = Instant::now();
+            let mut last_progress_emit = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+            let server_ip_opt = (!item.server_ip.is_empty()).then(|| item.server_ip.clone());
+            let server_cc_opt =
+                (!item.server_country_code.is_empty()).then(|| item.server_country_code.clone());
+            if let Some(ref cb) = progress_cb {
+                cb(TransferProgress {
+                    downloaded_bytes: cursor,
+                    total_bytes: total_opt,
+                    speed_bps: 0.0,
+                    eta_seconds: None,
+                    active_workers: 1,
+                    status: DownloadStatus::Downloading,
+                    status_text: "Receiving FTP data...".to_string(),
+                    resume_supported: Some(item.resume_supported),
+                    server_ip: server_ip_opt.clone(),
+                    server_country_code: server_cc_opt.clone(),
+                    segments: Some(item.segments.clone()),
+                    preserve_byte_totals: false,
+                });
+            }
 
             loop {
                 if cancel.is_cancelled() {
@@ -701,15 +803,36 @@ impl FtpDownloader {
                         .await?;
                 }
 
-                if let Some(ref cb) = progress_cb {
+                if let Some(ref cb) = progress_cb
+                    && last_progress_emit.elapsed() >= Duration::from_millis(200)
+                {
+                    last_progress_emit = Instant::now();
+                    if let Some(seg) = item.segments.first_mut() {
+                        seg.downloaded_bytes = cursor as i64;
+                    }
                     let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
+                    let speed_bps = cursor.saturating_sub(resume_offset) as f64 / elapsed;
+                    let eta_seconds = if speed_bps > 1.0
+                        && let Some(tot) = total_opt
+                        && tot > cursor
+                    {
+                        Some(((tot - cursor) as f64 / speed_bps).round() as i64)
+                    } else {
+                        None
+                    };
                     cb(TransferProgress {
                         downloaded_bytes: cursor,
                         total_bytes: total_opt,
-                        speed_bps: cursor as f64 / elapsed,
-                        eta_seconds: None,
+                        speed_bps,
+                        eta_seconds,
                         active_workers: 1,
+                        status: DownloadStatus::Downloading,
                         status_text: "Receiving FTP data...".to_string(),
+                        resume_supported: Some(item.resume_supported),
+                        server_ip: server_ip_opt.clone(),
+                        server_country_code: server_cc_opt.clone(),
+                        segments: Some(item.segments.clone()),
+                        preserve_byte_totals: false,
                     });
                 }
             }
@@ -740,6 +863,29 @@ impl FtpDownloader {
             }
             (false, 1, pf)
         };
+
+        if let Some(ref cb) = progress_cb {
+            let dl_sum: u64 = item
+                .segments
+                .iter()
+                .map(|s| s.downloaded_bytes.max(0) as u64)
+                .sum();
+            cb(TransferProgress {
+                downloaded_bytes: dl_sum,
+                total_bytes: total_opt.or(Some(dl_sum)),
+                speed_bps: 0.0,
+                eta_seconds: None,
+                active_workers: 0,
+                status: DownloadStatus::Rebuilding,
+                status_text: "Finalizing...".to_string(),
+                resume_supported: Some(item.resume_supported),
+                server_ip: (!item.server_ip.is_empty()).then(|| item.server_ip.clone()),
+                server_country_code: (!item.server_country_code.is_empty())
+                    .then(|| item.server_country_code.clone()),
+                segments: Some(item.segments.clone()),
+                preserve_byte_totals: false,
+            });
+        }
 
         self.disk_pool.flush_all(part_file.clone()).await?;
         let (sha256_hex, final_len) = self

@@ -1935,3 +1935,60 @@ async fn stale_larger_part_truncated_on_unknown_len_and_relay_clears_stale_metad
         relay_payload
     );
 }
+
+#[test]
+fn segment_table_uses_1_based_indices_and_normalizes_legacy_zero_based() {
+    let table = SegmentTable::new(Some(2 * 1024 * 1024), 4, 64, true);
+    assert_eq!(table.allocated_len(), 4);
+    let initial = table.to_persisted_segments("video.mp4.mhs.part");
+    let indices: Vec<i32> = initial.iter().map(|s| s.segment_index).collect();
+    assert_eq!(indices, vec![1, 2, 3, 4]);
+
+    let stolen_idx = table
+        .try_steal_half(64)
+        .expect("steal from 4-segment table");
+    assert_eq!(stolen_idx, 4);
+    assert_eq!(
+        table
+            .slot(stolen_idx)
+            .unwrap()
+            .segment_index
+            .load(Ordering::Relaxed),
+        5
+    );
+    let after_steal = table.to_persisted_segments("video.mp4.mhs.part");
+    assert_eq!(after_steal.len(), 5);
+    let mut stolen_indices: Vec<i32> = after_steal.iter().map(|s| s.segment_index).collect();
+    stolen_indices.sort_unstable();
+    assert_eq!(stolen_indices, vec![1, 2, 3, 4, 5]);
+
+    let legacy_zero_based = vec![
+        SegmentChunk {
+            segment_index: 0,
+            start_byte: 0,
+            end_byte: 1_048_575,
+            downloaded_bytes: 262_144,
+            segment_state: "Paused".into(),
+            ..Default::default()
+        },
+        SegmentChunk {
+            segment_index: 1,
+            start_byte: 1_048_576,
+            end_byte: 2_097_151,
+            downloaded_bytes: 0,
+            segment_state: "Paused".into(),
+            ..Default::default()
+        },
+    ];
+    let resumed = SegmentTable::from_persisted_segments(
+        &legacy_zero_based,
+        2 * 1024 * 1024,
+        Some(2 * 1024 * 1024),
+        4,
+        64,
+        true,
+    );
+    let resumed_persisted = resumed.to_persisted_segments("video.mp4.mhs.part");
+    let resumed_indices: Vec<i32> = resumed_persisted.iter().map(|s| s.segment_index).collect();
+    assert_eq!(resumed_indices, vec![1, 2]);
+}

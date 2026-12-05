@@ -3,8 +3,10 @@ use std::io::{self, BufWriter, Write};
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
+use bytes::BytesMut;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use mhs_core::checksum::{
     ChecksumAlgo, compute_reader_checksum, parse_expected_checksum, verify_hex_constant_time,
@@ -20,20 +22,23 @@ use mhs_muxer::{
     ExtractRequest, ExtractResult, MuxOutcome, SafeArchiveExtractor, SubfolderMode,
     inspect_media_file, is_incomplete_split_volume, mux_media_auto,
 };
-use mhs_net::{MhsHttpClient, NetworkPolicyManager};
+use mhs_net::{HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_real_googlevideo_domain};
 use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::{
-    ScopedJobObject, check_disk_preflight, get_long_path_no_verbatim, has_reparse_point_in_path,
-    write_zone_identifier,
+    ScopedJobObject, SparsePartFile, check_disk_preflight, get_long_path_no_verbatim,
+    has_reparse_point_in_path, write_zone_identifier,
 };
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::disk_pool::{DISK_WRITE_CHUNK_BYTES, OverlappedDiskPool};
 use crate::hls::HlsDownloader;
 use crate::http_transfer::{
-    ProgressCallback, apply_gcra_limit, build_item_request_spec, finalize_move, is_googlevideo_url,
-    sanitize_googlevideo_url,
+    ProgressCallback, TransferProgress, apply_gcra_limit, build_item_request_spec, finalize_move,
+    googlevideo_burst_slice_bytes, is_googlevideo_url, sanitize_googlevideo_url,
 };
 use crate::{
     ScopedTempDir, compute_file_sha256_and_len, ensure_safe_save_dir, ensure_unique_file_path,
@@ -42,6 +47,9 @@ use crate::{
 
 const MAX_SAVED_ARCHIVE_PASSWORDS: usize = 25;
 const AV_SCAN_TIMEOUT_MS: u32 = 60_000;
+const COMPANION_AUDIO_MAX_WORKERS: usize = 4;
+const COMPANION_AUDIO_PARALLEL_MIN_BYTES: u64 = 65_536;
+const COMPANION_AUDIO_RETRIES: usize = 3;
 
 /// Summary returned by [`DownloadPostProcessor::process`].
 #[derive(Debug, Clone)]
@@ -67,9 +75,11 @@ pub struct PostProcessOutcome {
 /// 8. Optional antivirus CLI scan (`ScopedJobObject`, strictly rooted non-UNC `.exe`, reparse check, bounded pipe drain)
 /// 9. Safe archive auto-extract (split-volume deferral + MRU saved passwords)
 pub struct DownloadPostProcessor {
+    policy: Arc<NetworkPolicyManager>,
     hls_downloader: HlsDownloader,
     http_client: MhsHttpClient,
     global_limiter: Arc<GcraLimiter>,
+    disk_pool: Option<Arc<OverlappedDiskPool>>,
     vault: Option<SecretsVault>,
     store: Option<Arc<StateStore>>,
 }
@@ -81,14 +91,22 @@ impl DownloadPostProcessor {
         let global_limiter = global_limiter_from_config(&cfg);
         let hls_downloader =
             HlsDownloader::with_global_limiter(policy.clone(), global_limiter.clone());
-        let http_client = MhsHttpClient::new(policy);
+        let http_client = MhsHttpClient::new(policy.clone());
         Self {
+            policy,
             hls_downloader,
             http_client,
             global_limiter,
+            disk_pool: None,
             vault: None,
             store: None,
         }
+    }
+
+    /// Attaches a shared [`OverlappedDiskPool`] for non-blocking parallel companion audio writes.
+    pub fn with_disk_pool(mut self, disk_pool: Arc<OverlappedDiskPool>) -> Self {
+        self.disk_pool = Some(disk_pool);
+        self
     }
 
     /// Attaches a [`SecretsVault`] for unsealing/sealing saved archive passwords.
@@ -264,7 +282,7 @@ impl DownloadPostProcessor {
             check_disk_preflight(&save_dir, primary_len.saturating_add(audio_len))
                 .map_err(map_win32)?;
 
-            item.set_status(DownloadStatus::Rebuilding, "Merging video + audio...");
+            emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Merging video + audio...");
             let primary_p = primary_assembled_path.to_path_buf();
             let audio_p = audio_temp_path.clone();
             let target_p = final_target_path.clone();
@@ -291,7 +309,12 @@ impl DownloadPostProcessor {
         }
 
         // Stage 5b: SHA-256 + `ShihabExpectedChecksum` verification (do NOT mark Completed yet)
-        let (sha256_hex, final_bytes) = compute_file_sha256_and_len(&final_target_path)?;
+        emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Verifying checksum...");
+        let hash_path = final_target_path.clone();
+        let (sha256_hex, final_bytes) =
+            tokio::task::spawn_blocking(move || compute_file_sha256_and_len(&hash_path))
+                .await
+                .map_err(|e| MhsError::Internal(format!("checksum task panicked: {e}")))??;
         let len_i64 = i64::try_from(final_bytes).unwrap_or(i64::MAX);
         item.total_bytes = len_i64;
         item.downloaded_bytes = len_i64;
@@ -299,13 +322,18 @@ impl DownloadPostProcessor {
         item.part_file_path.clear();
 
         if !item.expected_checksum.trim().is_empty() {
-            item.set_status(DownloadStatus::Rebuilding, "Verifying checksum...");
             let spec = parse_expected_checksum(&item.expected_checksum)?;
             let actual_hex = if spec.algo == ChecksumAlgo::Sha256 {
                 sha256_hex.clone()
             } else {
-                let mut f = File::open(&final_target_path)?;
-                compute_reader_checksum(&mut f, spec.algo)?
+                let verify_path = final_target_path.clone();
+                let algo = spec.algo;
+                tokio::task::spawn_blocking(move || -> MhsResult<String> {
+                    let mut f = File::open(&verify_path)?;
+                    compute_reader_checksum(&mut f, algo)
+                })
+                .await
+                .map_err(|e| MhsError::Internal(format!("checksum verify panicked: {e}")))??
             };
             item.computed_checksum = format!("{}:{}", spec.algo.prefix_name(), actual_hex);
             if !verify_hex_constant_time(&spec.hex, &actual_hex) {
@@ -359,7 +387,7 @@ impl DownloadPostProcessor {
         let mut virus_scan_ran = false;
         let mut virus_scan_exit_code: Option<u32> = None;
         if cfg.enable_virus_check && !cfg.virus_scanner_exe.trim().is_empty() {
-            item.set_status(DownloadStatus::Rebuilding, "Scanning with antivirus...");
+            emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Scanning with antivirus...");
             let code = self.run_antivirus_scan(cfg, &final_target_path).await?;
             virus_scan_ran = true;
             virus_scan_exit_code = Some(code);
@@ -380,7 +408,11 @@ impl DownloadPostProcessor {
                 if is_incomplete_split_volume(&archive_to_extract, active_download_paths) {
                     deferred_split_archive = true;
                 } else {
-                    item.set_status(DownloadStatus::Rebuilding, "Extracting archive...");
+                    emit_rebuild_stage_progress(
+                        item,
+                        progress_cb.as_ref(),
+                        "Extracting archive...",
+                    );
                     let passwords = self.collect_archive_passwords(item, cfg);
                     let subfolder_mode = parse_subfolder_mode(&cfg.extract_subfolder_mode);
                     let req = ExtractRequest {
@@ -441,6 +473,18 @@ impl DownloadPostProcessor {
     ) -> MhsResult<()> {
         let mut aux_url = item.audio_companion_url.trim().to_string();
         if aux_url.to_ascii_lowercase().contains(".m3u8") {
+            emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Downloading audio...");
+            let wrapped_cb: Option<ProgressCallback> = progress_cb.map(|pcb| {
+                let wrapped: ProgressCallback = Arc::new(move |mut p: TransferProgress| {
+                    p.preserve_byte_totals = true;
+                    p.status = DownloadStatus::Rebuilding;
+                    if p.status_text.trim().is_empty() {
+                        p.status_text = "Downloading audio...".to_string();
+                    }
+                    pcb(p);
+                });
+                wrapped
+            });
             let _ = self
                 .hls_downloader
                 .download_media_playlist_to_file(
@@ -450,60 +494,716 @@ impl DownloadPostProcessor {
                     item,
                     false,
                     cancel.clone(),
-                    progress_cb,
+                    wrapped_cb,
                 )
                 .await?;
             return Ok(());
         }
 
+        let mut aux_total = u64::try_from(item.audio_companion_bytes)
+            .ok()
+            .filter(|&v| v > 0);
         if is_googlevideo_url(&aux_url) {
-            let (clean, _) = sanitize_googlevideo_url(&aux_url);
+            let (clean, clen) = sanitize_googlevideo_url(&aux_url);
             aux_url = clean;
+            if aux_total.is_none()
+                && let Some(c) = clen
+                && c > 0
+            {
+                aux_total = Some(c);
+            }
         }
 
-        let item_limiter = item_limiter_from_item(item);
+        let mut supports_ranges = is_real_googlevideo_domain(&aux_url);
+        if aux_total.is_none() || !supports_ranges {
+            let probe_spec = build_companion_audio_spec(item, &aux_url);
+            let probe_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                res = self.http_client.probe_url_with_spec(probe_spec) => res,
+            };
+            if let Ok(meta) = probe_res {
+                if !meta.success && matches!(meta.status_code, 401 | 403) {
+                    return Err(MhsError::HttpStatus {
+                        status: meta.status_code,
+                        message: format!("HTTP {} downloading companion audio", meta.status_code),
+                    });
+                }
+                if meta.success {
+                    if aux_total.is_none() && meta.content_length > 0 {
+                        aux_total = Some(meta.content_length as u64);
+                    }
+                    if meta.accepts_ranges {
+                        supports_ranges = true;
+                    }
+                    if !meta.final_url.trim().is_empty() && !is_real_googlevideo_domain(&aux_url) {
+                        aux_url = meta.final_url;
+                    }
+                }
+            }
+        }
 
-        item.set_status(DownloadStatus::Downloading, "Downloading audio track...");
-        let mut spec = build_item_request_spec(item, &aux_url);
-        spec.retry_own_ua_on_403_412 = true;
+        if cancel.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
 
-        let mut resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(MhsError::Cancelled),
-            res = self.http_client.send(spec) => res?,
+        item.set_status(DownloadStatus::Rebuilding, "Downloading audio (0%)...");
+
+        if supports_ranges
+            && let Some(total_bytes) = aux_total
+            && total_bytes > COMPANION_AUDIO_PARALLEL_MIN_BYTES
+        {
+            match self
+                .download_companion_audio_parallel(
+                    item,
+                    &aux_url,
+                    audio_temp_path,
+                    total_bytes,
+                    cancel,
+                    progress_cb.as_ref(),
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(CompanionRangeResult::Fatal(err)) => return Err(err),
+                Err(CompanionRangeResult::ServerIgnoredRange) => {
+                    let _ = std::fs::remove_file(audio_temp_path);
+                }
+            }
+        }
+
+        self.download_companion_audio_single(
+            item,
+            &aux_url,
+            audio_temp_path,
+            aux_total,
+            cancel,
+            progress_cb.as_ref(),
+        )
+        .await
+    }
+
+    async fn download_companion_audio_parallel(
+        &self,
+        item: &DownloadItem,
+        aux_url: &str,
+        audio_temp_path: &Path,
+        total_bytes: u64,
+        cancel: &CancellationToken,
+        progress_cb: Option<&ProgressCallback>,
+    ) -> Result<(), CompanionRangeResult> {
+        let burst_cap = googlevideo_burst_slice_bytes(aux_url)
+            .unwrap_or(1_048_576)
+            .clamp(65_536, 4_194_304);
+        let slice_span = (total_bytes / COMPANION_AUDIO_MAX_WORKERS as u64)
+            .max(65_536)
+            .min(burst_cap);
+
+        let mut slices = Vec::new();
+        let mut cursor = 0u64;
+        while cursor < total_bytes {
+            let end = cursor
+                .saturating_add(slice_span)
+                .saturating_sub(1)
+                .min(total_bytes - 1);
+            slices.push((cursor, end));
+            cursor = end.saturating_add(1);
+        }
+
+        let worker_count = slices
+            .len()
+            .min((item.max_connections.max(1) as usize).min(COMPANION_AUDIO_MAX_WORKERS))
+            .max(1);
+
+        let enable_sparse = self.policy.config_snapshot().enable_sparse_files;
+        let part_file = if let Some(ref pool) = self.disk_pool {
+            pool.open_or_create(
+                audio_temp_path.to_path_buf(),
+                Some(total_bytes),
+                enable_sparse,
+            )
+            .await
+            .map_err(CompanionRangeResult::Fatal)?
+        } else {
+            let path_owned = audio_temp_path.to_path_buf();
+            let opened = tokio::task::spawn_blocking(move || {
+                SparsePartFile::open_or_create(&path_owned, Some(total_bytes), enable_sparse)
+                    .map_err(map_win32)
+            })
+            .await
+            .map_err(|e| {
+                CompanionRangeResult::Fatal(MhsError::Internal(format!(
+                    "companion audio file open panicked: {e}"
+                )))
+            })?
+            .map_err(CompanionRangeResult::Fatal)?;
+            Arc::new(opened)
         };
-        if !resp.status().is_success() {
-            let code = resp.status().as_u16();
-            return Err(MhsError::HttpStatus {
-                status: code,
-                message: format!("HTTP {code} downloading companion audio"),
+
+        emit_audio_progress(progress_cb, 0, Some(total_bytes), 0.0, None, worker_count);
+
+        let item_limiter = item_limiter_from_item(item);
+        let next_slice = Arc::new(AtomicUsize::new(0));
+        let shared_done = Arc::new(AtomicU64::new(0));
+        let batch_cancel = cancel.child_token();
+        let slices_arc = Arc::new(slices);
+        let base_item = item.clone();
+        let aux_url_owned = aux_url.to_string();
+
+        let mut workers: JoinSet<Result<(), CompanionRangeResult>> = JoinSet::new();
+        for _ in 0..worker_count {
+            let client = self.http_client.clone();
+            let disk_pool = self.disk_pool.clone();
+            let pf = part_file.clone();
+            let item_snap = base_item.clone();
+            let url_str = aux_url_owned.clone();
+            let slices_ref = slices_arc.clone();
+            let next_i = next_slice.clone();
+            let done_bytes = shared_done.clone();
+            let item_lim = item_limiter.clone();
+            let glob_lim = self.global_limiter.clone();
+            let w_cancel = batch_cancel.clone();
+
+            workers.spawn(async move {
+                let is_real_gv = is_real_googlevideo_domain(&url_str);
+                let mut buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+
+                loop {
+                    if w_cancel.is_cancelled() {
+                        return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                    }
+                    let idx = next_i.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(start, end)) = slices_ref.get(idx) else {
+                        return Ok(());
+                    };
+                    let expected_span = end.saturating_sub(start).saturating_add(1);
+
+                    let mut slice_ok = false;
+                    let mut last_err: Option<CompanionRangeResult> = None;
+
+                    for attempt in 0..COMPANION_AUDIO_RETRIES {
+                        if w_cancel.is_cancelled() {
+                            return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                        }
+                        buf.clear();
+                        let mut written_in_attempt = 0u64;
+
+                        let mut spec = build_companion_audio_spec(&item_snap, &url_str);
+                        spec.range = Some((start as i64, Some(end as i64)));
+
+                        let resp_res = tokio::select! {
+                            biased;
+                            _ = w_cancel.cancelled() => {
+                                return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                            }
+                            res = client.send(spec) => res,
+                        };
+
+                        let mut resp = match resp_res {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let non_retryable = matches!(
+                                    err,
+                                    MhsError::Cancelled
+                                        | MhsError::SsrfBlocked(_)
+                                        | MhsError::VpnKillSwitch(_)
+                                        | MhsError::InvalidUrl(_)
+                                );
+                                last_err = Some(CompanionRangeResult::Fatal(err));
+                                if non_retryable || attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                                    break;
+                                }
+                                let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                                tokio::select! {
+                                    biased;
+                                    _ = w_cancel.cancelled() => {
+                                        return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                                    }
+                                    _ = tokio::time::sleep(backoff) => continue,
+                                }
+                            }
+                        };
+
+                        let status = resp.status().as_u16();
+                        if status == 401 || status == 403 {
+                            return Err(CompanionRangeResult::Fatal(MhsError::HttpStatus {
+                                status,
+                                message: format!("HTTP {status} downloading companion audio"),
+                            }));
+                        }
+                        if !(200..300).contains(&status) {
+                            let err = MhsError::HttpStatus {
+                                status,
+                                message: format!("HTTP {status} downloading companion audio"),
+                            };
+                            let retryable = status == 429 || status >= 500;
+                            last_err = Some(CompanionRangeResult::Fatal(err));
+                            if !retryable || attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                                break;
+                            }
+                            let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                            tokio::select! {
+                                biased;
+                                _ = w_cancel.cancelled() => {
+                                    return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                                }
+                                _ = tokio::time::sleep(backoff) => continue,
+                            }
+                        }
+
+                        if status == 206 {
+                            if let Some(cr) = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                && let Some(cr_start) = parse_content_range_start(cr)
+                                && cr_start != start
+                            {
+                                return Err(CompanionRangeResult::Fatal(MhsError::Io(
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "companion audio HTTP 206 offset mismatch: expected {start}, got {cr_start}"
+                                        ),
+                                    ),
+                                )));
+                            }
+                        } else if status == 200 && !is_real_gv {
+                            if start > 0 {
+                                return Err(CompanionRangeResult::ServerIgnoredRange);
+                            }
+                            if let Some(cl) = resp.content_length()
+                                && cl > expected_span
+                            {
+                                return Err(CompanionRangeResult::ServerIgnoredRange);
+                            }
+                        }
+
+                        let mut attempt_failed: Option<CompanionRangeResult> = None;
+                        loop {
+                            let buffered_total = written_in_attempt.saturating_add(buf.len() as u64);
+                            if buffered_total >= expected_span {
+                                break;
+                            }
+                            let next_chunk = tokio::select! {
+                                biased;
+                                _ = w_cancel.cancelled() => {
+                                    if written_in_attempt > 0 {
+                                        done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                                    }
+                                    return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                                }
+                                c = resp.chunk() => c,
+                            };
+
+                            let chunk = match next_chunk {
+                                Ok(Some(c)) if c.is_empty() => continue,
+                                Ok(Some(c)) => c,
+                                Ok(None) => break,
+                                Err(e) => {
+                                    attempt_failed = Some(CompanionRangeResult::Fatal(
+                                        MhsError::Io(io::Error::other(e.to_string())),
+                                    ));
+                                    break;
+                                }
+                            };
+
+                            let rem = expected_span
+                                .saturating_sub(written_in_attempt.saturating_add(buf.len() as u64));
+                            let take = (chunk.len() as u64).min(rem) as usize;
+                            if take == 0 {
+                                break;
+                            }
+
+                            if let Err(err) =
+                                apply_gcra_limit(item_lim.as_deref(), take, &w_cancel).await
+                            {
+                                if written_in_attempt > 0 {
+                                    done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                                }
+                                return Err(CompanionRangeResult::Fatal(err));
+                            }
+                            if let Err(err) =
+                                apply_gcra_limit(Some(&glob_lim), take, &w_cancel).await
+                            {
+                                if written_in_attempt > 0 {
+                                    done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                                }
+                                return Err(CompanionRangeResult::Fatal(err));
+                            }
+
+                            buf.extend_from_slice(&chunk[..take]);
+                            if buf.len() >= DISK_WRITE_CHUNK_BYTES {
+                                let flush_len = buf.len() as u64;
+                                let data = buf.split().freeze();
+                                if let Err(err) = write_sparse_chunk(
+                                    disk_pool.as_deref(),
+                                    &pf,
+                                    start.saturating_add(written_in_attempt),
+                                    data,
+                                )
+                                .await
+                                {
+                                    if written_in_attempt > 0 {
+                                        done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                                    }
+                                    return Err(CompanionRangeResult::Fatal(err));
+                                }
+                                written_in_attempt = written_in_attempt.saturating_add(flush_len);
+                                done_bytes.fetch_add(flush_len, Ordering::Relaxed);
+                            }
+                        }
+
+                        if attempt_failed.is_none() && !buf.is_empty() {
+                            let flush_len = buf.len() as u64;
+                            let data = buf.split().freeze();
+                            if let Err(err) = write_sparse_chunk(
+                                disk_pool.as_deref(),
+                                &pf,
+                                start.saturating_add(written_in_attempt),
+                                data,
+                            )
+                            .await
+                            {
+                                if written_in_attempt > 0 {
+                                    done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                                }
+                                return Err(CompanionRangeResult::Fatal(err));
+                            }
+                            written_in_attempt = written_in_attempt.saturating_add(flush_len);
+                            done_bytes.fetch_add(flush_len, Ordering::Relaxed);
+                        }
+
+                        if attempt_failed.is_none() && written_in_attempt == expected_span {
+                            slice_ok = true;
+                            break;
+                        }
+
+                        if written_in_attempt > 0 {
+                            done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
+                        }
+                        buf.clear();
+
+                        last_err = attempt_failed.or_else(|| {
+                            Some(CompanionRangeResult::Fatal(MhsError::Io(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "incomplete companion audio slice ({written_in_attempt}/{expected_span} bytes)"
+                                ),
+                            ))))
+                        });
+
+                        if attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                            break;
+                        }
+                        let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                        tokio::select! {
+                            biased;
+                            _ = w_cancel.cancelled() => {
+                                return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+
+                    if !slice_ok {
+                        return Err(last_err.unwrap_or_else(|| {
+                            CompanionRangeResult::Fatal(MhsError::Internal(
+                                "companion audio slice failed".into(),
+                            ))
+                        }));
+                    }
+                }
             });
         }
 
-        let out_file = File::create(audio_temp_path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
-        loop {
-            let chunk_opt = tokio::select! {
+        let mut active_workers = worker_count;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_tick_at = Instant::now();
+        let mut last_tick_bytes = 0u64;
+        let mut smoothed_bps = 0.0f64;
+        let mut first_err: Option<CompanionRangeResult> = None;
+
+        while active_workers > 0 {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    batch_cancel.cancel();
+                    while workers.join_next().await.is_some() {}
+                    drop(part_file);
+                    return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+                }
+                Some(res) = workers.join_next() => {
+                    active_workers = active_workers.saturating_sub(1);
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                                batch_cancel.cancel();
+                            }
+                        }
+                        Err(join_err) => {
+                            if first_err.is_none() {
+                                first_err = Some(CompanionRangeResult::Fatal(MhsError::Internal(format!(
+                                    "companion audio worker panicked: {join_err}"
+                                ))));
+                                batch_cancel.cancel();
+                            }
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    let dt_ms = now.saturating_duration_since(last_tick_at).as_millis();
+                    if dt_ms >= 200 {
+                        let cur = shared_done.load(Ordering::Relaxed).min(total_bytes);
+                        let delta = cur.saturating_sub(last_tick_bytes);
+                        let inst = (delta as f64 * 1000.0) / (dt_ms.max(1) as f64);
+                        smoothed_bps = if smoothed_bps <= 1.0 {
+                            inst
+                        } else {
+                            (smoothed_bps * 0.65) + (inst * 0.35)
+                        };
+                        let eta = if total_bytes > cur && smoothed_bps > 10.0 {
+                            Some(((total_bytes - cur) as f64 / smoothed_bps) as i64)
+                        } else {
+                            None
+                        };
+                        emit_audio_progress(
+                            progress_cb,
+                            cur,
+                            Some(total_bytes),
+                            smoothed_bps,
+                            eta,
+                            active_workers,
+                        );
+                        last_tick_at = now;
+                        last_tick_bytes = cur;
+                    }
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            drop(part_file);
+            return Err(CompanionRangeResult::Fatal(MhsError::Cancelled));
+        }
+        if let Some(err) = first_err {
+            drop(part_file);
+            return Err(err);
+        }
+
+        if let Some(ref pool) = self.disk_pool {
+            pool.flush_all(part_file.clone())
+                .await
+                .map_err(CompanionRangeResult::Fatal)?;
+        } else {
+            let pf = part_file.clone();
+            tokio::task::spawn_blocking(move || pf.flush_all().map_err(map_win32))
+                .await
+                .map_err(|e| {
+                    CompanionRangeResult::Fatal(MhsError::Internal(format!(
+                        "companion audio flush panicked: {e}"
+                    )))
+                })?
+                .map_err(CompanionRangeResult::Fatal)?;
+        }
+        drop(part_file);
+
+        let actual_len = std::fs::metadata(audio_temp_path)
+            .map_err(|e| CompanionRangeResult::Fatal(MhsError::Io(e)))?
+            .len();
+        if actual_len != total_bytes {
+            return Err(CompanionRangeResult::Fatal(MhsError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("companion audio size mismatch: expected {total_bytes}, got {actual_len}"),
+            ))));
+        }
+
+        emit_audio_progress(progress_cb, total_bytes, Some(total_bytes), 0.0, None, 0);
+        Ok(())
+    }
+
+    async fn download_companion_audio_single(
+        &self,
+        item: &DownloadItem,
+        aux_url: &str,
+        audio_temp_path: &Path,
+        known_total: Option<u64>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&ProgressCallback>,
+    ) -> MhsResult<()> {
+        let item_limiter = item_limiter_from_item(item);
+        let mut last_err: Option<MhsError> = None;
+
+        for attempt in 0..COMPANION_AUDIO_RETRIES {
+            if cancel.is_cancelled() {
+                return Err(MhsError::Cancelled);
+            }
+            let mut spec = build_companion_audio_spec(item, aux_url);
+            if is_real_googlevideo_domain(aux_url)
+                && let Some(tot) = known_total
+                && tot > 0
+            {
+                spec.range = Some((0, Some((tot - 1) as i64)));
+            }
+            let resp_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(MhsError::Cancelled),
-                c = resp.chunk() => c.map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?,
+                res = self.http_client.send(spec) => res,
             };
-            let Some(chunk) = chunk_opt else {
-                break;
+
+            let mut resp = match resp_res {
+                Ok(r) => r,
+                Err(err) => {
+                    let non_retryable = matches!(
+                        err,
+                        MhsError::Cancelled
+                            | MhsError::SsrfBlocked(_)
+                            | MhsError::VpnKillSwitch(_)
+                            | MhsError::InvalidUrl(_)
+                    );
+                    last_err = Some(err);
+                    if non_retryable || attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                        break;
+                    }
+                    let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                        _ = tokio::time::sleep(backoff) => continue,
+                    }
+                }
             };
-            if chunk.is_empty() {
-                continue;
+
+            let code = resp.status().as_u16();
+            if code == 401 || code == 403 {
+                return Err(MhsError::HttpStatus {
+                    status: code,
+                    message: format!("HTTP {code} downloading companion audio"),
+                });
             }
-            apply_gcra_limit(item_limiter.as_deref(), chunk.len(), cancel).await?;
-            apply_gcra_limit(Some(&self.global_limiter), chunk.len(), cancel).await?;
-            writer.write_all(&chunk)?;
+            if !resp.status().is_success() {
+                let err = MhsError::HttpStatus {
+                    status: code,
+                    message: format!("HTTP {code} downloading companion audio"),
+                };
+                let retryable = code == 429 || code >= 500;
+                last_err = Some(err);
+                if !retryable || attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                    break;
+                }
+                let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                    _ = tokio::time::sleep(backoff) => continue,
+                }
+            }
+
+            let eff_total = resp.content_length().filter(|&v| v > 0).or(known_total);
+            emit_audio_progress(progress_cb, 0, eff_total, 0.0, None, 1);
+
+            let out_file = File::create(audio_temp_path)?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+            let mut got = 0u64;
+            let mut last_tick_at = Instant::now();
+            let mut last_tick_bytes = 0u64;
+            let mut smoothed_bps = 0.0f64;
+            let mut stream_err: Option<MhsError> = None;
+
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(writer);
+                        let _ = std::fs::remove_file(audio_temp_path);
+                        return Err(MhsError::Cancelled);
+                    }
+                    c = resp.chunk() => c,
+                };
+
+                let chunk = match chunk_opt {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => {
+                        stream_err = Some(MhsError::Io(io::Error::other(e.to_string())));
+                        break;
+                    }
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                if let Err(err) =
+                    apply_gcra_limit(item_limiter.as_deref(), chunk.len(), cancel).await
+                {
+                    drop(writer);
+                    let _ = std::fs::remove_file(audio_temp_path);
+                    return Err(err);
+                }
+                if let Err(err) =
+                    apply_gcra_limit(Some(&self.global_limiter), chunk.len(), cancel).await
+                {
+                    drop(writer);
+                    let _ = std::fs::remove_file(audio_temp_path);
+                    return Err(err);
+                }
+                writer.write_all(&chunk)?;
+                got = got.saturating_add(chunk.len() as u64);
+
+                let now = Instant::now();
+                let dt_ms = now.saturating_duration_since(last_tick_at).as_millis();
+                if dt_ms >= 250 {
+                    let delta = got.saturating_sub(last_tick_bytes);
+                    let inst = (delta as f64 * 1000.0) / (dt_ms.max(1) as f64);
+                    smoothed_bps = if smoothed_bps <= 1.0 {
+                        inst
+                    } else {
+                        (smoothed_bps * 0.65) + (inst * 0.35)
+                    };
+                    let eta = eff_total.and_then(|tot| {
+                        if tot > got && smoothed_bps > 10.0 {
+                            Some(((tot - got) as f64 / smoothed_bps) as i64)
+                        } else {
+                            None
+                        }
+                    });
+                    emit_audio_progress(progress_cb, got, eff_total, smoothed_bps, eta, 1);
+                    last_tick_at = now;
+                    last_tick_bytes = got;
+                }
+            }
+
+            if let Some(err) = stream_err {
+                drop(writer);
+                let _ = std::fs::remove_file(audio_temp_path);
+                last_err = Some(err);
+                if attempt + 1 >= COMPANION_AUDIO_RETRIES {
+                    break;
+                }
+                let backoff = Duration::from_millis(150 * (attempt as u64 + 1));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                    _ = tokio::time::sleep(backoff) => continue,
+                }
+            }
+
+            writer.flush()?;
+            let inner = writer
+                .into_inner()
+                .map_err(|e| MhsError::Io(e.into_error()))?;
+            inner.sync_all()?;
+            drop(inner);
+
+            emit_audio_progress(progress_cb, got, eff_total.or(Some(got)), 0.0, None, 0);
+            return Ok(());
         }
-        writer.flush()?;
-        let inner = writer
-            .into_inner()
-            .map_err(|e| MhsError::Io(e.into_error()))?;
-        inner.sync_all()?;
-        Ok(())
+
+        Err(last_err
+            .unwrap_or_else(|| MhsError::Io(io::Error::other("companion audio download failed"))))
     }
 
     fn collect_archive_passwords(
@@ -869,4 +1569,107 @@ fn split_arg_tokens(input: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+enum CompanionRangeResult {
+    ServerIgnoredRange,
+    Fatal(MhsError),
+}
+
+fn build_companion_audio_spec(item: &DownloadItem, aux_url: &str) -> HttpRequestSpec {
+    let mut spec = build_item_request_spec(item, aux_url);
+    spec.origin_url = Some(aux_url.to_string());
+    spec.post_body = None;
+    spec.retry_own_ua_on_403_412 = true;
+    spec
+}
+
+fn parse_content_range_start(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if !trimmed.get(..5)?.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = trimmed[5..].trim_start();
+    let (range_part, _) = rest.split_once('/')?;
+    if range_part.trim() == "*" {
+        return None;
+    }
+    let (s_str, _) = range_part.split_once('-')?;
+    s_str.trim().parse::<u64>().ok()
+}
+
+async fn write_sparse_chunk(
+    disk_pool: Option<&OverlappedDiskPool>,
+    part_file: &Arc<SparsePartFile>,
+    offset: u64,
+    data: bytes::Bytes,
+) -> MhsResult<()> {
+    if let Some(pool) = disk_pool {
+        pool.write_at(part_file.clone(), offset, data).await
+    } else {
+        let pf = part_file.clone();
+        tokio::task::spawn_blocking(move || pf.write_all_at(offset, &data).map_err(map_win32))
+            .await
+            .map_err(|e| MhsError::Internal(format!("companion audio write panicked: {e}")))?
+    }
+}
+
+fn emit_audio_progress(
+    progress_cb: Option<&ProgressCallback>,
+    downloaded: u64,
+    total_opt: Option<u64>,
+    speed_bps: f64,
+    eta_seconds: Option<i64>,
+    active_workers: usize,
+) {
+    let Some(pcb) = progress_cb else {
+        return;
+    };
+    let status_text = match total_opt {
+        Some(tot) if tot > 0 => {
+            let pct = ((downloaded as f64 * 100.0) / tot as f64).clamp(0.0, 100.0);
+            format!("Downloading audio ({pct:.0}%)...")
+        }
+        _ => "Downloading audio...".to_string(),
+    };
+    pcb(TransferProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: total_opt,
+        speed_bps,
+        eta_seconds,
+        active_workers,
+        status: DownloadStatus::Rebuilding,
+        status_text,
+        resume_supported: None,
+        server_ip: None,
+        server_country_code: None,
+        segments: None,
+        preserve_byte_totals: true,
+    });
+}
+
+fn emit_rebuild_stage_progress(
+    item: &mut DownloadItem,
+    progress_cb: Option<&ProgressCallback>,
+    label: &str,
+) {
+    item.set_status(DownloadStatus::Rebuilding, label);
+    if let Some(pcb) = progress_cb {
+        let dl = u64::try_from(item.downloaded_bytes).unwrap_or(0);
+        let tot = u64::try_from(item.total_bytes).ok().filter(|&v| v > 0);
+        pcb(TransferProgress {
+            downloaded_bytes: dl,
+            total_bytes: tot,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            active_workers: 0,
+            status: DownloadStatus::Rebuilding,
+            status_text: label.to_string(),
+            resume_supported: None,
+            server_ip: None,
+            server_country_code: None,
+            segments: None,
+            preserve_byte_totals: true,
+        });
+    }
 }

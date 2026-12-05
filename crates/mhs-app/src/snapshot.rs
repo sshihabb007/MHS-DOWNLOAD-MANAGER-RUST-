@@ -55,6 +55,8 @@ pub struct DownloadRowView {
     pub torrent_listen_port: i32,
     pub active_workers: usize,
     pub segments: Vec<SegmentChunk>,
+    #[serde(default)]
+    pub torrent_pieces: Vec<u8>,
 }
 
 /// Live summary of a configured download queue.

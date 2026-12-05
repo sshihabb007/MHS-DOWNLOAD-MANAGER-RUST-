@@ -51,7 +51,7 @@ use crate::d2d_device::{
 };
 use crate::font_cache::FontCache;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
-use crate::widgets::{DrawList, RectF, SpeedUnit, Win32Clipboard, render_draw_list};
+use crate::widgets::{DrawList, PieceState, RectF, SpeedUnit, Win32Clipboard, render_draw_list};
 
 /// Role of a standalone OS Win32 popup window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -833,7 +833,13 @@ impl StandalonePopupManager {
                 let mut st = existing.inner.borrow_mut();
                 let next = if let Some(ActiveDialog::Progress(dlg)) = st.router.active_dialog_mut()
                 {
-                    dlg.update_from_row(row, None);
+                    let pieces: Vec<PieceState> = row
+                        .torrent_pieces
+                        .iter()
+                        .copied()
+                        .map(PieceState::from)
+                        .collect();
+                    dlg.update_from_row(row, (!pieces.is_empty()).then_some(pieces.as_slice()));
                     Some(dlg.window_title())
                 } else {
                     None
@@ -988,7 +994,13 @@ impl StandalonePopupManager {
                 let mut st = win.inner.borrow_mut();
                 let next = if let Some(ActiveDialog::Progress(dlg)) = st.router.active_dialog_mut()
                 {
-                    dlg.update_from_row(row, None);
+                    let pieces: Vec<PieceState> = row
+                        .torrent_pieces
+                        .iter()
+                        .copied()
+                        .map(PieceState::from)
+                        .collect();
+                    dlg.update_from_row(row, (!pieces.is_empty()).then_some(pieces.as_slice()));
                     Some(dlg.window_title())
                 } else {
                     None

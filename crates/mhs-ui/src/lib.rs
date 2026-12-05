@@ -36,5 +36,6 @@ pub use widgets::{
     SpeedSparkline, SpeedUnit, TabItem, TabNavKey, TabStrip, TaffyLayoutEngine, TextDrawStyle,
     TextInput, TextInputKey, TextRange, ThemeColor, TransfersSidebar, UiaControlType, UiaNodeInfo,
     UiaNodeProvider, UiaToggleState, UiaTreeSnapshot, VirtualGrid, Win32Clipboard,
-    create_hdrop_data_object, draw_group_box, draw_section_banner, render_draw_list,
+    classify_http_segment_state, create_hdrop_data_object, draw_group_box, draw_section_banner,
+    render_draw_list,
 };

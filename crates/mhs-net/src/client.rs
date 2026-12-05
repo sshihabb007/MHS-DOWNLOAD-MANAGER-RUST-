@@ -41,6 +41,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const OWN_FALLBACK_USER_AGENT: &str = concat!("MHS-Download-Manager/", env!("CARGO_PKG_VERSION"));
 
+/// Apple VisionOS YouTube InnerTube User-Agent matching C# `MehediYouTubeInnerTubeResolver.ShihabVisionOsUserAgent`.
+pub const GOOGLEVIDEO_VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+/// Android YouTube InnerTube User-Agent matching C# `MehediYouTubeInnerTubeResolver.ShihabAndroidUserAgent`.
+pub const GOOGLEVIDEO_ANDROID_USER_AGENT: &str =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+/// iOS YouTube InnerTube User-Agent matching C# `MehediYouTubeInnerTubeResolver.MehediIosUserAgent`.
+pub const GOOGLEVIDEO_IOS_USER_AGENT: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
 fn content_range_total_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
     RX.get_or_init(|| Regex::new(r"/(\d+)").expect("valid Content-Range regex"))
@@ -906,11 +915,29 @@ impl MhsHttpClient {
             let _ = self.policy.nic_manager.resolve_active_binding()?;
             let client = self.policy.client_for_url(&current_url).await?;
 
+            let is_real_gv = is_real_googlevideo_domain(current_url.as_str());
+            let gv_client_ua = if is_real_gv {
+                googlevideo_client_ua_for_url(current_url.as_str())
+            } else {
+                None
+            };
             let is_direct_gv = is_direct_mobile_googlevideo_url(current_url.as_str());
-            let mut req_builder = client.request(current_method.clone(), current_url.as_str());
+            let strip_gv_browser_headers = is_direct_gv || gv_client_ua.is_some();
+            let use_gv_query_range = is_real_gv
+                && !is_direct_gv
+                && matches!(spec.range, Some((s, Some(e))) if s >= 0 && e >= s);
 
-            let ua = active_ua_override
-                .as_deref()
+            let effective_req_url =
+                if use_gv_query_range && let Some((start, Some(end))) = spec.range {
+                    append_googlevideo_query_range(current_url.as_str(), start, end)
+                } else {
+                    current_url.to_string()
+                };
+
+            let mut req_builder = client.request(current_method.clone(), &effective_req_url);
+
+            let ua = gv_client_ua
+                .or(active_ua_override.as_deref())
                 .or(spec.user_agent.as_deref())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| {
@@ -941,22 +968,29 @@ impl MhsHttpClient {
                 {
                     continue;
                 }
-                if (strip_creds || spec.omit_cookies || is_direct_gv) && lower == "cookie" {
+                if strip_gv_browser_headers && matches!(lower.as_str(), "referer" | "origin") {
+                    continue;
+                }
+                if (strip_creds || spec.omit_cookies || strip_gv_browser_headers)
+                    && lower == "cookie"
+                {
                     continue;
                 }
                 req_builder = req_builder.header(name, value);
             }
 
-            if !(strip_creds || strip_auth_only) && !is_direct_gv {
-                if let Some(ref referer) = spec.referer
-                    && !referer.trim().is_empty()
-                {
-                    req_builder = req_builder.header(REFERER, referer.trim());
-                }
-                if let Some(ref origin) = spec.origin
-                    && !origin.trim().is_empty()
-                {
-                    req_builder = req_builder.header(ORIGIN, origin.trim());
+            if !(strip_creds || strip_auth_only) {
+                if !strip_gv_browser_headers {
+                    if let Some(ref referer) = spec.referer
+                        && !referer.trim().is_empty()
+                    {
+                        req_builder = req_builder.header(REFERER, referer.trim());
+                    }
+                    if let Some(ref origin) = spec.origin
+                        && !origin.trim().is_empty()
+                    {
+                        req_builder = req_builder.header(ORIGIN, origin.trim());
+                    }
                 }
                 if let Some((ref user, ref pass)) = spec.auth_basic
                     && !user.trim().is_empty()
@@ -966,11 +1000,16 @@ impl MhsHttpClient {
                 }
             }
 
-            if !strip_creds && !spec.omit_cookies && !is_direct_gv && !active_cookies.is_empty() {
+            if !strip_creds
+                && !spec.omit_cookies
+                && !strip_gv_browser_headers
+                && !active_cookies.is_empty()
+            {
                 req_builder = req_builder.header(COOKIE, active_cookies.as_str());
             }
 
-            if let Some((start, end_opt)) = spec.range
+            if !use_gv_query_range
+                && let Some((start, end_opt)) = spec.range
                 && start >= 0
             {
                 let range_val = match end_opt {
@@ -1176,6 +1215,77 @@ impl MhsHttpClient {
         {
             meta.server_ip = ip.to_string();
             meta.server_country_code = cc.to_string();
+        }
+
+        if is_real_googlevideo_domain(parsed.as_str()) {
+            let (clean_gv, clen_opt) = sanitize_googlevideo_url(parsed.as_str());
+            meta.final_url = clean_gv.clone();
+            if let Some(clen) = clen_opt
+                && let Ok(clen_i64) = i64::try_from(clen)
+                && clen_i64 > 0
+            {
+                meta.content_length = clen_i64;
+                meta.accepts_ranges = true;
+                meta.success = true;
+            }
+            if let Some(mime) = extract_query_param_lossy(&clean_gv, "mime")
+                && !mime.trim().is_empty()
+            {
+                meta.content_type = mime;
+            }
+
+            if is_direct_mobile_googlevideo_url(&clean_gv) && meta.content_length > 0 {
+                meta.status_code = 200;
+                if meta.content_type.is_empty() {
+                    meta.content_type = "video/mp4".to_string();
+                }
+                return Ok(meta);
+            }
+
+            let mini_slice_url = append_googlevideo_query_range(&clean_gv, 0, 511);
+            let mut gv_spec = base_spec;
+            gv_spec.method = Method::GET;
+            gv_spec.url = mini_slice_url;
+            gv_spec.range = None;
+            gv_spec.retry_own_ua_on_403_412 = false;
+
+            match self.send(gv_spec).await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if code == 200 || code == 206 {
+                        let prev_clen = meta.content_length;
+                        let prev_mime = meta.content_type.clone();
+                        populate_probe_from_response(&mut meta, &resp);
+                        let (cleaned_final, _) = sanitize_googlevideo_url(resp.url().as_str());
+                        meta.final_url = strip_query_range_keys(&cleaned_final);
+                        if prev_clen > 0 {
+                            meta.content_length = prev_clen;
+                        } else if code == 200 && meta.content_length <= 512 {
+                            meta.content_length = -1;
+                        }
+                        if meta.content_type.is_empty() && !prev_mime.is_empty() {
+                            meta.content_type = prev_mime;
+                        }
+                        meta.accepts_ranges = true;
+                        meta.success = true;
+                    } else {
+                        meta.status_code = code;
+                        meta.success = false;
+                        meta.error_message = Some(format!("HTTP {code}"));
+                    }
+                    return Ok(meta);
+                }
+                Err(
+                    e @ (MhsError::SsrfBlocked(_)
+                    | MhsError::VpnKillSwitch(_)
+                    | MhsError::InvalidUrl(_)),
+                ) => return Err(e),
+                Err(e) => {
+                    meta.success = clen_opt.is_some_and(|c| c > 0);
+                    meta.error_message = Some(e.to_string());
+                    return Ok(meta);
+                }
+            }
         }
 
         // Primary probe: GET Range: bytes=0-0
@@ -1399,19 +1509,39 @@ fn is_non_loopback_internal_ip(ip: IpAddr) -> bool {
     is_disallowed_internal_ip(ip)
 }
 
-fn is_real_googlevideo_domain(url_str: &str) -> bool {
-    let Ok(u) = Url::parse(url_str) else {
+/// Returns `true` if `url_str` targets `googlevideo.com` or `*.googlevideo.com`.
+pub fn is_real_googlevideo_domain(url_str: &str) -> bool {
+    let Ok(u) = Url::parse(url_str.trim()) else {
         return false;
     };
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
     host == "googlevideo.com" || host.ends_with(".googlevideo.com")
 }
 
-fn is_direct_mobile_googlevideo_url(url_str: &str) -> bool {
+/// Returns the matching YouTube InnerTube client `User-Agent` for a `googlevideo.com` URL
+/// (`c=VISIONOS`, `c=IOS`, `c=ANDROID`, `c=ANDROID_VR`), matching `ShihabHttpTransport.cs:704-729`.
+pub fn googlevideo_client_ua_for_url(url_str: &str) -> Option<&'static str> {
+    if !is_real_googlevideo_domain(url_str) {
+        return None;
+    }
+    let client = extract_query_param_lossy(url_str, "c")?;
+    if client.eq_ignore_ascii_case("VISIONOS") {
+        Some(GOOGLEVIDEO_VISIONOS_USER_AGENT)
+    } else if client.eq_ignore_ascii_case("IOS") {
+        Some(GOOGLEVIDEO_IOS_USER_AGENT)
+    } else if client.eq_ignore_ascii_case("ANDROID") || client.eq_ignore_ascii_case("ANDROID_VR") {
+        Some(GOOGLEVIDEO_ANDROID_USER_AGENT)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `url_str` is a direct mobile/InnerTube GoogleVideo stream URL.
+pub fn is_direct_mobile_googlevideo_url(url_str: &str) -> bool {
     if !is_real_googlevideo_domain(url_str) {
         return false;
     }
-    let Ok(u) = Url::parse(url_str) else {
+    let Ok(u) = Url::parse(url_str.trim()) else {
         return false;
     };
     let mut client_val = None;
@@ -1435,6 +1565,128 @@ fn is_direct_mobile_googlevideo_url(url_str: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Strips GoogleVideo throttling/streaming query params (`alr`, `rn`, `rbuf`, `ump`, `sabr`, and
+/// unsigned `range` unless listed in `sparams`) and extracts parsed `clen` if present.
+pub fn sanitize_googlevideo_url(raw_url: &str) -> (String, Option<u64>) {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return (raw_url.to_string(), None);
+    };
+    let Some(raw_query) = parsed.query() else {
+        return (raw_url.to_string(), None);
+    };
+    if raw_query.is_empty() {
+        return (raw_url.to_string(), None);
+    }
+
+    let mut parsed_clen: Option<u64> = None;
+    let mut range_is_signed = false;
+    let pairs: Vec<&str> = raw_query.split('&').filter(|p| !p.is_empty()).collect();
+
+    for &pair in &pairs {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let decoded = decode_percent_encoded_bytes(v, "utf-8");
+        if k.eq_ignore_ascii_case("clen")
+            && let Ok(cl) = decoded.parse::<u64>()
+            && cl > 0
+        {
+            parsed_clen = Some(cl);
+        } else if k.eq_ignore_ascii_case("sparams") {
+            for sp in decoded.split(',') {
+                if sp.trim().eq_ignore_ascii_case("range") {
+                    range_is_signed = true;
+                }
+            }
+        }
+    }
+
+    let mut kept = Vec::with_capacity(pairs.len());
+    for &pair in &pairs {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if key.eq_ignore_ascii_case("alr")
+            || key.eq_ignore_ascii_case("rn")
+            || key.eq_ignore_ascii_case("rbuf")
+            || key.eq_ignore_ascii_case("ump")
+            || key.eq_ignore_ascii_case("sabr")
+        {
+            continue;
+        }
+        if !range_is_signed && key.eq_ignore_ascii_case("range") {
+            continue;
+        }
+        kept.push(pair);
+    }
+
+    rebuild_url_with_raw_query(&parsed, &kept)
+        .map_or_else(|| (raw_url.to_string(), parsed_clen), |u| (u, parsed_clen))
+}
+
+/// Strips any stale `range`, `bytestart`, or `byteend` query parameters and appends `range={start}-{end}`.
+pub fn append_googlevideo_query_range(raw_url: &str, start: i64, end: i64) -> String {
+    let stripped = strip_query_range_keys(raw_url);
+    let Ok(parsed) = Url::parse(stripped.trim()) else {
+        let sep = if stripped.contains('?') { '&' } else { '?' };
+        return format!("{stripped}{sep}range={start}-{end}");
+    };
+    let mut kept: Vec<String> = parsed
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    kept.push(format!("range={start}-{end}"));
+    let refs: Vec<&str> = kept.iter().map(String::as_str).collect();
+    rebuild_url_with_raw_query(&parsed, &refs).unwrap_or(stripped)
+}
+
+fn strip_query_range_keys(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return raw_url.to_string();
+    };
+    let Some(raw_query) = parsed.query() else {
+        return raw_url.to_string();
+    };
+    let kept: Vec<&str> = raw_query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !(key.eq_ignore_ascii_case("range")
+                || key.eq_ignore_ascii_case("bytestart")
+                || key.eq_ignore_ascii_case("byteend"))
+        })
+        .collect();
+    rebuild_url_with_raw_query(&parsed, &kept).unwrap_or_else(|| raw_url.to_string())
+}
+
+fn rebuild_url_with_raw_query(parsed: &Url, kept: &[&str]) -> Option<String> {
+    let mut base = parsed.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(frag) = parsed.fragment() {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Some(out)
+}
+
+fn extract_query_param_lossy(raw_url: &str, target_key: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case(target_key) {
+            return Some(v.into_owned());
+        }
+    }
+    None
 }
 
 /// Checks whether two HTTP(S) URLs share the exact same scheme, host, and effective port.

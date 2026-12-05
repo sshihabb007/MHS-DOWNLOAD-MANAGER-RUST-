@@ -188,7 +188,8 @@ impl ScopedTempDir {
 
 impl Drop for ScopedTempDir {
     fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
+        if !self.path.as_os_str().is_empty() && safe_delete_dir_no_follow(&self.path).is_err() {
+            std::thread::yield_now();
             let _ = safe_delete_dir_no_follow(&self.path);
         }
     }

@@ -18,6 +18,8 @@ pub enum SegmentVisualState {
     Active,
     Completed,
     Available,
+    Paused,
+    Error,
 }
 
 impl SegmentVisualState {
@@ -27,7 +29,21 @@ impl SegmentVisualState {
             Self::Completed => ThemeColor::solid(ColorToken::AccentGreen),
             Self::Active => ThemeColor::solid(ColorToken::AccentCyan),
             Self::Available => ThemeColor::with_alpha(ColorToken::AccentPrimary, 0.45),
-            Self::Idle => ThemeColor::solid(ColorToken::BackgroundCard),
+            Self::Paused => ThemeColor::solid(ColorToken::AccentAmber),
+            Self::Error => ThemeColor::solid(ColorToken::AccentRed),
+            Self::Idle => ThemeColor::solid(ColorToken::ProgressBarTrack),
+        }
+    }
+
+    #[inline]
+    pub const fn to_http_color(self) -> ThemeColor {
+        match self {
+            Self::Completed | Self::Active | Self::Available => {
+                ThemeColor::solid(ColorToken::SegmentMapFill)
+            }
+            Self::Paused => ThemeColor::solid(ColorToken::AccentAmber),
+            Self::Error => ThemeColor::solid(ColorToken::AccentRed),
+            Self::Idle => ThemeColor::solid(ColorToken::ProgressBarTrack),
         }
     }
 }
@@ -268,30 +284,34 @@ impl SegmentMapBar {
         if bounds.width < 2.0 || bounds.height < 2.0 {
             return;
         }
-        draw_list.fill_rounded_rect(bounds, 4.0, ColorToken::BackgroundCard);
+        draw_list.fill_rounded_rect(bounds, 3.0, ColorToken::ProgressBarTrack);
         let seg_rects = self.compute_http_segment_rects(bounds, total_bytes, segments);
-        draw_list.push_clip(inner_bar_bounds(bounds));
+        let inner = inner_bar_bounds(bounds);
+        draw_list.push_clip(inner);
         for (idx, seg) in seg_rects.iter().enumerate() {
             if seg.rect.width <= 0.0 {
                 continue;
             }
             if seg.fill_ratio > 0.0 {
                 let fill_w = (seg.rect.width * seg.fill_ratio)
-                    .clamp(1.0_f32.min(seg.rect.width), seg.rect.width);
+                    .clamp(2.0_f32.min(seg.rect.width), seg.rect.width);
                 let fill_rect = RectF::new(seg.rect.x, seg.rect.y, fill_w, seg.rect.height);
-                draw_list.fill_rect(fill_rect, seg.state.to_color());
+                draw_list.fill_rect(fill_rect, seg.state.to_http_color());
             }
-            if idx > 0 {
-                draw_list.draw_line(
-                    PointF::new(seg.rect.x, seg.rect.y),
-                    PointF::new(seg.rect.x, seg.rect.bottom()),
-                    1.0,
-                    ThemeColor::with_alpha(ColorToken::Border, 0.7),
-                );
-            }
+            let marker_x = if idx == 0 {
+                (seg.rect.x + 0.75).min(inner.right())
+            } else {
+                seg.rect.x
+            };
+            draw_list.draw_line(
+                PointF::new(marker_x, inner.y),
+                PointF::new(marker_x, inner.bottom()),
+                1.5,
+                ColorToken::SegmentMapMarker,
+            );
         }
         draw_list.pop_clip();
-        draw_list.stroke_rounded_rect(bounds, 4.0, 1.0, ColorToken::Border);
+        draw_list.stroke_rounded_rect(bounds, 3.0, 1.0, ColorToken::ProgressBarBorder);
     }
 
     /// Emits retained `DrawCommand`s for the 512-bucket BitTorrent piece bitmap within `bounds`.
@@ -305,7 +325,7 @@ impl SegmentMapBar {
         if bounds.width < 2.0 || bounds.height < 2.0 {
             return;
         }
-        draw_list.fill_rounded_rect(bounds, 4.0, ColorToken::BackgroundCard);
+        draw_list.fill_rounded_rect(bounds, 3.0, ColorToken::ProgressBarTrack);
         let rects = self.compute_torrent_bucket_rects(bounds, pieces);
         draw_list.push_clip(inner_bar_bounds(bounds));
         for br in rects {
@@ -314,7 +334,7 @@ impl SegmentMapBar {
             }
         }
         draw_list.pop_clip();
-        draw_list.stroke_rounded_rect(bounds, 4.0, 1.0, ColorToken::Border);
+        draw_list.stroke_rounded_rect(bounds, 3.0, 1.0, ColorToken::ProgressBarBorder);
     }
 }
 
@@ -327,16 +347,25 @@ fn inner_bar_bounds(bounds: RectF) -> RectF {
     }
 }
 
+/// Classifies an HTTP/FTP [`SegmentChunk`]'s `segment_state` label into a [`SegmentVisualState`].
 #[inline]
-fn classify_http_segment_state(seg: &SegmentChunk, ratio: f32) -> SegmentVisualState {
-    if ratio >= 0.999
-        || seg.segment_state.eq_ignore_ascii_case("completed")
-        || seg.segment_state.eq_ignore_ascii_case("done")
-    {
+pub fn classify_http_segment_state(seg: &SegmentChunk, ratio: f32) -> SegmentVisualState {
+    let norm = seg
+        .segment_state
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_lowercase();
+    if ratio >= 0.999 || norm == "completed" || norm == "done" {
         SegmentVisualState::Completed
-    } else if seg.segment_state.eq_ignore_ascii_case("active")
-        || seg.segment_state.eq_ignore_ascii_case("downloading")
-        || seg.segment_state.eq_ignore_ascii_case("connecting")
+    } else if norm.contains("error") || norm.contains("disconnect") || norm.contains("failed") {
+        SegmentVisualState::Error
+    } else if norm == "paused" {
+        SegmentVisualState::Paused
+    } else if norm.contains("receiving")
+        || norm.contains("active")
+        || norm.contains("downloading")
+        || norm.contains("connecting")
         || ratio > 0.0
     {
         SegmentVisualState::Active

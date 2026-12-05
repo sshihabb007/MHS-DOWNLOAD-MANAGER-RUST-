@@ -9,6 +9,7 @@ use mhs_app::kernel::{
     normalize_safe_capture_save_directory,
 };
 use mhs_app::snapshot::{CommandOutcome, EngineCommand, SnapshotBus, UiEvent, UiSnapshot};
+use mhs_core::checksum::{ChecksumAlgo, compute_reader_checksum};
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
 use mhs_core::secret::SecretString;
 use mhs_net::LoopbackPolicy;
@@ -1784,5 +1785,196 @@ Connection: close\r\n\r\nX";
     );
 
     let _ = srv.await;
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn kernel_live_telemetry_resume_supported_1_based_segments_and_rebuilding_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = make_test_store(&tmp);
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("downloads dir");
+
+    let kernel =
+        AppKernel::with_store(store, LoopbackPolicy::AllowLoopbackLiteral).expect("kernel init");
+
+    // 1. AddDownloadRequest.resume_supported propagates to initial DownloadRowView before start
+    let queued_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/queued.bin".to_string(),
+            file_name: Some("queued.bin".to_string()),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            file_size: Some(1_048_576),
+            resume_supported: Some(true),
+            start_immediately: false,
+            silent_mode: true,
+            ..Default::default()
+        })
+        .expect("queued add_capture");
+    assert!(queued_row.resume_supported);
+    assert!(queued_row.torrent_pieces.is_empty());
+
+    // 2. Live multi-segment transfer populates 1-based segments, Downloading label,
+    //    and Rebuilding ("Finalizing..." / "Verifying checksum...") snapshot with speed_bps == 0.0
+    let payload: Arc<Vec<u8>> = Arc::new(vec![0x5Au8; 600 * 1024]);
+    let expected_sha = compute_reader_checksum(
+        std::io::Cursor::new(payload.as_slice()),
+        ChecksumAlgo::Sha256,
+    )
+    .expect("sha256");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind live telemetry server");
+    let port = listener.local_addr().expect("local addr").port();
+    let srv_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let srv_stop_flag = Arc::clone(&srv_stop);
+    let srv_payload = Arc::clone(&payload);
+    let srv = tokio::spawn(async move {
+        while !srv_stop_flag.load(Ordering::Relaxed) {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
+            else {
+                continue;
+            };
+            let data = Arc::clone(&srv_payload);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let total = data.len();
+                let parsed_range = req_str
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .and_then(|spec| {
+                        let (s, e) = spec.trim().split_once('-')?;
+                        let start: usize = s.trim().parse().ok()?;
+                        if start >= total {
+                            return None;
+                        }
+                        let end = if e.trim().is_empty() {
+                            total - 1
+                        } else {
+                            e.trim().parse::<usize>().ok()?.min(total - 1)
+                        };
+                        (end >= start).then_some((start, end))
+                    });
+
+                let (status_line, extra_hdr, body_slice) = if let Some((s, e)) = parsed_range {
+                    (
+                        "HTTP/1.1 206 Partial Content",
+                        format!("Content-Range: bytes {s}-{e}/{total}\r\n"),
+                        &data[s..=e],
+                    )
+                } else {
+                    ("HTTP/1.1 200 OK", String::new(), data.as_slice())
+                };
+                let head = format!(
+                    "{status_line}\r\nAccept-Ranges: bytes\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_slice.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                // Write in 64 KiB paced slices so the 250ms coordinator snapshot is observed
+                for chunk in body_slice.chunks(65_536) {
+                    if sock.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<UiSnapshot>::new()));
+    let rec_hook = Arc::clone(&recorded);
+    let snap_bus_clone = Arc::clone(&kernel);
+    kernel.set_snapshot_wakeup_hook(Some(Arc::new(move |_gen| {
+        let snap = snap_bus_clone.snapshot();
+        rec_hook.lock().unwrap().push((*snap).clone());
+    })));
+
+    let mut ev_rx = kernel.subscribe_events();
+    let live_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: format!("http://127.0.0.1:{port}/video_600k.bin"),
+            file_name: Some("video_600k.bin".to_string()),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            expected_checksum: Some(format!("sha256:{expected_sha}")),
+            max_connections: Some(2),
+            start_immediately: true,
+            silent_mode: true,
+            ..Default::default()
+        })
+        .expect("live add_capture");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut completed = false;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            Ok(Ok(UiEvent::DownloadCompleted { id, .. })) if id == live_row.id => {
+                completed = true;
+                break;
+            }
+            Ok(Ok(UiEvent::DownloadFailed { id, error, .. })) if id == live_row.id => {
+                panic!("live telemetry test failed: {error}");
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "kernel multi-segment download must complete");
+    srv_stop.store(true, Ordering::Relaxed);
+    let _ = srv.await;
+
+    let snaps = recorded.lock().unwrap().clone();
+    let row_history: Vec<_> = snaps
+        .into_iter()
+        .filter_map(|s| s.items.into_iter().find(|r| r.id == live_row.id))
+        .collect();
+
+    assert!(
+        row_history
+            .iter()
+            .any(|r| r.status == DownloadStatus::Downloading
+                && r.status_text == "Downloading"
+                && r.resume_supported
+                && r.segments.len() >= 2
+                && r.segments[0].segment_index == 1
+                && r.segments[1].segment_index == 2),
+        "expected Downloading row with resume_supported=true and 1-based segments: {:?}",
+        row_history
+            .iter()
+            .map(|r| (
+                r.status,
+                r.status_text.as_str(),
+                r.resume_supported,
+                r.segments.len()
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        row_history
+            .iter()
+            .any(|r| r.status == DownloadStatus::Rebuilding
+                && (r.status_text == "Finalizing..." || r.status_text == "Verifying checksum...")
+                && r.speed_bps == 0.0
+                && r.downloaded_bytes == payload.len() as i64
+                && r.total_bytes == payload.len() as i64),
+        "expected Rebuilding row preserving byte totals and zeroing speed"
+    );
+
+    let final_snap = kernel.snapshot();
+    let done_row = final_snap
+        .items
+        .iter()
+        .find(|r| r.id == live_row.id)
+        .expect("final row in snapshot");
+    assert_eq!(done_row.status, DownloadStatus::Completed);
+    assert_eq!(done_row.downloaded_bytes, payload.len() as i64);
+    assert_eq!(done_row.sha256_hex, expected_sha);
+
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

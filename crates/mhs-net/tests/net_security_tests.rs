@@ -15,11 +15,13 @@ use mhs_core::checksum::ChecksumAlgo;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::AppConfig;
 use mhs_net::{
-    AdapterSource, DnsLookupBackend, HickorySsrfResolver, HttpRequestSpec, IpFamily,
+    AdapterSource, DnsLookupBackend, GOOGLEVIDEO_ANDROID_USER_AGENT, GOOGLEVIDEO_IOS_USER_AGENT,
+    GOOGLEVIDEO_VISIONOS_USER_AGENT, HickorySsrfResolver, HttpRequestSpec, IpFamily,
     LoopbackPolicy, NetworkAdapterInfo, NetworkEvent, NetworkPolicyManager, NicBindingManager,
     PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
-    bind_socket_to_nic, bind_socket_to_nic_with_port, bound_socket_bind_count,
-    evaluate_pac_find_proxy_for_url, format_country_badge_text,
+    append_googlevideo_query_range, bind_socket_to_nic, bind_socket_to_nic_with_port,
+    bound_socket_bind_count, evaluate_pac_find_proxy_for_url, format_country_badge_text,
+    googlevideo_client_ua_for_url, is_real_googlevideo_domain,
     is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
     parse_content_disposition_name, parse_pac_route,
 };
@@ -2185,4 +2187,221 @@ async fn round1_empty_socks5_and_manual_proxy_fail_closed_and_port_unicast_if() 
             "expected AddrInUse on explicit port collision, got {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn googlevideo_client_ua_probe_header_hygiene_and_query_range_parity() {
+    // 1. Direct helper checks (client UAs, domain detection, raw query range rewriting)
+    assert!(is_real_googlevideo_domain(
+        "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140"
+    ));
+    assert!(is_real_googlevideo_domain(
+        "https://googlevideo.com/videoplayback"
+    ));
+    assert!(!is_real_googlevideo_domain(
+        "https://evilgooglevideo.com/videoplayback"
+    ));
+    assert!(!is_real_googlevideo_domain(
+        "http://127.0.0.1:8080/videoplayback"
+    ));
+
+    assert_eq!(
+        googlevideo_client_ua_for_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?c=VISIONOS"
+        ),
+        Some(GOOGLEVIDEO_VISIONOS_USER_AGENT)
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?c=visionos"
+        ),
+        Some(GOOGLEVIDEO_VISIONOS_USER_AGENT)
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url("https://rr1---sn-abc.googlevideo.com/videoplayback?c=IOS"),
+        Some(GOOGLEVIDEO_IOS_USER_AGENT)
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?c=ANDROID"
+        ),
+        Some(GOOGLEVIDEO_ANDROID_USER_AGENT)
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?c=ANDROID_VR"
+        ),
+        Some(GOOGLEVIDEO_ANDROID_USER_AGENT)
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url("https://rr1---sn-abc.googlevideo.com/videoplayback?c=WEB"),
+        None
+    );
+    assert_eq!(
+        googlevideo_client_ua_for_url("http://127.0.0.1:8080/videoplayback?c=VISIONOS"),
+        None
+    );
+
+    let rewritten = append_googlevideo_query_range(
+        "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137&range=0-99&bytestart=0&byteend=99&sig=abc%2Bdef%3D",
+        1024,
+        2047,
+    );
+    assert!(
+        rewritten.contains("sig=abc%2Bdef%3D"),
+        "signature percent encoding must be preserved: {rewritten}"
+    );
+    assert!(rewritten.ends_with("&range=1024-2047"), "got: {rewritten}");
+    assert!(
+        !rewritten.contains("bytestart=")
+            && !rewritten.contains("byteend=")
+            && !rewritten.contains("range=0-99")
+    );
+
+    // 2. Wire-level proxy server captures exact HTTP headers and URIs for real googlevideo.com domains
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let captured_requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let cap_clone = Arc::clone(&captured_requests);
+
+    let srv = tokio::spawn(async move {
+        // Expect exactly 3 wire requests:
+        // (1) c=VISIONOS send (mobile probe short-circuits with 0 requests!)
+        // (2) c=WEB probe (?range=0-511)
+        // (3) c=WEB ranged send (?range=1024-2047)
+        for idx in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, raw_req, _) = read_http_request(&mut sock).await;
+            cap_clone.lock().unwrap().push((method, path, raw_req));
+            let resp = if idx == 0 {
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65535/23810000\r\nContent-Length: 4\r\nConnection: close\r\n\r\naudo".as_slice()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nvid0".as_slice()
+            };
+            sock.write_all(resp).await.unwrap();
+        }
+    });
+
+    let cfg = AppConfig {
+        proxy_mode: "Manual".to_string(),
+        use_http_proxy: true,
+        proxy_address: "127.0.0.1".to_string(),
+        proxy_port: i32::from(proxy_port),
+        ..Default::default()
+    };
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let resolver = Arc::new(HickorySsrfResolver::with_backend(
+        cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        Arc::new(MockDnsBackend::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_resolver(cfg, nic, resolver);
+    let client = policy.http_client().unwrap();
+
+    // A. Mobile c=VISIONOS probe with clen > 0 short-circuits without hitting wire
+    let mob_probe_url = "http://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=23810000&c=VISIONOS&mime=audio%2Fmp4&range=0-100";
+    let mob_meta = client.probe_url(mob_probe_url, None).await.unwrap();
+    assert!(mob_meta.success);
+    assert_eq!(mob_meta.content_length, 23_810_000);
+    assert!(mob_meta.accepts_ranges);
+    assert!(
+        !mob_meta.final_url.contains("range="),
+        "probe must sanitize stale range: {}",
+        mob_meta.final_url
+    );
+    assert_eq!(
+        captured_requests.lock().unwrap().len(),
+        0,
+        "mobile InnerTube probe with clen>0 must short-circuit"
+    );
+
+    // B. Mobile c=VISIONOS send overrides UA and strips browser Referer/Origin/Cookie
+    let mut mob_send = HttpRequestSpec::new(
+        Method::GET,
+        "http://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=23810000&c=VISIONOS",
+    );
+    mob_send.user_agent = Some("Mozilla/5.0 Chrome/120.0.0.0".to_string());
+    mob_send.referer = Some("https://www.youtube.com/watch?v=test".to_string());
+    mob_send.origin = Some("https://www.youtube.com".to_string());
+    mob_send.cookies = Some("VISITOR=secret_cookie".to_string());
+    mob_send.range = Some((0, Some(65_535)));
+    let resp0 = client.send(mob_send).await.unwrap();
+    assert_eq!(resp0.status().as_u16(), 206);
+
+    // C. Non-mobile c=WEB probe sends GET ?range=0-511 (no HEAD fallback) and preserves signature
+    let web_url = "http://rr2---sn-test.googlevideo.com/videoplayback?itag=137&clen=123456&c=WEB&sig=abc%2Bdef%3D";
+    let web_meta = client.probe_url(web_url, None).await.unwrap();
+    assert!(web_meta.success);
+    assert_eq!(web_meta.content_length, 123_456);
+    assert!(web_meta.accepts_ranges);
+    assert!(!web_meta.final_url.contains("range=0-511"));
+
+    // D. Non-mobile c=WEB ranged send uses ?range=1024-2047 and omits Range header
+    let mut web_send = HttpRequestSpec::new(Method::GET, web_url);
+    web_send.range = Some((1024, Some(2047)));
+    let resp2 = client.send(web_send).await.unwrap();
+    assert_eq!(resp2.status().as_u16(), 200);
+
+    srv.await.unwrap();
+    let reqs = captured_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+
+    let lower0 = reqs[0].2.to_ascii_lowercase();
+    assert_eq!(reqs[0].0, "GET");
+    assert!(
+        lower0.contains(&format!(
+            "user-agent: {}",
+            GOOGLEVIDEO_VISIONOS_USER_AGENT.to_ascii_lowercase()
+        )),
+        "expected VisionOS UA override on wire: {lower0}"
+    );
+    assert!(
+        lower0.contains("range: bytes=0-65535"),
+        "expected Range header on mobile stream: {lower0}"
+    );
+    assert!(
+        !lower0.contains("referer:"),
+        "mobile googlevideo must strip Referer: {lower0}"
+    );
+    assert!(
+        !lower0.contains("origin:"),
+        "mobile googlevideo must strip Origin: {lower0}"
+    );
+    assert!(
+        !lower0.contains("secret_cookie"),
+        "mobile googlevideo must strip cookies: {lower0}"
+    );
+
+    let lower1 = reqs[1].2.to_ascii_lowercase();
+    assert_eq!(reqs[1].0, "GET");
+    assert!(
+        reqs[1].1.contains("sig=abc%2Bdef%3D"),
+        "signature must stay intact: {}",
+        reqs[1].1
+    );
+    assert!(
+        reqs[1].1.contains("range=0-511"),
+        "non-mobile probe must use ?range=0-511: {}",
+        reqs[1].1
+    );
+    assert!(
+        !lower1.contains("\r\nrange:"),
+        "non-mobile googlevideo probe must omit HTTP Range header: {lower1}"
+    );
+
+    let lower2 = reqs[2].2.to_ascii_lowercase();
+    assert_eq!(reqs[2].0, "GET");
+    assert!(
+        reqs[2].1.contains("range=1024-2047"),
+        "non-mobile ranged fetch must use ?range=1024-2047: {}",
+        reqs[2].1
+    );
+    assert!(
+        !lower2.contains("\r\nrange:"),
+        "non-mobile googlevideo fetch must omit HTTP Range header: {lower2}"
+    );
 }
