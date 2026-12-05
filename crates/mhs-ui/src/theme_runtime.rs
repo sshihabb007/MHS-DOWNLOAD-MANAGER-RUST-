@@ -37,15 +37,137 @@ pub enum ColorToken {
     AccentGreen = 22,
     AccentAmber = 23,
     AccentRed = 24,
+    // Title bar (v1.2.4 chrome parity)
+    TitleBarBackground = 25,
+    TitleBarDivider = 26,
+    TitleBarText = 27,
+    TitleBarMuted = 28,
+    CaptionBgMinimizeArrowHot = 29,
+    // Menu bar & dropdown popups
+    MenuBarBackground = 30,
+    MenuBarBorder = 31,
+    MenuBarText = 32,
+    DropdownSurface = 33,
+    DropdownBorder = 34,
+    DropdownItemHover = 35,
+    DropdownItemHoverBorder = 36,
+    DropdownText = 37,
+    DropdownDisabledText = 38,
+    DropdownSeparator = 39,
+    // Ribbon
+    RibbonBackground = 40,
+    RibbonBottomDivider = 41,
+    RibbonButtonHoverFill = 42,
+    RibbonButtonPressedFill = 43,
+    RibbonButtonHoverBorder = 44,
+    RibbonLabelText = 45,
+    RibbonDisabledText = 46,
+    RibbonChevron = 47,
+    RibbonChevronHot = 48,
+    // Sidebar & Storage Card
+    SidebarDivider = 49,
+    SidebarHeadingText = 50,
+    StorageCardOuterBg = 51,
+    StorageCardFill = 52,
+    StorageCardBorder = 53,
+    StorageCapBadgeFill = 54,
+    StorageCapBadgeText = 55,
+    StorageTrackBg = 56,
+    StorageBarFill = 57,
+    StorageSpeedLink = 58,
+    StorageFreeText = 59,
+    // Workspace Header & Pills
+    HeaderBadgeFill = 60,
+    HeaderBadgeBorder = 61,
+    HeaderBadgeText = 62,
+    HeaderPillFill = 63,
+    HeaderPillHover = 64,
+    HeaderPillPressed = 65,
+    HeaderPillBorder = 66,
+    HeaderPillHoverBorder = 67,
+    HeaderPillText = 68,
+    HeaderPrimaryPillFill = 69,
+    HeaderPrimaryPillHover = 70,
+    HeaderPrimaryPillPressed = 71,
+    HeaderPrimaryPillBorder = 72,
+    // Grid
+    GridHeaderBackground = 73,
+    GridHeaderBorder = 74,
+    GridHeaderText = 75,
+    GridHeaderSortedText = 76,
+    GridRowSelectedFill = 77,
+    GridRowSelectedBorder = 78,
+    GridVerticalDivider = 79,
+    GridProgressTrack = 80,
+    GridProgressActive = 81,
+    StatusDownloading = 82,
+    StatusQueued = 83,
+    // Footer 4 Pills
+    FooterBackground = 84,
+    FooterTopBorder = 85,
+    FooterPillNeutralFill = 86,
+    FooterPillNeutralBorder = 87,
+    FooterPillNeutralText = 88,
+    FooterPillGreenFill = 89,
+    FooterPillGreenBorder = 90,
+    FooterPillGreenText = 91,
+    FooterPillBlueFill = 92,
+    FooterPillBlueBorder = 93,
+    FooterPillBlueText = 94,
+    // Options / Tabs / Buttons
+    SuccessButtonFill = 95,
+    SuccessButtonHover = 96,
+    SuccessButtonPressed = 97,
+    ButtonBorder = 98,
+    TabStripCanvas = 99,
+    TabPageSurface = 100,
+    TabFrameBorder = 101,
+    TabActiveFill = 102,
+    TabActiveBorder = 103,
+    TabHoverFill = 104,
+    TabActiveUnderline = 105,
+    TabInactiveText = 106,
+    SectionDivider = 107,
+    CheckboxCheckedFill = 108,
+    ComboArrowBg = 109,
+    ComboArrowFg = 110,
+    CheckboxUncheckedFill = 111,
+    CheckboxUncheckedBorder = 112,
+    CheckboxListUncheckedFill = 113,
+    CheckboxListUncheckedBorder = 114,
 }
 
 impl ColorToken {
-    const COUNT: usize = 25;
+    const COUNT: usize = 115;
 
     #[inline]
     const fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Vector icon identifier in the v1.2.4 11-button top ribbon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RibbonIconKind {
+    AddUrl,
+    Resume,
+    Stop,
+    StopAll,
+    Delete,
+    DeleteCompleted,
+    Options,
+    Scheduler,
+    StartQueue,
+    StopQueue,
+    TellAFriend,
+}
+
+/// Three-stop vertical linear gradient (`0.0`, `0.52`, `1.0`) for ribbon outline glyphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonIconGradient {
+    pub top: [f32; 4],
+    pub mid: [f32; 4],
+    pub bot: [f32; 4],
 }
 
 /// Pre-computed Direct2D `D2D1_COLOR_F` and Win32 `COLORREF` theme runtime built from any
@@ -164,6 +286,204 @@ impl ThemePaletteRuntime {
     pub fn rgba_u32(&self, token: ColorToken) -> u32 {
         self.rgba_u32s[token.index()]
     }
+
+    /// Returns the exact v1.2.4 three-stop vertical gradient for a ribbon icon, or the
+    /// disabled flat tone when `enabled == false`.
+    pub fn ribbon_icon_gradient(&self, kind: RibbonIconKind, enabled: bool) -> RibbonIconGradient {
+        let dark = self.is_dark;
+        if !enabled {
+            let dim = if dark {
+                RgbColor::new(124, 129, 139)
+            } else {
+                RgbColor::new(156, 163, 175)
+            }
+            .to_f32_rgba();
+            return RibbonIconGradient {
+                top: dim,
+                mid: dim,
+                bot: dim,
+            };
+        }
+
+        let (top, mid, bot) = match kind {
+            RibbonIconKind::AddUrl => {
+                if dark {
+                    (
+                        RgbColor::new(124, 232, 190),
+                        RgbColor::new(94, 224, 200),
+                        RgbColor::new(96, 196, 228),
+                    )
+                } else {
+                    (
+                        RgbColor::new(16, 185, 129),
+                        RgbColor::new(20, 184, 166),
+                        RgbColor::new(14, 165, 233),
+                    )
+                }
+            }
+            RibbonIconKind::Resume => {
+                if dark {
+                    (
+                        RgbColor::new(110, 231, 183),
+                        RgbColor::new(56, 189, 248),
+                        RgbColor::new(52, 211, 153),
+                    )
+                } else {
+                    (
+                        RgbColor::new(16, 185, 129),
+                        RgbColor::new(14, 165, 233),
+                        RgbColor::new(5, 150, 105),
+                    )
+                }
+            }
+            RibbonIconKind::Stop => {
+                if dark {
+                    (
+                        RgbColor::new(251, 113, 133),
+                        RgbColor::new(244, 114, 182),
+                        RgbColor::new(251, 191, 36),
+                    )
+                } else {
+                    (
+                        RgbColor::new(225, 29, 72),
+                        RgbColor::new(219, 39, 119),
+                        RgbColor::new(217, 119, 6),
+                    )
+                }
+            }
+            RibbonIconKind::StopAll => {
+                if dark {
+                    (
+                        RgbColor::new(251, 113, 133),
+                        RgbColor::new(249, 115, 22),
+                        RgbColor::new(251, 191, 36),
+                    )
+                } else {
+                    (
+                        RgbColor::new(225, 29, 72),
+                        RgbColor::new(234, 88, 12),
+                        RgbColor::new(202, 138, 4),
+                    )
+                }
+            }
+            RibbonIconKind::Delete => {
+                if dark {
+                    (
+                        RgbColor::new(244, 63, 94),
+                        RgbColor::new(217, 70, 239),
+                        RgbColor::new(139, 92, 246),
+                    )
+                } else {
+                    (
+                        RgbColor::new(225, 29, 72),
+                        RgbColor::new(168, 85, 247),
+                        RgbColor::new(99, 102, 241),
+                    )
+                }
+            }
+            RibbonIconKind::DeleteCompleted => {
+                if dark {
+                    (
+                        RgbColor::new(236, 72, 153),
+                        RgbColor::new(168, 85, 247),
+                        RgbColor::new(129, 140, 248),
+                    )
+                } else {
+                    (
+                        RgbColor::new(219, 39, 119),
+                        RgbColor::new(147, 51, 234),
+                        RgbColor::new(79, 70, 229),
+                    )
+                }
+            }
+            RibbonIconKind::Options => {
+                if dark {
+                    (
+                        RgbColor::new(192, 132, 252),
+                        RgbColor::new(167, 139, 250),
+                        RgbColor::new(129, 140, 248),
+                    )
+                } else {
+                    (
+                        RgbColor::new(147, 51, 234),
+                        RgbColor::new(124, 58, 237),
+                        RgbColor::new(79, 70, 229),
+                    )
+                }
+            }
+            RibbonIconKind::Scheduler => {
+                if dark {
+                    (
+                        RgbColor::new(236, 72, 153),
+                        RgbColor::new(168, 85, 247),
+                        RgbColor::new(245, 180, 96),
+                    )
+                } else {
+                    (
+                        RgbColor::new(219, 39, 119),
+                        RgbColor::new(139, 92, 246),
+                        RgbColor::new(217, 119, 6),
+                    )
+                }
+            }
+            RibbonIconKind::StartQueue => {
+                if dark {
+                    (
+                        RgbColor::new(96, 165, 250),
+                        RgbColor::new(94, 234, 212),
+                        RgbColor::new(110, 231, 183),
+                    )
+                } else {
+                    (
+                        RgbColor::new(37, 99, 235),
+                        RgbColor::new(13, 148, 136),
+                        RgbColor::new(16, 185, 129),
+                    )
+                }
+            }
+            RibbonIconKind::StopQueue => {
+                if dark {
+                    (
+                        RgbColor::new(129, 140, 248),
+                        RgbColor::new(192, 132, 252),
+                        RgbColor::new(244, 114, 182),
+                    )
+                } else {
+                    (
+                        RgbColor::new(79, 70, 229),
+                        RgbColor::new(147, 51, 234),
+                        RgbColor::new(219, 39, 119),
+                    )
+                }
+            }
+            RibbonIconKind::TellAFriend => {
+                if dark {
+                    (
+                        RgbColor::new(167, 139, 250),
+                        RgbColor::new(129, 140, 248),
+                        RgbColor::new(147, 175, 250),
+                    )
+                } else {
+                    (
+                        RgbColor::new(124, 58, 237),
+                        RgbColor::new(79, 70, 229),
+                        RgbColor::new(59, 130, 246),
+                    )
+                }
+            }
+        };
+
+        RibbonIconGradient {
+            top: top.to_f32_rgba(),
+            mid: mid.to_f32_rgba(),
+            bot: bot.to_f32_rgba(),
+        }
+    }
+}
+
+#[inline]
+const fn pick_dl(is_dark: bool, dark: RgbColor, light: RgbColor) -> RgbColor {
+    if is_dark { dark } else { light }
 }
 
 #[inline]
@@ -178,26 +498,56 @@ fn derive_token_rgbs(preset: &ThemePreset, is_dark: bool) -> [RgbColor; ColorTok
         if is_dark { 0.22 } else { 0.35 },
     );
     let border_inactive = blend_rgb(border, preset.background_main, 0.35);
-    let caption_bg = preset.background_sidebar;
-    let caption_hover = blend_rgb(
-        caption_bg,
-        preset.text_primary,
-        if is_dark { 0.12 } else { 0.10 },
+
+    let title_bg = pick_dl(
+        is_dark,
+        RgbColor::new(0x16, 0x18, 0x1E),
+        RgbColor::new(0xF0, 0xF4, 0xF9),
     );
-    let caption_pressed = blend_rgb(
-        caption_bg,
-        preset.text_primary,
-        if is_dark { 0.20 } else { 0.18 },
+    let title_div = pick_dl(
+        is_dark,
+        RgbColor::new(0x24, 0x28, 0x32),
+        RgbColor::new(0xD6, 0xDE, 0xEA),
     );
-    let bg_min_hover = blend_rgb(
-        caption_bg,
-        preset.accent_primary,
-        if is_dark { 0.22 } else { 0.18 },
+    let title_text = pick_dl(
+        is_dark,
+        RgbColor::new(0xE8, 0xEC, 0xF4),
+        RgbColor::new(0x1E, 0x29, 0x3B),
     );
-    let bg_min_pressed = blend_rgb(
-        caption_bg,
-        preset.accent_primary,
-        if is_dark { 0.35 } else { 0.28 },
+    let title_muted = pick_dl(
+        is_dark,
+        RgbColor::new(0x5F, 0x68, 0x78),
+        RgbColor::new(0xA5, 0xAF, 0xBE),
+    );
+    let bg_min_arrow = pick_dl(
+        is_dark,
+        RgbColor::new(0x7D, 0xB9, 0xFC),
+        RgbColor::new(0x25, 0x63, 0xEB),
+    );
+    let bg_min_arrow_hot = pick_dl(
+        is_dark,
+        RgbColor::new(0x60, 0xA5, 0xFA),
+        RgbColor::new(0x1D, 0x4E, 0xD8),
+    );
+    let bg_min_hover = pick_dl(
+        is_dark,
+        RgbColor::new(0x24, 0x30, 0x46),
+        RgbColor::new(0xDC, 0xE8, 0xF6),
+    );
+    let bg_min_pressed = pick_dl(
+        is_dark,
+        RgbColor::new(0x2C, 0x3E, 0x5C),
+        RgbColor::new(0xC4, 0xD6, 0xEE),
+    );
+    let caption_hover = pick_dl(
+        is_dark,
+        RgbColor::new(0x23, 0x27, 0x31),
+        RgbColor::new(0xE4, 0xEA, 0xF2),
+    );
+    let caption_pressed = pick_dl(
+        is_dark,
+        RgbColor::new(0x2E, 0x34, 0x42),
+        RgbColor::new(0xD0, 0xDA, 0xE2),
     );
 
     let mut out = [preset.background_main; ColorToken::COUNT];
@@ -210,15 +560,15 @@ fn derive_token_rgbs(preset: &ThemePreset, is_dark: bool) -> [RgbColor; ColorTok
     out[ColorToken::GridAlternate.index()] = preset.grid_alternate;
     out[ColorToken::Border.index()] = border;
     out[ColorToken::BorderInactive.index()] = border_inactive;
-    out[ColorToken::CaptionBackground.index()] = caption_bg;
-    out[ColorToken::CaptionDivider.index()] = border;
-    out[ColorToken::CaptionText.index()] = preset.text_primary;
-    out[ColorToken::CaptionMutedText.index()] = preset.text_secondary;
+    out[ColorToken::CaptionBackground.index()] = title_bg;
+    out[ColorToken::CaptionDivider.index()] = title_div;
+    out[ColorToken::CaptionText.index()] = title_text;
+    out[ColorToken::CaptionMutedText.index()] = title_muted;
     out[ColorToken::CaptionButtonHover.index()] = caption_hover;
     out[ColorToken::CaptionButtonPressed.index()] = caption_pressed;
     out[ColorToken::CaptionBgMinimizeHover.index()] = bg_min_hover;
     out[ColorToken::CaptionBgMinimizePressed.index()] = bg_min_pressed;
-    out[ColorToken::CaptionBgMinimizeArrow.index()] = preset.accent_primary;
+    out[ColorToken::CaptionBgMinimizeArrow.index()] = bg_min_arrow;
     out[ColorToken::CloseHover.index()] = RgbColor::new(196, 43, 28);
     out[ColorToken::ClosePressed.index()] = RgbColor::new(168, 34, 24);
     out[ColorToken::CloseTextHot.index()] = RgbColor::new(255, 255, 255);
@@ -226,6 +576,385 @@ fn derive_token_rgbs(preset: &ThemePreset, is_dark: bool) -> [RgbColor; ColorTok
     out[ColorToken::AccentGreen.index()] = RgbColor::new(16, 185, 129);
     out[ColorToken::AccentAmber.index()] = RgbColor::new(245, 158, 11);
     out[ColorToken::AccentRed.index()] = RgbColor::new(239, 68, 68);
+
+    // Title bar
+    out[ColorToken::TitleBarBackground.index()] = title_bg;
+    out[ColorToken::TitleBarDivider.index()] = title_div;
+    out[ColorToken::TitleBarText.index()] = title_text;
+    out[ColorToken::TitleBarMuted.index()] = title_muted;
+    out[ColorToken::CaptionBgMinimizeArrowHot.index()] = bg_min_arrow_hot;
+
+    // Menu bar & dropdown popups
+    out[ColorToken::MenuBarBackground.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1B, 0x1D, 0x23),
+        RgbColor::new(0xF4, 0xF6, 0xFA),
+    );
+    out[ColorToken::MenuBarBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x3E, 0x42, 0x4C),
+        RgbColor::new(0xD0, 0xD7, 0xE2),
+    );
+    out[ColorToken::MenuBarText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xEE, 0xF2, 0xF8),
+        RgbColor::new(0x14, 0x1A, 0x24),
+    );
+    out[ColorToken::DropdownSurface.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x18, 0x1A, 0x24),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::DropdownBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x2C, 0x30, 0x44),
+        RgbColor::new(0xC3, 0xCB, 0xD6),
+    );
+    out[ColorToken::DropdownItemHover.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x23, 0x27, 0x38),
+        RgbColor::new(0xE4, 0xE8, 0xFC),
+    );
+    out[ColorToken::DropdownItemHoverBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x5C, 0x62, 0x8A),
+        RgbColor::new(0x7C, 0x5C, 0xFF),
+    );
+    out[ColorToken::DropdownText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xDA, 0xDE, 0xEC),
+        RgbColor::new(0x18, 0x1E, 0x26),
+    );
+    out[ColorToken::DropdownDisabledText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x6C, 0x72, 0x80),
+        RgbColor::new(0x94, 0xA3, 0xB8),
+    );
+    out[ColorToken::DropdownSeparator.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x26, 0x2A, 0x3A),
+        RgbColor::new(0xD2, 0xD8, 0xE0),
+    );
+
+    // Ribbon
+    out[ColorToken::RibbonBackground.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x2B, 0x2D, 0x33),
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+    );
+    out[ColorToken::RibbonBottomDivider.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x3E, 0x42, 0x4C),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::RibbonButtonHoverFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x34, 0x38, 0x41),
+        RgbColor::new(0xE4, 0xEB, 0xF7),
+    );
+    out[ColorToken::RibbonButtonPressedFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x38, 0x3C, 0x46),
+        RgbColor::new(0xDB, 0xE4, 0xF3),
+    );
+    out[ColorToken::RibbonButtonHoverBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x4E, 0x54, 0x62),
+        RgbColor::new(0xBA, 0xC6, 0xDA),
+    );
+    out[ColorToken::RibbonLabelText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xF2, 0xF4, 0xF8),
+        RgbColor::new(0x0F, 0x17, 0x2A),
+    );
+    out[ColorToken::RibbonDisabledText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x91, 0x96, 0xA0),
+        RgbColor::new(0x94, 0xA3, 0xB8),
+    );
+    out[ColorToken::RibbonChevron.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x96, 0x9C, 0xA8),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::RibbonChevronHot.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xEC, 0xF0, 0xF8),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+
+    // Sidebar & Storage Card
+    out[ColorToken::SidebarDivider.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x23, 0x27, 0x30),
+        RgbColor::new(0xCE, 0xD6, 0xE0),
+    );
+    out[ColorToken::SidebarHeadingText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x68, 0x70, 0x83),
+        RgbColor::new(0x64, 0x74, 0x8B),
+    );
+    out[ColorToken::StorageCardOuterBg.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x12, 0x14, 0x18),
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+    );
+    out[ColorToken::StorageCardFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x0C, 0x0E, 0x12),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::StorageCardBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x22, 0x26, 0x30),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::StorageCapBadgeFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x17, 0x1B, 0x24),
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+    );
+    out[ColorToken::StorageCapBadgeText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x9A, 0xA3, 0xB8),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::StorageTrackBg.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1E, 0x24, 0x30),
+        RgbColor::new(0xDC, 0xE2, 0xEC),
+    );
+    out[ColorToken::StorageBarFill.index()] = RgbColor::new(0x18, 0x77, 0xF2);
+    out[ColorToken::StorageSpeedLink.index()] = RgbColor::new(0x25, 0x84, 0xFF);
+    out[ColorToken::StorageFreeText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x7C, 0x85, 0x98),
+        RgbColor::new(0x64, 0x74, 0x8B),
+    );
+
+    // Workspace Header & Pills
+    out[ColorToken::HeaderBadgeFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x22, 0x26, 0x30),
+        RgbColor::new(0xE2, 0xE8, 0xF0),
+    );
+    out[ColorToken::HeaderBadgeBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x2E, 0x34, 0x42),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::HeaderBadgeText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x9A, 0xA3, 0xB5),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::HeaderPillFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x21, 0x25, 0x2E),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::HeaderPillHover.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x2A, 0x30, 0x3C),
+        RgbColor::new(0xE2, 0xE8, 0xF0),
+    );
+    out[ColorToken::HeaderPillPressed.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1A, 0x1E, 0x26),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::HeaderPillBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x30, 0x36, 0x44),
+        RgbColor::new(0xC4, 0xCE, 0xDC),
+    );
+    out[ColorToken::HeaderPillHoverBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x40, 0x49, 0x5C),
+        RgbColor::new(0x94, 0xA3, 0xB8),
+    );
+    out[ColorToken::HeaderPillText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xE5, 0xEA, 0xF3),
+        RgbColor::new(0x0F, 0x17, 0x2A),
+    );
+    out[ColorToken::HeaderPrimaryPillFill.index()] = RgbColor::new(0x0D, 0x74, 0xE7);
+    out[ColorToken::HeaderPrimaryPillHover.index()] = RgbColor::new(0x18, 0x82, 0xF8);
+    out[ColorToken::HeaderPrimaryPillPressed.index()] = RgbColor::new(0x0A, 0x60, 0xC4);
+    out[ColorToken::HeaderPrimaryPillBorder.index()] = RgbColor::new(0x25, 0x8A, 0xFA);
+
+    // Grid
+    out[ColorToken::GridHeaderBackground.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x18, 0x1B, 0x21),
+        RgbColor::new(0xEE, 0xF2, 0xF7),
+    );
+    out[ColorToken::GridHeaderBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x24, 0x28, 0x32),
+        RgbColor::new(0xCE, 0xD6, 0xE0),
+    );
+    out[ColorToken::GridHeaderText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x7C, 0x85, 0x99),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::GridHeaderSortedText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xE2, 0xE8, 0xF4),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::GridRowSelectedFill.index()] = if is_dark {
+        blend_rgb(preset.background_main, preset.accent_primary, 0.22)
+    } else {
+        RgbColor::new(0xDB, 0xEA, 0xFE)
+    };
+    out[ColorToken::GridRowSelectedBorder.index()] = if is_dark {
+        blend_rgb(border, preset.accent_primary, 0.45)
+    } else {
+        RgbColor::new(0x93, 0xC5, 0xFD)
+    };
+    out[ColorToken::GridVerticalDivider.index()] = blend_rgb(preset.background_main, border, 0.65);
+    out[ColorToken::GridProgressTrack.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x23, 0x28, 0x32),
+        RgbColor::new(0xDC, 0xE2, 0xEC),
+    );
+    out[ColorToken::GridProgressActive.index()] = RgbColor::new(0x0D, 0x74, 0xE7);
+    out[ColorToken::StatusDownloading.index()] = RgbColor::new(0x3B, 0x82, 0xF6);
+    out[ColorToken::StatusQueued.index()] = RgbColor::new(0xA7, 0x8B, 0xFA);
+
+    // Footer 4 Pills
+    out[ColorToken::FooterBackground.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x12, 0x14, 0x18),
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+    );
+    out[ColorToken::FooterTopBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x23, 0x27, 0x30),
+        RgbColor::new(0xCE, 0xD6, 0xE0),
+    );
+    out[ColorToken::FooterPillNeutralFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x18, 0x1B, 0x22),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::FooterPillNeutralBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x26, 0x2B, 0x36),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::FooterPillNeutralText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x9A, 0xA3, 0xB5),
+        RgbColor::new(0x47, 0x55, 0x69),
+    );
+    out[ColorToken::FooterPillGreenFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x10, 0x23, 0x1D),
+        RgbColor::new(0xDC, 0xFC, 0xE7),
+    );
+    out[ColorToken::FooterPillGreenBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1B, 0x43, 0x35),
+        RgbColor::new(0x86, 0xEF, 0xAC),
+    );
+    out[ColorToken::FooterPillGreenText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x10, 0xB9, 0x81),
+        RgbColor::new(0x15, 0x80, 0x3D),
+    );
+    out[ColorToken::FooterPillBlueFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x11, 0x1E, 0x33),
+        RgbColor::new(0xDB, 0xEA, 0xFE),
+    );
+    out[ColorToken::FooterPillBlueBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1D, 0x38, 0x61),
+        RgbColor::new(0x93, 0xC5, 0xFD),
+    );
+    out[ColorToken::FooterPillBlueText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x3B, 0x82, 0xF6),
+        RgbColor::new(0x1D, 0x4E, 0xD8),
+    );
+
+    // Options / Tabs / Buttons
+    out[ColorToken::SuccessButtonFill.index()] = RgbColor::new(0x10, 0xB9, 0x81);
+    out[ColorToken::SuccessButtonHover.index()] = RgbColor::new(0x1A, 0xC9, 0x8F);
+    out[ColorToken::SuccessButtonPressed.index()] = RgbColor::new(0x0D, 0xA2, 0x71);
+    out[ColorToken::ButtonBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x34, 0x3A, 0x52),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::TabStripCanvas.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x12, 0x13, 0x19),
+        RgbColor::new(0xF5, 0xF8, 0xFC),
+    );
+    out[ColorToken::TabPageSurface.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x16, 0x18, 0x21),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::TabFrameBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x26, 0x2A, 0x3B),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::TabActiveFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x1F, 0x22, 0x31),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::TabActiveBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x34, 0x39, 0x52),
+        RgbColor::new(0xCB, 0xD5, 0xE1),
+    );
+    out[ColorToken::TabHoverFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x19, 0x1B, 0x26),
+        RgbColor::new(0xE8, 0xEE, 0xF8),
+    );
+    out[ColorToken::TabActiveUnderline.index()] = RgbColor::new(0x7C, 0x5C, 0xFF);
+    out[ColorToken::TabInactiveText.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x94, 0x9B, 0xB2),
+        RgbColor::new(0x5F, 0x6C, 0x7E),
+    );
+    out[ColorToken::SectionDivider.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x3E, 0x4A, 0x60),
+        RgbColor::new(0xB9, 0xC2, 0xD0),
+    );
+    out[ColorToken::CheckboxCheckedFill.index()] = RgbColor::new(0x25, 0x63, 0xEB);
+    out[ColorToken::ComboArrowBg.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+        RgbColor::new(0xE2, 0xE8, 0xF0),
+    );
+    out[ColorToken::ComboArrowFg.index()] = RgbColor::new(0x0F, 0x17, 0x2A);
+    out[ColorToken::CheckboxUncheckedFill.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0xF1, 0xF5, 0xF9),
+        RgbColor::new(0xFF, 0xFF, 0xFF),
+    );
+    out[ColorToken::CheckboxUncheckedBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x64, 0x74, 0x8B),
+        RgbColor::new(0x94, 0xA3, 0xB8),
+    );
+    out[ColorToken::CheckboxListUncheckedFill.index()] = preset.background_card;
+    out[ColorToken::CheckboxListUncheckedBorder.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x94, 0x9B, 0xB2),
+        RgbColor::new(0x64, 0x74, 0x8B),
+    );
+
     out
 }
 

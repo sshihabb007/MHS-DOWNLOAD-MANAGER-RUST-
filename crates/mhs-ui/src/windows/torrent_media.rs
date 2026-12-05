@@ -243,8 +243,8 @@ impl TorrentInspectorDialog {
             "BitTorrent / Magnet Inspector",
             vec![
                 Button::new("tor_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("tor_start", "Download Now", ButtonVariant::Primary),
-                Button::new("tor_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("tor_start", "Download Now", ButtonVariant::Success),
+                Button::new("tor_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -448,8 +448,8 @@ impl CreateTorrentDialog {
         let frame = ModalDialogFrame::new(
             "Create .torrent File",
             vec![
-                Button::new("ctor_ok", "Create .torrent", ButtonVariant::Primary),
-                Button::new("ctor_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("ctor_ok", "Create .torrent", ButtonVariant::Success),
+                Button::new("ctor_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -681,8 +681,8 @@ impl MediaHelpersDialog {
             "Video / Gallery Extractor & Managed Helpers",
             vec![
                 Button::new("med_fetch", "Fetch Info", ButtonVariant::Secondary),
-                Button::new("med_dl", "Download Checked", ButtonVariant::Primary),
-                Button::new("med_close", "Close", ButtonVariant::Ghost),
+                Button::new("med_dl", "Download Checked", ButtonVariant::Success),
+                Button::new("med_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

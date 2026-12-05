@@ -130,8 +130,8 @@ impl RssFeedManagerDialog {
             "RSS / Atom Feed Manager",
             vec![
                 Button::new("rss_save", "+ Save Feed", ButtonVariant::Secondary),
-                Button::new("rss_apply", "Apply Feeds", ButtonVariant::Primary),
-                Button::new("rss_close", "Close", ButtonVariant::Ghost),
+                Button::new("rss_apply", "Apply Feeds", ButtonVariant::Success),
+                Button::new("rss_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -322,8 +322,8 @@ impl LanRemotePairingDialog {
             "LAN Remote Web UI & Mobile QR Pairing",
             vec![
                 Button::new("rem_regen", "New Code", ButtonVariant::Secondary),
-                Button::new("rem_save", "Save & Apply", ButtonVariant::Primary),
-                Button::new("rem_close", "Close", ButtonVariant::Ghost),
+                Button::new("rem_save", "Save & Apply", ButtonVariant::Success),
+                Button::new("rem_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -493,7 +493,7 @@ impl NetworkDiagnosticsDialog {
     ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Network Diagnostics",
-            vec![Button::new("diag_close", "Close", ButtonVariant::Primary)],
+            vec![Button::new("diag_close", "Close", ButtonVariant::Secondary)],
         );
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
@@ -592,8 +592,8 @@ impl SpeedTestDialog {
         let frame = ModalDialogFrame::new(
             "Connection Speed Test",
             vec![
-                Button::new("spdt_start", "Run Test", ButtonVariant::Primary),
-                Button::new("spdt_close", "Close", ButtonVariant::Ghost),
+                Button::new("spdt_start", "Run Test", ButtonVariant::Success),
+                Button::new("spdt_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -714,8 +714,8 @@ impl ChecksumToolDialog {
         let frame = ModalDialogFrame::new(
             "Multi-Algorithm Checksum Verifier",
             vec![
-                Button::new("ck_run", "Compute / Verify", ButtonVariant::Primary),
-                Button::new("ck_close", "Close", ButtonVariant::Ghost),
+                Button::new("ck_run", "Compute / Verify", ButtonVariant::Success),
+                Button::new("ck_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -804,8 +804,8 @@ impl CrashRecoveryDialog {
         let frame = ModalDialogFrame::new(
             "Crash Recovery — Unfinished Transfers",
             vec![
-                Button::new("rec_resume", "Resume All", ButtonVariant::Primary),
-                Button::new("rec_dismiss", "Dismiss", ButtonVariant::Ghost),
+                Button::new("rec_resume", "Resume All", ButtonVariant::Success),
+                Button::new("rec_dismiss", "Dismiss", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

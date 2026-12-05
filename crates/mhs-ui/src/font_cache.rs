@@ -7,7 +7,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
     DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
 };
@@ -49,6 +49,8 @@ pub struct TextStyle {
     pub word_wrapping: bool,
     /// Adds character-granularity `...` trimming when `true`.
     pub trim_ellipsis: bool,
+    /// Optional UTF-16 character index to underline (mnemonic accelerator cue).
+    pub underline_char: Option<u32>,
 }
 
 impl Default for TextStyle {
@@ -62,6 +64,7 @@ impl Default for TextStyle {
             rtl: false,
             word_wrapping: false,
             trim_ellipsis: false,
+            underline_char: None,
         }
     }
 }
@@ -287,6 +290,20 @@ impl FontCache {
                 layout
                     .SetTrimming(&trimming, Some(&sign))
                     .map_err(|e| MhsError::Internal(format!("layout SetTrimming: {e}")))?;
+            }
+
+            if let Some(pos) = style.underline_char
+                && (pos as usize) < utf16.len()
+            {
+                layout
+                    .SetUnderline(
+                        true,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: pos,
+                            length: 1,
+                        },
+                    )
+                    .map_err(|e| MhsError::Internal(format!("layout SetUnderline: {e}")))?;
             }
         }
 

@@ -202,8 +202,8 @@ impl AutoUpdaterDialog {
             "Software Update Available — MHS Download Manager",
             vec![
                 Button::new("upd_skip", "Skip Version", ButtonVariant::Secondary),
-                Button::new("upd_later", "Remind Later", ButtonVariant::Ghost),
-                Button::new("upd_now", "Install & Restart", ButtonVariant::Primary),
+                Button::new("upd_later", "Remind Later", ButtonVariant::Secondary),
+                Button::new("upd_now", "Install & Restart", ButtonVariant::Success),
             ],
         );
         let (content, _) =

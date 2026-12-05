@@ -11,8 +11,8 @@ use mhs_ui::widgets::sidebar::{SidebarFilterId, SidebarHit, TransfersSidebar};
 use mhs_ui::widgets::sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
 use mhs_ui::widgets::tabs::{TabItem, TabNavKey, TabStrip};
 use mhs_ui::widgets::text_input::{
-    Button, ButtonVariant, Checkbox, Dropdown, MemoryClipboard, ModalDialogFrame, Slider,
-    TextInput, TextInputKey,
+    Button, ButtonVariant, Checkbox, CheckedListBox, Dropdown, MemoryClipboard, ModalDialogFrame,
+    Slider, TextInput, TextInputKey, draw_group_box, draw_section_banner,
 };
 use mhs_ui::widgets::uia::{
     UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState, UiaTreeSnapshot,
@@ -139,14 +139,14 @@ fn virtual_grid_100k_slicing_sort_selection_and_resize() {
     let mut grid = VirtualGrid::new();
     assert_eq!(grid.columns().len(), 8);
     let expected_titles = [
-        "File Name",
-        "Size",
-        "Status",
-        "Progress",
-        "Speed",
-        "Time Left",
-        "Queue / Category",
-        "Added",
+        "#",
+        "FILE NAME",
+        "SIZE",
+        "PROGRESS",
+        "SPEED",
+        "ETA",
+        "STATUS",
+        "DATE ADDED",
     ];
     for (col, title) in grid.columns().iter().zip(expected_titles.iter()) {
         assert_eq!(col.title, *title);
@@ -206,6 +206,10 @@ fn virtual_grid_100k_slicing_sort_selection_and_resize() {
             .expect("last row desc");
 
         match col_id {
+            GridColumnId::Index => {
+                assert!(first_asc <= last_asc);
+                assert!(first_desc >= last_desc);
+            }
             GridColumnId::FileName => {
                 assert!(
                     rows[first_asc].file_name.to_ascii_lowercase()
@@ -220,10 +224,6 @@ fn virtual_grid_100k_slicing_sort_selection_and_resize() {
                 assert!(rows[first_asc].total_bytes <= rows[last_asc].total_bytes);
                 assert!(rows[first_desc].total_bytes >= rows[last_desc].total_bytes);
             }
-            GridColumnId::Status => {
-                assert!(rows[first_asc].status.code() <= rows[last_asc].status.code());
-                assert!(rows[first_desc].status.code() >= rows[last_desc].status.code());
-            }
             GridColumnId::Progress => {
                 assert!(rows[first_asc].percent <= rows[last_asc].percent);
                 assert!(rows[first_desc].percent >= rows[last_desc].percent);
@@ -236,9 +236,9 @@ fn virtual_grid_100k_slicing_sort_selection_and_resize() {
                 assert!(rows[first_asc].eta_seconds <= rows[last_asc].eta_seconds);
                 assert!(rows[first_desc].eta_seconds >= rows[last_desc].eta_seconds);
             }
-            GridColumnId::QueueCategory => {
-                assert!(rows[first_asc].queue_name <= rows[last_asc].queue_name);
-                assert!(rows[first_desc].queue_name >= rows[last_desc].queue_name);
+            GridColumnId::Status => {
+                assert!(rows[first_asc].status.code() <= rows[last_asc].status.code());
+                assert!(rows[first_desc].status.code() >= rows[last_desc].status.code());
             }
             GridColumnId::Added => {
                 assert!(rows[first_asc].date_added <= rows[last_asc].date_added);
@@ -314,13 +314,26 @@ fn virtual_grid_100k_slicing_sort_selection_and_resize() {
     assert_eq!(grid.set_column_width(0, 5.0), col0_min);
     assert_eq!(grid.set_column_width(0, 10_000.0), col0_max);
 
-    // Hit testing header vs body row
+    // Hit testing header vs divider vs body row
     assert!(matches!(
-        grid.hit_test(40.0, 10.0, viewport, rows.len()),
+        grid.hit_test(16.0, 10.0, viewport, rows.len()),
+        Some(GridHitTarget::Header(GridColumnId::Index))
+    ));
+    assert!(matches!(
+        grid.hit_test(col0_max, 10.0, viewport, rows.len()),
+        Some(GridHitTarget::ColumnDivider(GridColumnId::Index))
+    ));
+    assert!(matches!(
+        grid.hit_test(col0_max + 40.0, 10.0, viewport, rows.len()),
         Some(GridHitTarget::Header(GridColumnId::FileName))
     ));
     assert!(matches!(
-        grid.hit_test(40.0, grid.header_height() + 10.0, viewport, rows.len()),
+        grid.hit_test(
+            col0_max + 40.0,
+            grid.header_height() + 10.0,
+            viewport,
+            rows.len()
+        ),
         Some(GridHitTarget::Row(_))
     ));
 
@@ -644,17 +657,29 @@ fn ribbon_and_sidebar_taffy_layout_non_overlapping_hitboxes() {
             Some(RibbonHit::Primary(action))
         );
     }
-    let split_box = ribbon
+    let start_split = ribbon
         .hitboxes()
         .iter()
-        .find(|h| h.tag == RibbonHit::SplitDropdown(RibbonActionId::Queues))
-        .expect("missing Queues split dropdown hitbox");
+        .find(|h| h.tag == RibbonHit::SplitDropdown(RibbonActionId::StartQueue))
+        .expect("missing StartQueue split dropdown hitbox");
     assert_eq!(
         ribbon.hit_test(
-            split_box.rect.x + split_box.rect.width * 0.5,
-            split_box.rect.y + split_box.rect.height * 0.5,
+            start_split.rect.x + start_split.rect.width * 0.5,
+            start_split.rect.y + start_split.rect.height * 0.5,
         ),
-        Some(RibbonHit::SplitDropdown(RibbonActionId::Queues))
+        Some(RibbonHit::SplitDropdown(RibbonActionId::StartQueue))
+    );
+    let stop_split = ribbon
+        .hitboxes()
+        .iter()
+        .find(|h| h.tag == RibbonHit::SplitDropdown(RibbonActionId::StopQueue))
+        .expect("missing StopQueue split dropdown hitbox");
+    assert_eq!(
+        ribbon.hit_test(
+            stop_split.rect.x + stop_split.rect.width * 0.5,
+            stop_split.rect.y + stop_split.rect.height * 0.5,
+        ),
+        Some(RibbonHit::SplitDropdown(RibbonActionId::StopQueue))
     );
 
     let mut draw_list = DrawList::new();
@@ -662,10 +687,24 @@ fn ribbon_and_sidebar_taffy_layout_non_overlapping_hitboxes() {
         .build_draw_list(ribbon_bounds, &palette, &mut draw_list)
         .expect("ribbon draw list");
     assert!(draw_list.contains_text("Add URL"));
-    assert!(draw_list.contains_text("Media / YouTube"));
-    assert!(draw_list.contains_text("Remote / LAN"));
+    assert!(draw_list.contains_text("Delete Completed"));
+    assert!(draw_list.contains_text("Start Queue"));
+    assert!(draw_list.contains_text("Stop Queue"));
+    assert!(draw_list.contains_text("Tell a Friend"));
+    assert!(draw_list.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::StrokePolylineGradient { .. } | DrawCommand::StrokeEllipseGradient { .. }
+    )));
 
-    // TransfersSidebar: 11 category/filter pills + LocalStorageCard
+    ribbon.toggle_dropdown(RibbonActionId::StartQueue);
+    draw_list.clear();
+    ribbon
+        .build_draw_list(ribbon_bounds, &palette, &mut draw_list)
+        .expect("ribbon open StartQueue dropdown draw list");
+    assert!(draw_list.contains_text("Main Download Queue"));
+    ribbon.close_dropdown();
+
+    // TransfersSidebar: 11 v1.2.4 category/filter pills + LocalStorageCard
     let mut sidebar = TransfersSidebar::new();
     assert_eq!(SidebarFilterId::ALL.len(), 11);
     let snap = UiSnapshot {
@@ -712,8 +751,9 @@ fn ribbon_and_sidebar_taffy_layout_non_overlapping_hitboxes() {
     sidebar
         .build_draw_list(sidebar_bounds, &palette, &mut draw_list)
         .expect("sidebar draw list");
-    assert!(draw_list.contains_text("All Downloads"));
-    assert!(draw_list.contains_text("Programs / Torrents"));
+    assert!(draw_list.contains_text("All Downloads (22)"));
+    assert!(draw_list.contains_text("Scheduled ("));
+    assert!(draw_list.contains_text("Torrents ("));
     assert!(draw_list.contains_text("Local Storage"));
 }
 
@@ -1348,4 +1388,214 @@ fn tab_strip_preserves_dpi_scale_on_click_and_navigation() {
     assert_eq!(tabs.selected_index(), 2);
     assert!((tabs.last_scale() - 1.5).abs() < 1e-4);
     assert_eq!(tabs.tab_rects(), rects_before.as_slice());
+}
+
+#[test]
+fn multiline_tab_strip_swaps_active_row_no_scroll_arrows_and_hover() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let titles = [
+        ("opt_general", "General"),
+        ("opt_file_types", "File types"),
+        ("opt_save_to", "Save to"),
+        ("opt_downloads", "Downloads"),
+        ("opt_connection", "Connection"),
+        ("opt_proxy_socks", "Proxy / Socks"),
+        ("opt_sites_logins", "Sites Logins"),
+        ("opt_dial_up_vpn", "Dial Up / VPN"),
+        ("opt_sounds", "Sounds"),
+        ("opt_debrid_vault", "Debrid & Vault"),
+        ("opt_updates_p2p", "Updates & P2P"),
+    ];
+    let items: Vec<TabItem> = titles
+        .iter()
+        .map(|(id, title)| TabItem::new(*id, *title))
+        .collect();
+    let mut strip = TabStrip::new(items).with_multiline_split(Some(6));
+    assert_eq!(strip.multiline_split_index(), Some(6));
+
+    let bounds = RectF::new(12.0, 8.0, 656.0, 56.0);
+    strip.layout(bounds, 1.0).expect("multiline layout");
+    assert!(
+        !strip.is_overflowing(),
+        "multiline tab strip never scrolls horizontally"
+    );
+
+    // Selected index 0 (Row A: 0..=5) sits on BOTTOM row directly touching content frame;
+    // Row B (6..=10) sits on TOP row above it.
+    let rects_row_a = strip.tab_rects().to_vec();
+    assert_eq!(rects_row_a.len(), 11);
+    for r in &rects_row_a[0..6] {
+        assert!(
+            (r.y - (bounds.y + 28.0)).abs() < 0.5 && r.bottom() <= bounds.bottom() + 0.5,
+            "Row A must sit cleanly inside bottom row of bounds {bounds:?}, got {r:?}"
+        );
+        assert!((r.height - 28.0).abs() < 0.2);
+    }
+    for r in &rects_row_a[6..11] {
+        assert!(
+            (r.y - bounds.y).abs() < 0.2,
+            "Row B should sit on top row: {r:?}"
+        );
+        assert!((r.height - 28.0).abs() < 0.2);
+    }
+
+    // Hover inactive tab 8 ("Sounds", currently on top row) without changing selection
+    let sounds_center = rects_row_a[8].center();
+    assert!(strip.update_hover(sounds_center.x, sounds_center.y, bounds));
+    assert_eq!(strip.hovered_index(), Some(8));
+    assert_eq!(strip.selected_index(), 0);
+
+    // Clicking tab 8 ("Sounds") swaps Row B to BOTTOM row and moves Row A to TOP row,
+    // without mutating self.tabs order!
+    assert_eq!(
+        strip.click(sounds_center.x, sounds_center.y, bounds),
+        Some(8)
+    );
+    assert_eq!(strip.selected_index(), 8);
+    assert_eq!(strip.tabs()[0].title, "General");
+    assert_eq!(strip.tabs()[8].title, "Sounds");
+    let rects_row_b = strip.tab_rects().to_vec();
+    for r in &rects_row_b[6..11] {
+        assert!(
+            (r.y - (bounds.y + 28.0)).abs() < 0.5 && r.bottom() <= bounds.bottom() + 0.5,
+            "Row B must swap cleanly inside bottom row of bounds {bounds:?}, got {r:?}"
+        );
+    }
+    for r in &rects_row_b[0..6] {
+        assert!(
+            (r.y - bounds.y).abs() < 0.2,
+            "Row A must move to top when Row B is active: {r:?}"
+        );
+    }
+
+    // Clicking "Save to" (tab 2, now on top row) swaps Row A back to BOTTOM row
+    let saveto_center = rects_row_b[2].center();
+    assert_eq!(
+        strip.click(saveto_center.x, saveto_center.y, bounds),
+        Some(2)
+    );
+    assert_eq!(strip.selected_index(), 2);
+    assert!(strip.tab_rects()[2].y >= bounds.y + 27.0);
+
+    let mut dl = DrawList::new();
+    strip
+        .build_draw_list(bounds, &palette, &mut dl)
+        .expect("draw multiline strip");
+    assert!(!dl.contains_text("<") && !dl.contains_text(">"));
+    assert!(dl.contains_text("Updates & P2P"));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRect { color, .. } if color.token == ColorToken::TabActiveUnderline
+    )));
+}
+
+#[test]
+fn v124_controls_checked_list_box_group_box_banner_upward_dropdown_and_modal_chrome() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let mut dl = DrawList::new();
+
+    // CheckedListBox: 17 items, 4 visible rows, scroll + toggle + hover + scrollbar track
+    let items: Vec<(String, bool)> = (0..17)
+        .map(|i| (format!("Browser {i:02}"), i >= 2))
+        .collect();
+    let mut clb = CheckedListBox::new("clb", items, 4);
+    assert_eq!(clb.max_scroll(), 13);
+    let clb_rect = RectF::new(20.0, 20.0, 320.0, 78.0);
+    // Toggle visible row 0 -> Browser 00 becomes true
+    assert!(clb.handle_click(clb_rect, clb_rect.x + 24.0, clb_rect.y + 10.0));
+    assert!(clb.items[0].1);
+    // Scroll down 5 rows, then toggle visible row 0 -> Browser 05 toggles false
+    assert!(clb.scroll_by(5));
+    assert_eq!(clb.scroll_offset, 5);
+    assert!(clb.update_hover(clb_rect, clb_rect.x + 24.0, clb_rect.y + 10.0));
+    assert_eq!(clb.hovered_index, Some(5));
+    assert!(clb.handle_click(clb_rect, clb_rect.x + 24.0, clb_rect.y + 10.0));
+    assert!(!clb.items[5].1);
+    // Click scrollbar lower track to page down cleanly
+    assert!(clb.handle_click(clb_rect, clb_rect.right() - 5.0, clb_rect.bottom() - 4.0));
+    assert_eq!(clb.scroll_offset, 9);
+    clb.build_draw_list(clb_rect, &palette, &mut dl);
+    assert!(dl.contains_text("Browser 09"));
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRoundedRect { color, .. } if color.token == ColorToken::CheckboxCheckedFill
+    )));
+
+    // Section banner & notched GroupBox
+    dl.clear();
+    draw_section_banner(
+        &mut dl,
+        RectF::new(20.0, 110.0, 500.0, 24.0),
+        "Browser/System Integration",
+        &palette,
+    );
+    draw_group_box(
+        &mut dl,
+        RectF::new(20.0, 140.0, 500.0, 166.0),
+        "Capture downloads from the following browsers:",
+        &palette,
+    );
+    assert!(dl.contains_text("Browser/System Integration"));
+    assert!(dl.contains_text("Capture downloads from the following browsers:"));
+
+    // Upward Dropdown + ComboArrowBg triangle + item selection
+    let mut dd = Dropdown::new("lang", vec!["en - English".into(), "bn - বাংলা".into()])
+        .with_open_upward(true)
+        .with_item_height(21.0);
+    let dd_rect = RectF::new(20.0, 340.0, 180.0, 24.0);
+    dd.toggle_open();
+    let list_rect = dd.option_list_rect(dd_rect).expect("open upward rect");
+    assert!(list_rect.bottom() <= dd_rect.y);
+    dl.clear();
+    dd.build_draw_list(dd_rect, &palette, &mut dl);
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRect { color, .. } if color.token == ColorToken::ComboArrowBg
+    )));
+    assert!(dl.contains_text("bn - বাংলা"));
+    let (consumed, changed) = dd.handle_click(
+        dd_rect,
+        list_rect.center().x,
+        list_rect.y + 2.0 + 21.0 * 1.5,
+    );
+    assert!(consumed && changed);
+    assert_eq!(dd.selected_text(), Some("bn - বাংলা"));
+
+    // ModalDialogFrame exact footer slice order, custom widths, Success button, [x] close rect
+    let frame = ModalDialogFrame::new(
+        "Configuration",
+        vec![
+            Button::new("opt_ok", "OK", ButtonVariant::Success).with_width(102.0),
+            Button::new("opt_cancel", "Cancel", ButtonVariant::Secondary).with_width(102.0),
+            Button::new("opt_help", "Help", ButtonVariant::Secondary).with_width(100.0),
+        ],
+    )
+    .with_preferred_size(680.0, 560.0);
+    let modal_bounds = RectF::new(0.0, 0.0, 680.0, 560.0);
+    let (header_rect, _, _, btn_rects) =
+        frame.layout_rects(modal_bounds, 1.0).expect("frame rects");
+    assert_eq!(btn_rects.len(), 3);
+    assert!((btn_rects[0].width - 102.0).abs() < 0.5);
+    assert!((btn_rects[2].width - 100.0).abs() < 0.5);
+    assert!(
+        btn_rects[0].x < btn_rects[1].x && btn_rects[1].x < btn_rects[2].x,
+        "footer buttons must render in exact slice order OK -> Cancel -> Help"
+    );
+    let close_rect = ModalDialogFrame::close_button_rect(header_rect);
+    assert!(close_rect.right() <= header_rect.right());
+    dl.clear();
+    frame
+        .build_draw_list(modal_bounds, &palette, &mut dl)
+        .expect("build modal frame");
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawAppLogo { .. }))
+    );
+    assert!(dl.commands().iter().any(|c| matches!(
+        c,
+        DrawCommand::FillRoundedRect { color, .. } if color.token == ColorToken::SuccessButtonFill
+    )));
 }

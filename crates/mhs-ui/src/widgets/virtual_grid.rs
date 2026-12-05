@@ -39,53 +39,53 @@ use super::layout::TaffyLayoutEngine;
 use super::sparkline::{SpeedUnit, write_formatted_speed};
 use super::uia::{UiaControlType, UiaNodeInfo};
 use super::{
-    DrawList, PointF, RectF, SingleComImpl, TextDrawStyle, ThemeColor, com_catch_hr, deref_com_box,
+    DrawList, PointF, RectF, SingleComImpl, TextDrawStyle, com_catch_hr, deref_com_box,
     into_com_interface, iunknown_vtable,
 };
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 
 const DEFAULT_ROW_HEIGHT: f32 = 34.0;
-const DEFAULT_HEADER_HEIGHT: f32 = 32.0;
+const DEFAULT_HEADER_HEIGHT: f32 = 26.0;
 const OVERSCAN_ROWS: usize = 2;
 
-/// All 8 columns matching v1.2.4 specification.
+/// All 8 columns matching v1.2.4 specification (`ShihabModernListView` transfer grid mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum GridColumnId {
-    FileName = 0,
-    Size = 1,
-    Status = 2,
+    Index = 0,
+    FileName = 1,
+    Size = 2,
     Progress = 3,
     Speed = 4,
     TimeLeft = 5,
-    QueueCategory = 6,
+    Status = 6,
     Added = 7,
 }
 
 impl GridColumnId {
     pub const ALL: [Self; 8] = [
+        Self::Index,
         Self::FileName,
         Self::Size,
-        Self::Status,
         Self::Progress,
         Self::Speed,
         Self::TimeLeft,
-        Self::QueueCategory,
+        Self::Status,
         Self::Added,
     ];
 
     #[inline]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::FileName => "File Name",
-            Self::Size => "Size",
-            Self::Status => "Status",
-            Self::Progress => "Progress",
-            Self::Speed => "Speed",
-            Self::TimeLeft => "Time Left",
-            Self::QueueCategory => "Queue / Category",
-            Self::Added => "Added",
+            Self::Index => "#",
+            Self::FileName => "FILE NAME",
+            Self::Size => "SIZE",
+            Self::Progress => "PROGRESS",
+            Self::Speed => "SPEED",
+            Self::TimeLeft => "ETA",
+            Self::Status => "STATUS",
+            Self::Added => "DATE ADDED",
         }
     }
 }
@@ -147,6 +147,7 @@ pub struct VirtualGrid {
     hovered_visual_row: Option<usize>,
     speed_unit: SpeedUnit,
     last_rendered_range: Range<usize>,
+    auto_fit_filename: bool,
 
     // Persistent `taffy` node pool for O(visible) row/column layout with zero per-frame allocations
     engine: TaffyLayoutEngine,
@@ -174,65 +175,65 @@ impl VirtualGrid {
     pub fn new() -> Self {
         let columns = [
             GridColumn {
+                id: GridColumnId::Index,
+                title: GridColumnId::Index.title(),
+                width: 44.0,
+                min_width: 36.0,
+                max_width: 80.0,
+                align: TextAlignment::Center,
+            },
+            GridColumn {
                 id: GridColumnId::FileName,
                 title: GridColumnId::FileName.title(),
-                width: 310.0,
-                min_width: 140.0,
-                max_width: 820.0,
+                width: 350.0,
+                min_width: 210.0,
+                max_width: 1600.0,
                 align: TextAlignment::Leading,
             },
             GridColumn {
                 id: GridColumnId::Size,
                 title: GridColumnId::Size.title(),
-                width: 96.0,
-                min_width: 60.0,
+                width: 84.0,
+                min_width: 56.0,
                 max_width: 240.0,
                 align: TextAlignment::Leading,
             },
             GridColumn {
-                id: GridColumnId::Status,
-                title: GridColumnId::Status.title(),
-                width: 112.0,
-                min_width: 72.0,
-                max_width: 260.0,
-                align: TextAlignment::Center,
-            },
-            GridColumn {
                 id: GridColumnId::Progress,
                 title: GridColumnId::Progress.title(),
-                width: 124.0,
-                min_width: 76.0,
-                max_width: 320.0,
+                width: 92.0,
+                min_width: 68.0,
+                max_width: 260.0,
                 align: TextAlignment::Leading,
             },
             GridColumn {
                 id: GridColumnId::Speed,
                 title: GridColumnId::Speed.title(),
-                width: 102.0,
-                min_width: 64.0,
-                max_width: 260.0,
-                align: TextAlignment::Leading,
-            },
-            GridColumn {
-                id: GridColumnId::TimeLeft,
-                title: GridColumnId::TimeLeft.title(),
-                width: 96.0,
+                width: 86.0,
                 min_width: 60.0,
                 max_width: 240.0,
                 align: TextAlignment::Leading,
             },
             GridColumn {
-                id: GridColumnId::QueueCategory,
-                title: GridColumnId::QueueCategory.title(),
-                width: 170.0,
-                min_width: 84.0,
-                max_width: 380.0,
+                id: GridColumnId::TimeLeft,
+                title: GridColumnId::TimeLeft.title(),
+                width: 68.0,
+                min_width: 52.0,
+                max_width: 200.0,
+                align: TextAlignment::Leading,
+            },
+            GridColumn {
+                id: GridColumnId::Status,
+                title: GridColumnId::Status.title(),
+                width: 96.0,
+                min_width: 72.0,
+                max_width: 260.0,
                 align: TextAlignment::Leading,
             },
             GridColumn {
                 id: GridColumnId::Added,
                 title: GridColumnId::Added.title(),
-                width: 108.0,
+                width: 96.0,
                 min_width: 72.0,
                 max_width: 260.0,
                 align: TextAlignment::Leading,
@@ -254,6 +255,7 @@ impl VirtualGrid {
             hovered_visual_row: None,
             speed_unit: SpeedUnit::MegaBytesPerSec,
             last_rendered_range: 0..0,
+            auto_fit_filename: true,
             engine: TaffyLayoutEngine::with_capacity(64),
             root_node: None,
             header_node: None,
@@ -325,8 +327,35 @@ impl VirtualGrid {
         self.hovered_visual_row = visual_row;
     }
 
+    /// Enables or disables automatic flex-filling of the `FILE NAME` column to match viewport width.
+    pub fn set_auto_fit_filename(&mut self, enable: bool) {
+        self.auto_fit_filename = enable;
+    }
+
+    /// Sizes the `FILE NAME` column (`index = 1`) to fill remaining viewport width cleanly (`>= 210` DIP).
+    pub fn fit_columns_to_width(&mut self, viewport_width: f32) {
+        if viewport_width <= 200.0 {
+            return;
+        }
+        let mut fixed_sum = 0.0f32;
+        for (i, col) in self.columns.iter().enumerate() {
+            if i != 1 {
+                fixed_sum += col.width;
+            }
+        }
+        let col = &mut self.columns[1];
+        let target = (viewport_width - fixed_sum).clamp(col.min_width, col.max_width);
+        if (col.width - target).abs() > 0.5 {
+            col.width = target;
+            self.layout_dirty = true;
+        }
+    }
+
     /// Sets column width clamped strictly to `[min_width, max_width]`.
     pub fn set_column_width(&mut self, col_idx: usize, width: f32) -> f32 {
+        if col_idx == 1 {
+            self.auto_fit_filename = false;
+        }
         let Some(col) = self.columns.get_mut(col_idx) else {
             return 0.0;
         };
@@ -393,7 +422,7 @@ impl VirtualGrid {
         } else {
             matches!(
                 col,
-                GridColumnId::FileName | GridColumnId::Status | GridColumnId::QueueCategory
+                GridColumnId::FileName | GridColumnId::Status | GridColumnId::Index
             )
         };
         self.sort_by(rows, col, next_asc);
@@ -801,27 +830,35 @@ impl VirtualGrid {
             return;
         }
 
+        if self.auto_fit_filename {
+            self.fit_columns_to_width(viewport.width);
+        }
+
         self.set_scroll_offset_y(self.scroll_offset_y, rows.len(), viewport);
         let range = self.visible_range(rows.len(), viewport);
         self.last_rendered_range = range.clone();
 
         self.ensure_taffy_layout(viewport, range.len(), palette.scale_factor());
 
-        // Grid background
+        // Grid background (v1.2.4 unstriped canvas)
         draw_list.fill_rect(viewport, ColorToken::BackgroundMain);
 
-        // Header bar
+        // Header bar (26 DIP tall, uppercase 10.4 DIP bold, full-height column dividers)
         draw_list.push_clip(self.header_rect);
-        draw_list.fill_rect(self.header_rect, ColorToken::BackgroundSidebar);
+        draw_list.fill_rect(self.header_rect, ColorToken::GridHeaderBackground);
         draw_list.draw_line(
             PointF::new(self.header_rect.x, self.header_rect.bottom() - 0.5),
             PointF::new(self.header_rect.right(), self.header_rect.bottom() - 0.5),
             1.0,
-            ColorToken::Border,
+            ColorToken::GridHeaderBorder,
         );
 
-        let header_style = TextDrawStyle::default()
-            .with_size(11.0)
+        let header_style_center = TextDrawStyle::default()
+            .with_size(10.4)
+            .with_weight(700)
+            .with_alignment(TextAlignment::Center);
+        let header_style_lead = TextDrawStyle::default()
+            .with_size(10.4)
             .with_weight(700)
             .with_alignment(TextAlignment::Leading);
         for (i, col) in self.columns.iter().enumerate() {
@@ -831,50 +868,67 @@ impl VirtualGrid {
             }
             let sorted = self.sort_column == Some(col.id);
             let txt_col = if sorted {
-                ColorToken::TextPrimary
+                ColorToken::GridHeaderSortedText
             } else {
-                ColorToken::TextSecondary
+                ColorToken::GridHeaderText
             };
-            let arrow = if sorted {
+            let arrow = if sorted && col.id != GridColumnId::Index {
                 if self.sort_ascending { " ↑" } else { " ↓" }
             } else {
                 ""
             };
+            let (txt_rect, h_style) = if col.id == GridColumnId::Index {
+                (cell, header_style_center)
+            } else {
+                (
+                    RectF::new(
+                        cell.x + 10.0,
+                        cell.y,
+                        (cell.width - 14.0).max(4.0),
+                        cell.height,
+                    ),
+                    header_style_lead,
+                )
+            };
             draw_list.draw_text_fmt(
-                cell.inset(8.0, 0.0),
-                header_style,
+                txt_rect,
+                h_style,
                 txt_col,
                 format_args!("{}{}", col.title, arrow),
             );
             draw_list.draw_line(
-                PointF::new(cell.right() - 0.5, cell.y + 4.0),
-                PointF::new(cell.right() - 0.5, cell.bottom() - 4.0),
+                PointF::new(cell.right() - 0.5, cell.y),
+                PointF::new(cell.right() - 0.5, cell.bottom()),
                 1.0,
-                ColorToken::BorderInactive,
+                ColorToken::GridHeaderBorder,
             );
         }
         draw_list.pop_clip();
 
-        if range.is_empty() {
-            return;
-        }
-
-        // Scrollable body viewport clip
+        // Scrollable body viewport clip (drawn even when empty to render full-height vertical dividers)
         draw_list.push_clip(self.body_rect);
 
         let sub_row_offset = -(self.scroll_offset_y - (range.start as f32) * self.row_height);
+        let idx_style = TextDrawStyle::default()
+            .with_size(11.5)
+            .with_weight(400)
+            .with_alignment(TextAlignment::Center);
         let text_regular = TextDrawStyle::default()
-            .with_size(12.0)
+            .with_size(11.5)
             .with_weight(400)
             .with_alignment(TextAlignment::Leading);
-        let text_bold = TextDrawStyle::default()
+        let text_name = TextDrawStyle::default()
             .with_size(12.0)
-            .with_weight(600)
-            .with_alignment(TextAlignment::Leading);
-        let text_badge = TextDrawStyle::default()
-            .with_size(11.0)
             .with_weight(700)
-            .with_alignment(TextAlignment::Center);
+            .with_alignment(TextAlignment::Leading);
+        let text_pct = TextDrawStyle::default()
+            .with_size(10.9)
+            .with_weight(400)
+            .with_alignment(TextAlignment::Leading);
+        let text_status = TextDrawStyle::default()
+            .with_size(11.7)
+            .with_weight(700)
+            .with_alignment(TextAlignment::Leading);
 
         for (slot_idx, visual_row) in range.clone().enumerate() {
             let data_idx = self
@@ -902,174 +956,245 @@ impl VirtualGrid {
             let hovered = !selected && self.hovered_visual_row == Some(visual_row);
 
             if selected {
-                draw_list.fill_rect(
-                    row_rect,
-                    ThemeColor::with_alpha(ColorToken::AccentPrimary, 0.22),
-                );
+                draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
             } else if hovered {
-                draw_list.fill_rect(row_rect, ColorToken::CaptionButtonHover);
-            } else if visual_row % 2 == 1 {
-                draw_list.fill_rect(row_rect, ColorToken::GridAlternate);
+                draw_list.fill_rect(row_rect, ColorToken::BackgroundCard);
             }
 
             draw_list.draw_line(
                 PointF::new(row_rect.x, row_rect.bottom() - 0.5),
                 PointF::new(row_rect.right(), row_rect.bottom() - 0.5),
                 1.0,
-                ThemeColor::with_alpha(ColorToken::BorderInactive, 0.55),
+                if selected {
+                    ColorToken::GridRowSelectedBorder
+                } else {
+                    ColorToken::Border
+                },
             );
 
-            // Render all 8 v1.2.4 columns
-            // 0: File Name
+            let row_live = row.is_active
+                || matches!(
+                    row.status,
+                    DownloadStatus::Downloading
+                        | DownloadStatus::Connecting
+                        | DownloadStatus::Rebuilding
+                );
+
+            // 0: #
             let c0 = self.col_rects[0];
             if c0.x < viewport.right() {
                 let cell = RectF::new(c0.x, row_rect.y, c0.width, row_rect.height);
-                draw_list.draw_text(
-                    cell.inset(8.0, 0.0),
-                    &row.file_name,
-                    text_bold,
-                    ColorToken::TextPrimary,
+                draw_list.draw_text_fmt(
+                    cell,
+                    idx_style,
+                    ColorToken::TextSecondary,
+                    format_args!("{}", data_idx + 1),
                 );
             }
 
-            // 1: Size
+            // 1: FILE NAME
             let c1 = self.col_rects[1];
             if c1.x < viewport.right() {
-                let cell = RectF::new(c1.x, row_rect.y, c1.width, row_rect.height);
-                draw_list.draw_text_fmt(
-                    cell.inset(8.0, 0.0),
-                    text_regular,
-                    ColorToken::TextSecondary,
-                    format_args!("{}", FmtBytes(row.total_bytes)),
+                let cell = RectF::new(
+                    c1.x + 10.0,
+                    row_rect.y,
+                    (c1.width - 16.0).max(4.0),
+                    row_rect.height,
                 );
+                draw_list.draw_text(cell, &row.file_name, text_name, ColorToken::TextPrimary);
             }
 
-            // 2: Status badge
+            // 2: SIZE
             let c2 = self.col_rects[2];
             if c2.x < viewport.right() {
-                let (status_word, status_tok) = resolve_status_badge(row);
-                let badge = RectF::new(
-                    c2.x + 8.0,
-                    row_rect.y + 6.0,
-                    (c2.width - 16.0).max(20.0),
-                    (row_rect.height - 12.0).max(14.0),
+                let cell = RectF::new(
+                    c2.x + 10.0,
+                    row_rect.y,
+                    (c2.width - 14.0).max(4.0),
+                    row_rect.height,
                 );
-                draw_list.fill_rounded_rect(badge, 5.0, ThemeColor::with_alpha(status_tok, 0.18));
-                draw_list.draw_text(badge, status_word, text_badge, status_tok);
+                if row.total_bytes > 0 {
+                    draw_list.draw_text_fmt(
+                        cell,
+                        text_regular,
+                        ColorToken::GridHeaderText,
+                        format_args!("{}", FmtBytes(row.total_bytes)),
+                    );
+                } else if row.downloaded_bytes > 0 {
+                    draw_list.draw_text_fmt(
+                        cell,
+                        text_regular,
+                        ColorToken::GridHeaderText,
+                        format_args!("{}", FmtBytes(row.downloaded_bytes)),
+                    );
+                } else {
+                    draw_list.draw_text(cell, "--", text_regular, ColorToken::GridHeaderText);
+                }
             }
 
-            // 3: Inline Progress Bar + %
+            // 3: PROGRESS (top percentage + bottom unrounded 4px bar)
             let c3 = self.col_rects[3];
             if c3.x < viewport.right() {
                 let cell = RectF::new(c3.x, row_rect.y, c3.width, row_rect.height);
-                let pct = row.percent.clamp(0.0, 100.0);
+                let mut frac = (row.percent.clamp(0.0, 100.0) / 100.0) as f32;
+                if row_live && row.total_bytes <= 0 && row.downloaded_bytes > 0 {
+                    frac = 0.45;
+                }
+
                 let track = RectF::new(
-                    cell.x + 8.0,
-                    cell.bottom() - 9.0,
-                    (cell.width - 16.0).max(12.0),
+                    cell.x + 10.0,
+                    cell.bottom() - 10.0,
+                    (cell.width - 20.0).max(14.0),
                     4.0,
                 );
-                draw_list.fill_rounded_rect(track, 2.0, ColorToken::Border);
-                let frac = (pct / 100.0) as f32;
+                draw_list.fill_rect(track, ColorToken::GridProgressTrack);
                 if frac > 0.005 {
-                    let bar_tok = match row.status {
-                        DownloadStatus::Completed => ColorToken::AccentGreen,
-                        DownloadStatus::Paused => ColorToken::AccentAmber,
-                        DownloadStatus::Error => ColorToken::AccentRed,
-                        _ => ColorToken::AccentPrimary,
+                    let fill_w = (track.width * frac.min(1.0)).max(4.0).min(track.width);
+                    let bar_tok = if row.status == DownloadStatus::Completed {
+                        ColorToken::AccentGreen
+                    } else if matches!(
+                        row.status,
+                        DownloadStatus::Paused | DownloadStatus::WaitingRefresh
+                    ) {
+                        ColorToken::AccentAmber
+                    } else {
+                        ColorToken::GridProgressActive
                     };
-                    draw_list.fill_rounded_rect(
-                        RectF::new(
-                            track.x,
-                            track.y,
-                            (track.width * frac).max(3.0),
-                            track.height,
-                        ),
-                        2.0,
-                        bar_tok,
+                    draw_list
+                        .fill_rect(RectF::new(track.x, track.y, fill_w, track.height), bar_tok);
+                }
+
+                let pct_rect = RectF::new(
+                    cell.x + 10.0,
+                    cell.y + 3.0,
+                    (cell.width - 16.0).max(8.0),
+                    17.0,
+                );
+                if row.status == DownloadStatus::Completed || row.total_bytes > 0 {
+                    draw_list.draw_text_fmt(
+                        pct_rect,
+                        text_pct,
+                        ColorToken::GridHeaderText,
+                        format_args!("{:.0}%", row.percent.clamp(0.0, 100.0)),
+                    );
+                } else {
+                    draw_list.draw_text(
+                        pct_rect,
+                        if row_live { "Live" } else { "0%" },
+                        text_pct,
+                        ColorToken::GridHeaderText,
                     );
                 }
-                let pct_rect = RectF::new(
-                    cell.x + 8.0,
-                    cell.y + 3.0,
-                    (cell.width - 16.0).max(12.0),
-                    18.0,
-                );
-                draw_list.draw_text_fmt(
-                    pct_rect,
-                    text_regular,
-                    ColorToken::TextPrimary,
-                    format_args!("{pct:.1}%"),
-                );
             }
 
-            // 4: Speed
+            // 4: SPEED
             let c4 = self.col_rects[4];
             if c4.x < viewport.right() {
-                let cell = RectF::new(c4.x, row_rect.y, c4.width, row_rect.height);
-                if row.speed_bps > 5.0 {
+                let cell = RectF::new(
+                    c4.x + 10.0,
+                    row_rect.y,
+                    (c4.width - 14.0).max(4.0),
+                    row_rect.height,
+                );
+                if row_live && row.speed_bps > 1.0 {
+                    let col_tok = if row.speed_bps > 5.0 {
+                        ColorToken::AccentCyan
+                    } else {
+                        ColorToken::GridHeaderText
+                    };
                     draw_list.draw_text_fmt(
-                        cell.inset(8.0, 0.0),
+                        cell,
                         text_regular,
-                        ColorToken::AccentCyan,
+                        col_tok,
                         format_args!("{}", FmtSpeed(row.speed_bps, self.speed_unit)),
                     );
                 } else {
                     draw_list.draw_text(
-                        cell.inset(8.0, 0.0),
-                        "—",
+                        cell,
+                        match self.speed_unit {
+                            SpeedUnit::MegaBytesPerSec => "0 B/s",
+                            SpeedUnit::MegaBitsPerSec => "0 bps",
+                        },
                         text_regular,
-                        ColorToken::TextSecondary,
+                        ColorToken::GridHeaderText,
                     );
                 }
             }
 
-            // 5: Time Left
+            // 5: ETA
             let c5 = self.col_rects[5];
             if c5.x < viewport.right() {
-                let cell = RectF::new(c5.x, row_rect.y, c5.width, row_rect.height);
-                draw_list.draw_text_fmt(
-                    cell.inset(8.0, 0.0),
-                    text_regular,
-                    ColorToken::TextSecondary,
-                    format_args!("{}", FmtEta(row.eta_seconds, row.status)),
+                let cell = RectF::new(
+                    c5.x + 10.0,
+                    row_rect.y,
+                    (c5.width - 14.0).max(4.0),
+                    row_rect.height,
                 );
+                if row_live && row.eta_seconds > 0 {
+                    draw_list.draw_text_fmt(
+                        cell,
+                        text_regular,
+                        ColorToken::GridHeaderText,
+                        format_args!("{}", FmtEta(row.eta_seconds)),
+                    );
+                } else {
+                    draw_list.draw_text(cell, "0s", text_regular, ColorToken::GridHeaderText);
+                }
             }
 
-            // 6: Queue / Category
+            // 6: STATUS (plain bold semantic colored word, zero pill box)
             let c6 = self.col_rects[6];
             if c6.x < viewport.right() {
-                let cell = RectF::new(c6.x, row_rect.y, c6.width, row_rect.height);
-                let q = if row.queue_name.is_empty() {
-                    "Main"
-                } else {
-                    row.queue_name.as_str()
-                };
-                let cat = if row.category_name.is_empty() {
-                    "General"
-                } else {
-                    row.category_name.as_str()
-                };
+                let cell = RectF::new(
+                    c6.x + 10.0,
+                    row_rect.y,
+                    (c6.width - 14.0).max(4.0),
+                    row_rect.height,
+                );
+                let (status_word, status_tok) = resolve_status_word_and_color(row, row_live);
+                let cc = row.server_country_code.trim();
+                let verified = row.checksum_status.len() >= 8
+                    && row.checksum_status[..8].eq_ignore_ascii_case("Verified");
                 draw_list.draw_text_fmt(
-                    cell.inset(8.0, 0.0),
-                    text_regular,
-                    ColorToken::TextSecondary,
-                    format_args!("{q} / {cat}"),
+                    cell,
+                    text_status,
+                    status_tok,
+                    format_args!(
+                        "{}{}{}{}{}",
+                        if cc.is_empty() { "" } else { "[" },
+                        cc,
+                        if cc.is_empty() { "" } else { "] " },
+                        status_word,
+                        if verified { " ✔" } else { "" },
+                    ),
                 );
             }
 
-            // 7: Added
+            // 7: DATE ADDED
             let c7 = self.col_rects[7];
             if c7.x < viewport.right() {
-                let cell = RectF::new(c7.x, row_rect.y, c7.width, row_rect.height);
-                let date_slice = compact_date_slice(&row.date_added);
-                draw_list.draw_text(
-                    cell.inset(8.0, 0.0),
-                    date_slice,
-                    text_regular,
-                    ColorToken::TextSecondary,
+                let cell = RectF::new(
+                    c7.x + 10.0,
+                    row_rect.y,
+                    (c7.width - 14.0).max(4.0),
+                    row_rect.height,
                 );
+                let date_slice = compact_date_slice(&row.date_added);
+                draw_list.draw_text(cell, date_slice, text_regular, ColorToken::GridHeaderText);
             }
+        }
+
+        // Full-height vertical column gridlines across entire body (including empty area)
+        for col_rect in &self.col_rects {
+            if col_rect.right() - 0.5 >= viewport.right() {
+                break;
+            }
+            draw_list.draw_line(
+                PointF::new(col_rect.right() - 0.5, self.body_rect.y),
+                PointF::new(col_rect.right() - 0.5, self.body_rect.bottom()),
+                1.0,
+                ColorToken::GridVerticalDivider,
+            );
         }
 
         draw_list.pop_clip();
@@ -1138,16 +1263,29 @@ impl VirtualGrid {
 }
 
 #[inline]
-fn resolve_status_badge(row: &DownloadRowView) -> (&'static str, ColorToken) {
+fn resolve_status_word_and_color(
+    row: &DownloadRowView,
+    is_live: bool,
+) -> (&'static str, ColorToken) {
+    if row.status == DownloadStatus::Completed {
+        return ("Completed", ColorToken::AccentGreen);
+    }
+    if is_live || row.status == DownloadStatus::Downloading {
+        return match row.status {
+            DownloadStatus::Connecting => ("Connecting", ColorToken::StatusDownloading),
+            DownloadStatus::Rebuilding => ("Muxing", ColorToken::StatusDownloading),
+            _ => ("Downloading", ColorToken::StatusDownloading),
+        };
+    }
     match row.status {
-        DownloadStatus::Completed => ("Completed", ColorToken::AccentGreen),
-        DownloadStatus::Downloading => ("Downloading", ColorToken::AccentCyan),
-        DownloadStatus::Connecting => ("Connecting", ColorToken::AccentPrimary),
-        DownloadStatus::Rebuilding => ("Muxing", ColorToken::AccentPrimary),
-        DownloadStatus::Queued => ("Queued", ColorToken::AccentPrimary),
+        DownloadStatus::Connecting => ("Connecting", ColorToken::StatusDownloading),
+        DownloadStatus::Rebuilding => ("Muxing", ColorToken::StatusDownloading),
+        DownloadStatus::Queued => ("Scheduled", ColorToken::StatusQueued),
         DownloadStatus::Error => ("Error", ColorToken::AccentRed),
-        DownloadStatus::Paused => ("Paused", ColorToken::AccentAmber),
-        DownloadStatus::WaitingRefresh => ("Waiting", ColorToken::AccentAmber),
+        DownloadStatus::Paused | DownloadStatus::WaitingRefresh => {
+            ("Paused", ColorToken::AccentAmber)
+        }
+        DownloadStatus::Completed | DownloadStatus::Downloading => unreachable!(),
     }
 }
 
@@ -1180,14 +1318,13 @@ fn compare_rows(
     idx_b: usize,
 ) -> Ordering {
     let ord = match col {
+        GridColumnId::Index => idx_a.cmp(&idx_b),
         GridColumnId::FileName => cmp_ascii_ci(&a.file_name, &b.file_name),
         GridColumnId::Size => a.total_bytes.cmp(&b.total_bytes),
-        GridColumnId::Status => a.status.code().cmp(&b.status.code()),
         GridColumnId::Progress => a.percent.total_cmp(&b.percent),
         GridColumnId::Speed => a.speed_bps.total_cmp(&b.speed_bps),
         GridColumnId::TimeLeft => a.eta_seconds.cmp(&b.eta_seconds),
-        GridColumnId::QueueCategory => cmp_ascii_ci(&a.queue_name, &b.queue_name)
-            .then_with(|| cmp_ascii_ci(&a.category_name, &b.category_name)),
+        GridColumnId::Status => a.status.code().cmp(&b.status.code()),
         GridColumnId::Added => a.date_added.cmp(&b.date_added),
     };
     let oriented = if ascending { ord } else { ord.reverse() };
@@ -1201,7 +1338,7 @@ impl fmt::Display for FmtBytes {
             return f.write_str("Unknown");
         }
         if self.0 < 1024 {
-            return write!(f, "{} B", self.0);
+            return write!(f, "{} Bytes", self.0);
         }
         let kb = self.0 as f64 / 1024.0;
         if kb < 1024.0 {
@@ -1224,11 +1361,11 @@ impl fmt::Display for FmtSpeed {
     }
 }
 
-struct FmtEta(i64, DownloadStatus);
+struct FmtEta(i64);
 impl fmt::Display for FmtEta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.1 == DownloadStatus::Completed || self.0 < 0 {
-            return f.write_str("—");
+        if self.0 <= 0 {
+            return f.write_str("0s");
         }
         if self.0 < 60 {
             return write!(f, "{} sec", self.0);

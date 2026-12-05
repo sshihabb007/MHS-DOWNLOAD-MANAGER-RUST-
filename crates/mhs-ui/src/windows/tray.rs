@@ -25,10 +25,10 @@ pub enum TrayMenuCommand {
     AddUrl = 1002,
     ToggleDropTarget = 1003,
     StartMainQueue = 1004,
-    PauseAll = 1005,
-    ResumeAll = 1006,
-    SpeedLimiter = 1007,
-    Options = 1008,
+    StopAll = 1005,
+    TellAFriend = 1006,
+    CheckUpdates = 1007,
+    About = 1008,
     Exit = 1009,
 }
 
@@ -39,10 +39,10 @@ impl TrayMenuCommand {
             1002 => Some(Self::AddUrl),
             1003 => Some(Self::ToggleDropTarget),
             1004 => Some(Self::StartMainQueue),
-            1005 => Some(Self::PauseAll),
-            1006 => Some(Self::ResumeAll),
-            1007 => Some(Self::SpeedLimiter),
-            1008 => Some(Self::Options),
+            1005 => Some(Self::StopAll),
+            1006 => Some(Self::TellAFriend),
+            1007 => Some(Self::CheckUpdates),
+            1008 => Some(Self::About),
             1009 => Some(Self::Exit),
             _ => None,
         }
@@ -113,21 +113,21 @@ impl TrayIconState {
         } else {
             "Restore MHS Download Manager".to_string()
         };
-        let active_label = if self.active_count > 0 {
-            format!("Pause All ({} active)", self.active_count)
+        let stop_label = if self.active_count > 0 {
+            format!("Stop All Downloads ({} active)", self.active_count)
         } else {
-            "Pause All".to_string()
+            "Stop All Downloads".to_string()
         };
         vec![
             (TrayMenuCommand::ShowHide, show_label, false),
             (
                 TrayMenuCommand::AddUrl,
-                "Add New Download...".to_string(),
+                "Add new download...".to_string(),
                 false,
             ),
             (
                 TrayMenuCommand::ToggleDropTarget,
-                "Show Floating Drop Target".to_string(),
+                "Show drop target".to_string(),
                 self.drop_target_visible,
             ),
             (
@@ -135,20 +135,20 @@ impl TrayIconState {
                 "Start Main Queue".to_string(),
                 false,
             ),
+            (TrayMenuCommand::StopAll, stop_label, false),
             (
-                TrayMenuCommand::ResumeAll,
-                "Resume All Queued/Paused".to_string(),
+                TrayMenuCommand::TellAFriend,
+                "Tell a Friend...".to_string(),
                 false,
             ),
-            (TrayMenuCommand::PauseAll, active_label, false),
             (
-                TrayMenuCommand::SpeedLimiter,
-                "Speed Limiter...".to_string(),
-                self.speed_limit_enabled,
+                TrayMenuCommand::CheckUpdates,
+                "Check for Updates... (Ctrl+U)".to_string(),
+                false,
             ),
             (
-                TrayMenuCommand::Options,
-                "Options & Settings...".to_string(),
+                TrayMenuCommand::About,
+                "About MHS Download Manager...".to_string(),
                 false,
             ),
             (TrayMenuCommand::Exit, "Exit".to_string(), false),
@@ -323,8 +323,8 @@ pub fn show_tray_context_menu_unlocked(
         return None;
     }
     let hmenu = unsafe { CreatePopupMenu() }.ok()?;
-    for (idx, (cmd, label, checked)) in entries.iter().enumerate() {
-        if idx == entries.len() - 1 {
+    for (cmd, label, checked) in entries.iter() {
+        if *cmd == TrayMenuCommand::TellAFriend {
             let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
         }
         let wide = to_wide_null(label);

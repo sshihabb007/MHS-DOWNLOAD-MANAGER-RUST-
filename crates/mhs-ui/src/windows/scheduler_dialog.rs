@@ -277,8 +277,8 @@ impl SchedulerDialog {
             vec![
                 Button::new("sch_start", "Start Now", ButtonVariant::Secondary),
                 Button::new("sch_stop", "Stop Queue", ButtonVariant::Secondary),
-                Button::new("sch_apply", "Apply", ButtonVariant::Primary),
-                Button::new("sch_close", "Close", ButtonVariant::Ghost),
+                Button::new("sch_apply", "Apply", ButtonVariant::Success),
+                Button::new("sch_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

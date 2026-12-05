@@ -175,8 +175,8 @@ impl PropertiesDialog {
             vec![
                 Button::new("props_verify", "Verify Hash", ButtonVariant::Secondary),
                 Button::new("props_copy_hash", "Copy Hash", ButtonVariant::Secondary),
-                Button::new("props_save", "Save", ButtonVariant::Primary),
-                Button::new("props_close", "Close", ButtonVariant::Ghost),
+                Button::new("props_save", "Save", ButtonVariant::Success),
+                Button::new("props_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -335,7 +335,11 @@ impl AboutDialog {
     ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "About — MHS Download Manager",
-            vec![Button::new("about_close", "Close", ButtonVariant::Primary)],
+            vec![Button::new(
+                "about_close",
+                "Close",
+                ButtonVariant::Secondary,
+            )],
         );
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
@@ -446,8 +450,8 @@ impl QuickAddDialog {
         let frame = ModalDialogFrame::new(
             "Quick Add Download",
             vec![
-                Button::new("quick_ok", "Add", ButtonVariant::Primary),
-                Button::new("quick_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("quick_ok", "Add", ButtonVariant::Success),
+                Button::new("quick_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -564,8 +568,8 @@ impl SpeedLimiterDialog {
         let frame = ModalDialogFrame::new(
             "Global Speed Limiter",
             vec![
-                Button::new("lim_apply", "Apply", ButtonVariant::Primary),
-                Button::new("lim_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("lim_apply", "Apply", ButtonVariant::Success),
+                Button::new("lim_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -715,9 +719,9 @@ impl CompletionPopupDialog {
         let frame = ModalDialogFrame::new(
             title,
             vec![
-                Button::new("comp_open", "Open", ButtonVariant::Primary),
+                Button::new("comp_open", "Open", ButtonVariant::Success),
                 Button::new("comp_open_folder", "Open Folder", ButtonVariant::Secondary),
-                Button::new("comp_close", "Close", ButtonVariant::Ghost),
+                Button::new("comp_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -839,7 +843,7 @@ impl DeleteConfirmDialog {
             "Delete Download",
             vec![
                 Button::new("del_ok", "Delete", ButtonVariant::Danger),
-                Button::new("del_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("del_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -920,7 +924,7 @@ impl RegistrationDialog {
             "Registration & Open-Source License",
             vec![
                 Button::new("reg_upd", "Check Updates", ButtonVariant::Primary),
-                Button::new("reg_close", "Close", ButtonVariant::Ghost),
+                Button::new("reg_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -1021,7 +1025,7 @@ impl TellAFriendDialog {
             "Tell a Friend",
             vec![
                 Button::new("tell_copy", "Copy Link", ButtonVariant::Primary),
-                Button::new("tell_close", "Close", ButtonVariant::Ghost),
+                Button::new("tell_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

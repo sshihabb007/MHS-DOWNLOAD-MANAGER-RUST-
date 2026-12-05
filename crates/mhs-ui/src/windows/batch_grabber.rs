@@ -232,8 +232,8 @@ impl BatchDownloadDialog {
             "Add Batch Download",
             vec![
                 Button::new("batch_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("batch_start_btn", "Download Now", ButtonVariant::Primary),
-                Button::new("batch_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("batch_start_btn", "Download Now", ButtonVariant::Success),
+                Button::new("batch_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -422,8 +422,8 @@ impl SiteGrabberDialog {
             "Site Grabber",
             vec![
                 Button::new("grab_explore", "Explore", ButtonVariant::Secondary),
-                Button::new("grab_download", "Download Checked", ButtonVariant::Primary),
-                Button::new("grab_close", "Close", ButtonVariant::Ghost),
+                Button::new("grab_download", "Download Checked", ButtonVariant::Success),
+                Button::new("grab_close", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
@@ -600,8 +600,8 @@ impl ImportExportDialog {
             "Import / Export & Download All Links",
             vec![
                 Button::new("ie_export", "Export EF2", ButtonVariant::Secondary),
-                Button::new("ie_import", "Import Checked", ButtonVariant::Primary),
-                Button::new("ie_cancel", "Close", ButtonVariant::Ghost),
+                Button::new("ie_import", "Import Checked", ButtonVariant::Success),
+                Button::new("ie_cancel", "Close", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

@@ -23,15 +23,17 @@ pub use font_cache::{
 };
 pub use mhs_app::{DownloadRowView, QueueSummaryView, UiSnapshot};
 pub use theme_runtime::{
-    ColorToken, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemePaletteRuntime, blend_rgb,
+    ColorToken, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, RibbonIconGradient, RibbonIconKind,
+    ThemePaletteRuntime, blend_rgb,
 };
 pub use widgets::{
-    Button, ButtonVariant, Checkbox, ClipboardBackend, DrawCommand, DrawList, Dropdown,
-    DroppedTarget, GridColumn, GridColumnId, GridHitTarget, GridKeyModifiers, GridNavKey, Hitbox,
-    LocalStorageCard, MemoryClipboard, ModalDialogFrame, PieceState, PointF, PointRange, RectF,
-    RibbonActionId, RibbonBar, RibbonHit, SegmentMapBar, SegmentRect, SegmentVisualState,
-    SidebarFilterId, SidebarHit, Slider, SpeedSparkline, SpeedUnit, TabItem, TabNavKey, TabStrip,
-    TaffyLayoutEngine, TextDrawStyle, TextInput, TextInputKey, TextRange, ThemeColor,
-    TransfersSidebar, UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState,
-    UiaTreeSnapshot, VirtualGrid, Win32Clipboard, create_hdrop_data_object, render_draw_list,
+    Button, ButtonVariant, Checkbox, CheckedListBox, ClipboardBackend, DrawCommand, DrawList,
+    Dropdown, DroppedTarget, GridColumn, GridColumnId, GridHitTarget, GridKeyModifiers, GridNavKey,
+    Hitbox, LinearGradientSpec, LocalStorageCard, MemoryClipboard, ModalDialogFrame, PieceState,
+    PointF, PointRange, RectF, RibbonActionId, RibbonBar, RibbonDropdownAction, RibbonHit,
+    SegmentMapBar, SegmentRect, SegmentVisualState, SidebarFilterId, SidebarHit, Slider,
+    SpeedSparkline, SpeedUnit, TabItem, TabNavKey, TabStrip, TaffyLayoutEngine, TextDrawStyle,
+    TextInput, TextInputKey, TextRange, ThemeColor, TransfersSidebar, UiaControlType, UiaNodeInfo,
+    UiaNodeProvider, UiaToggleState, UiaTreeSnapshot, VirtualGrid, Win32Clipboard,
+    create_hdrop_data_object, draw_group_box, draw_section_banner, render_draw_list,
 };

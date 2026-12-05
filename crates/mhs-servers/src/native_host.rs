@@ -386,6 +386,19 @@ pub(crate) fn http_loopback_request(
     if path_and_query.chars().any(|c| c.is_control()) {
         return Err("bridge request path contains disallowed control characters".to_string());
     }
+    let clean_token = if let Some(tok) = token {
+        let trimmed = tok.trim();
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("bridge token contains disallowed control characters".to_string());
+        }
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        None
+    };
     let deadline = std::time::Instant::now() + timeout;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream =
@@ -399,14 +412,8 @@ pub(crate) fn http_loopback_request(
         req,
         "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
     );
-    if let Some(tok) = token {
-        let trimmed = tok.trim();
-        if trimmed.chars().any(|c| c.is_control()) {
-            return Err("bridge token contains disallowed control characters".to_string());
-        }
-        if !trimmed.is_empty() {
-            let _ = write!(req, "X-MHS-Bridge-Token: {trimmed}\r\n");
-        }
+    if let Some(trimmed) = clean_token {
+        let _ = write!(req, "X-MHS-Bridge-Token: {trimmed}\r\n");
     }
     if let Some(payload) = body {
         let _ = write!(

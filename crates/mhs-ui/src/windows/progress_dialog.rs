@@ -44,6 +44,7 @@ pub struct ProgressDialog {
     pub url: String,
     pub file_name: String,
     pub is_torrent: bool,
+    pub is_ytdlp: bool,
     pub tabs: TabStrip,
     pub active_tab: ProgressTab,
     pub segment_bar: SegmentMapBar,
@@ -106,6 +107,7 @@ impl ProgressDialog {
             url: row.url.clone(),
             file_name: row.file_name.clone(),
             is_torrent: row.is_torrent,
+            is_ytdlp: row.is_ytdlp,
             tabs: TabStrip::new(tab_items),
             active_tab: ProgressTab::Transfer,
             segment_bar: SegmentMapBar::new(),
@@ -171,6 +173,7 @@ impl ProgressDialog {
     pub fn update_from_row(&mut self, row: &DownloadRowView, pieces: Option<&[PieceState]>) {
         self.url = row.url.clone();
         self.file_name = row.file_name.clone();
+        self.is_ytdlp = row.is_ytdlp;
         self.segments = row.segments.clone();
         self.total_bytes = row.total_bytes;
         self.downloaded_bytes = row.downloaded_bytes;
@@ -246,14 +249,21 @@ impl ProgressDialog {
         } else {
             Button::new("prog_resume", "Resume", ButtonVariant::Primary)
         };
-        let frame = ModalDialogFrame::new(
-            title,
-            vec![
-                pause_or_resume,
-                Button::new("prog_cancel", "Cancel Transfer", ButtonVariant::Danger),
-                Button::new("prog_close", "Hide", ButtonVariant::Ghost),
-            ],
-        );
+        let mut footer_buttons = Vec::new();
+        if self.is_ytdlp {
+            footer_buttons.push(
+                Button::new("prog_stop_live", "Stop & Save MP4", ButtonVariant::Success)
+                    .with_width(138.0),
+            );
+        }
+        footer_buttons.push(pause_or_resume);
+        footer_buttons.push(Button::new(
+            "prog_cancel",
+            "Cancel Transfer",
+            ButtonVariant::Danger,
+        ));
+        footer_buttons.push(Button::new("prog_close", "Hide", ButtonVariant::Secondary));
+        let frame = ModalDialogFrame::new(title, footer_buttons);
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
 

@@ -447,8 +447,8 @@ impl AddDownloadDialog {
             title,
             vec![
                 Button::new("add_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("add_start", "Start Download", ButtonVariant::Primary),
-                Button::new("add_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("add_start", "Start Download", ButtonVariant::Success),
+                Button::new("add_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =

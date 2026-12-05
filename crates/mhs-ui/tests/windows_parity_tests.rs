@@ -13,19 +13,22 @@ use mhs_core::secret::SecretString;
 use mhs_storage::ThemeRegistry;
 use mhs_ui::widgets::{DrawList, GridKeyModifiers, MemoryClipboard, PieceState, SpeedUnit};
 use mhs_ui::windows::{
-    AboutDialog, AddDownloadDialog, AddDownloadMode, AutoUpdaterDialog, AutoUpdaterStage,
-    BatchDownloadDialog, BrowserIntegrationModal, CategoryEditorModal, ChecksumToolDialog,
-    CompletionPopupDialog, CrashRecoveryDialog, CreateTorrentDialog, CustomThemeWcagModal,
-    DebridAccountModal, DeleteConfirmDialog, DialogId, DropTargetState, DuplicateCheckResult,
-    FileTypesExclusionsModal, FloatingDropTarget, ImportExportDialog, LanRemotePairingDialog,
-    MAX_BATCH_URLS, MainWindow, MainWindowConfig, MainWindowController, MediaHelpersDialog,
-    MediaHelpersTab, NetworkDiagnosticsDialog, OptionsDialog, OptionsOutcome, OptionsTab,
-    ProgressDialog, ProgressTab, PropertiesDialog, ProxyBypassModal, QuickAddDialog,
-    RegistrationDialog, RepaintTimerDirective, RssFeedManagerDialog, SchedulerDialog,
+    AboutDialog, AddBrowserModal, AddDownloadDialog, AddDownloadMode, AutoUpdaterDialog,
+    AutoUpdaterStage, BatchDownloadDialog, BrowserIntegrationModal, CategoryEditorModal,
+    ChecksumToolDialog, CompletionPopupDialog, ContextMenuModal, CrashRecoveryDialog,
+    CreateTorrentDialog, CustomThemeWcagModal, DebridAccountModal, DeleteConfirmDialog, DialogId,
+    DownloadPanelsModal, DropTargetState, DuplicateCheckResult, FileTypesExclusionsModal,
+    FloatingDropTarget, ImportExportDialog, KNOWN_BROWSERS, LanRemotePairingDialog, MAX_BATCH_URLS,
+    MainWindow, MainWindowConfig, MainWindowController, MediaHelpersDialog, MediaHelpersTab,
+    MenuBarId, NetworkDiagnosticsDialog, OPTIONS_DIALOG_HEIGHT_DIP, OPTIONS_DIALOG_WIDTH_DIP,
+    OptionsDialog, OptionsOutcome, OptionsTab, ProgressDialog, ProgressTab, PropertiesDialog,
+    ProxyBypassModal, QuickAddDialog, RegistrationDialog, RepaintTimerDirective,
+    RssFeedManagerDialog, SUPPORTED_LANGUAGES, SchedulerDialog, ShortcutKeysModal,
     SiteGrabberDialog, SiteGrabberFilter, SiteLoginModal, SnoozeChoice, SpeedLimiterDialog,
     SpeedTestDialog, TellAFriendDialog, TorrentInspectorDialog, TorrentInspectorTab,
-    TrayIconController, TrayIconState, TrayMenuCommand, UiRouter, run_bench_first_paint,
-    validate_download_url, validate_hhmm, validate_http_only_url, validate_port,
+    TrayIconController, TrayIconState, TrayMenuCommand, UiRouter, WorkspacePillId,
+    run_bench_first_paint, validate_download_url, validate_hhmm, validate_http_only_url,
+    validate_port,
 };
 use mhs_ui::{RectPx, ThemePaletteRuntime};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -215,35 +218,117 @@ fn options_11_tabs_and_7_submodals_cancel_rollback_and_apply() {
     };
     let baseline = live_cfg.clone();
 
-    // 1. Open OptionsDialog, mutate every single one of the 11 tabs + all 7 sub-modals, then CANCEL!
+    // 1. Open OptionsDialog, verify exact v1.2.4 11 tabs, 2-row swap, 17 browsers & 14 languages,
+    // mutate across tabs + sub-modals, then CANCEL!
     let mut dlg = OptionsDialog::new(&live_cfg, None);
+    let expected_titles = [
+        "General",
+        "File types",
+        "Save to",
+        "Downloads",
+        "Connection",
+        "Proxy / Socks",
+        "Sites Logins",
+        "Dial Up / VPN",
+        "Sounds",
+        "Debrid & Vault",
+        "Updates & P2P",
+    ];
+    assert_eq!(dlg.tab_strip.multiline_split_index(), Some(6));
+    assert_eq!(dlg.browsers_clb.items.len(), KNOWN_BROWSERS.len());
+    assert_eq!(
+        dlg.browsers_clb.items[0],
+        ("Apple Safari".to_string(), false)
+    );
+    assert_eq!(
+        dlg.browsers_clb.items[1],
+        ("Arc Browser".to_string(), false)
+    );
+    assert_eq!(
+        dlg.browsers_clb.items[2],
+        ("Brave Browser".to_string(), true)
+    );
+    assert_eq!(dlg.lang_dropdown.options().len(), SUPPORTED_LANGUAGES.len());
+
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let opt_bounds = mhs_ui::RectF::new(
+        20.0,
+        20.0,
+        OPTIONS_DIALOG_WIDTH_DIP,
+        OPTIONS_DIALOG_HEIGHT_DIP,
+    );
+    let mut dl = DrawList::new();
     for (idx, tab) in OptionsTab::ALL.iter().enumerate() {
         dlg.select_tab(*tab);
         assert_eq!(dlg.active_tab(), *tab);
         assert_eq!(dlg.tab_strip.selected_index(), idx);
+        assert_eq!(tab.title(), expected_titles[idx]);
     }
 
+    // Verify Win32 TCS_MULTILINE 2-row swap in OptionsDialog draw layout
+    dlg.select_tab(OptionsTab::SitesLogins);
+    dlg.build_draw_list(opt_bounds, &palette, &mut dl).unwrap();
+    assert!(
+        dlg.tab_strip.tab_rects()[6].y > dlg.tab_strip.tab_rects()[0].y,
+        "Row B (Sites Logins) must swap below Row A when active"
+    );
+    dlg.select_tab(OptionsTab::General);
+    dl.clear();
+    dlg.build_draw_list(opt_bounds, &palette, &mut dl).unwrap();
+    assert!(
+        dlg.tab_strip.tab_rects()[0].y > dlg.tab_strip.tab_rects()[6].y,
+        "Row A (General) must swap below Row B when active"
+    );
+
     // Mutate across all 11 tabs in draft only:
-    dlg.draft.monitor_clipboard = true; // Tab 1: General
-    dlg.draft.default_max_connections = 64; // Tab 2: Connection
+    dlg.draft.monitor_clipboard = true; // Tab 0: General
+    dlg.draft.auto_capture_extensions = "zip mp4".to_string(); // Tab 1: File types
+    dlg.draft.set_server_file_timestamp = true; // Tab 2: Save to
+    dlg.draft.auto_extract_archives = true; // Tab 3: Downloads
+    dlg.draft.default_max_connections = 64; // Tab 4: Connection
     dlg.draft.allow_more_than_32_connections = true;
-    dlg.draft.auto_extract_archives = true; // Tab 3: Save To / Categories
-    dlg.draft.use_http_proxy = true; // Tab 4: Proxy / VPN
+    dlg.draft.use_http_proxy = true; // Tab 5: Proxy / Socks
     dlg.draft.proxy_address = "10.20.30.40".to_string();
     dlg.draft.proxy_port = 8888;
-    dlg.draft.dns_mode = "EncryptedDoH".to_string(); // Tab 5: DNS & Privacy
+    dlg.draft.dns_mode = "EncryptedDoH".to_string();
     dlg.draft.site_logins.push(SiteLoginCredential {
         server_pattern: "members.example.com".to_string(),
         user_name: "alice".to_string(),
         password: SecretString::new_plain("secret".to_string()),
         ..Default::default()
-    }); // Tab 6: Site Logins
-    dlg.draft.local_bridge_port = 45880; // Tab 7: Browser Integration
-    dlg.draft.torrent_listen_port = 51415; // Tab 8: BitTorrent
-    dlg.draft.play_sound_complete = true; // Tab 9: Media & Debrid
-    dlg.draft.theme_name = "Midnight Nord".to_string(); // Tab 10: Appearance & Themes
+    }); // Tab 6: Sites Logins
+    dlg.draft.redial_if_disconnected = true; // Tab 7: Dial Up / VPN
+    dlg.draft.play_sound_complete = true; // Tab 8: Sounds
+    dlg.draft.remote_web_enabled = true; // Tab 9: Debrid & Vault
+    dlg.draft.theme_name = "Midnight Nord".to_string();
     dlg.draft.ui_scale_percent = 125;
-    dlg.draft.remote_web_enabled = true; // Tab 11: Advanced & Automation
+    dlg.draft.torrent_listen_port = 51415; // Tab 10: Updates & P2P
+
+    // Exercise Phase 2 sub-modals too:
+    let mut add_browser_modal = AddBrowserModal::new();
+    add_browser_modal
+        .exe_path_input
+        .set_text(r"C:\Apps\waterfox-custom.exe");
+    add_browser_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply add browser modal");
+
+    let mut keys_modal = ShortcutKeysModal::new(&dlg.draft);
+    keys_modal.prevent_dropdown.select(Some(1));
+    keys_modal.apply_to_draft(&mut dlg.draft);
+    assert_eq!(dlg.draft.prevent_key_name, "Ctrl");
+
+    let mut ctx_modal = ContextMenuModal::new(&dlg.draft);
+    ctx_modal.dl_all.checked = false;
+    ctx_modal.apply_to_draft(&mut dlg.draft);
+
+    let mut dp_modal = DownloadPanelsModal::new(&dlg.draft);
+    dp_modal.min_video_kb_input.set_text("600");
+    dp_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply download panels modal");
+    assert_eq!(dlg.draft.min_video_size_kb, 600);
 
     // Exercise all 7 sub-modals against the draft:
     let mut login_modal = SiteLoginModal::new(None);
@@ -865,11 +950,31 @@ fn main_window_controller_zero_idle_timers_600ms_coalescing_tray_and_drop() {
     tray.update_from_snapshot(&active_snap, SpeedUnit::MegaBytesPerSec);
     assert!(tray.tooltip.contains("2 active"));
     let menu = tray.menu_entries();
-    assert!(menu.iter().any(|(cmd, _, _)| *cmd == TrayMenuCommand::Exit));
     assert!(
         menu.iter()
-            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::Options)
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::ShowHide)
     );
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::AddUrl)
+    );
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::StopAll)
+    );
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::TellAFriend)
+    );
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::CheckUpdates)
+    );
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::About)
+    );
+    assert!(menu.iter().any(|(cmd, _, _)| *cmd == TrayMenuCommand::Exit));
 
     let mut drop_state = DropTargetState::new(-1, -1, RectPx::new(0, 0, 1920, 1040));
     drop_state.update_from_snapshot(&active_snap, SpeedUnit::MegaBytesPerSec);
@@ -1055,6 +1160,7 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     let mut dl = DrawList::new();
 
     // 1. AddDownload: type URL live + click Start Download footer button -> emits EngineCommand::AddDownload
+    assert_eq!(ctrl.speed_unit, SpeedUnit::MegaBytesPerSec);
     ctrl.router.open(DialogId::AddDownload, &cfg, None);
     dl.clear();
     ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
@@ -1082,27 +1188,68 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     ));
     ctrl.pending_commands.clear();
 
-    // 2. Options: click tab 10 (Appearance), toggle scale, open SiteLogin sub-modal, accept sub-modal, then Cancel -> ZERO commands!
+    // 2. Options: verify 680x560 size, wheel-scroll browsers CheckedListBox, toggle item, Help sub-modal,
+    // Connection (tab 4), Proxy/Socks (tab 5) ProxyBypass Escape close, then Cancel -> ZERO commands!
     ctrl.router.open(DialogId::Options, &cfg, None);
+    assert_eq!(
+        ctrl.router.preferred_size(),
+        Some((OPTIONS_DIALOG_WIDTH_DIP, OPTIONS_DIALOG_HEIGHT_DIP))
+    );
+    assert!(
+        ctrl.router.focused_control_id().is_none(),
+        "OptionsDialog General tab starts with clean no text focus so arrow keys navigate tabs"
+    );
     dl.clear();
     ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
         .unwrap();
-    let tab_rect = ctrl
+    assert_eq!(ctrl.router.last_bounds().width, OPTIONS_DIALOG_WIDTH_DIP);
+    assert_eq!(ctrl.router.last_bounds().height, OPTIONS_DIALOG_HEIGHT_DIP);
+    assert!(dl.contains_text("Browser/System Integration"));
+    assert!(dl.contains_text("Capture downloads from the following browsers:"));
+
+    // Mouse-wheel scroll & click inside browsers CheckedListBox
+    assert!(ctrl.handle_wheel(-2.0));
+    let clb_rect = ctrl
         .router
-        .find_hit_rect("tab_strip")
-        .expect("options tab strip hitbox");
-    // Click tab 1 ("Connection") using exact tab strip click + TabStrip hit
+        .find_hit_rect("opt_gen_browsers")
+        .expect("opt_gen_browsers CheckedListBox hitbox");
     assert!(ctrl.handle_left_click_with_clipboard(
-        tab_rect.x + 125.0,
-        tab_rect.center().y,
+        clb_rect.x + 18.0,
+        clb_rect.y + 10.0,
         mods,
         &cfg,
         &mut clip
     ));
+
+    // Help footer button opens OptionsHelp sub-modal; [x] closes ONLY the sub-modal
+    let help_center = ctrl
+        .router
+        .find_hit_rect("opt_help")
+        .expect("opt_help footer button")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        help_center.x,
+        help_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let sub_close = ctrl
+        .router
+        .find_hit_rect("modal_close")
+        .expect("sub-modal [x] hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(sub_close.x, sub_close.y, mods, &cfg, &mut clip));
+    assert!(ctrl.router.is_open());
+
+    // Clear focus back out of CheckedListBox by clicking tab 4 (Connection) via keyboard VK_RIGHT x4
+    for _ in 0..4 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    }
     let inc_center = ctrl
         .router
         .find_hit_rect("opt_conn_inc")
-        .expect("opt_conn_inc button on Connection tab")
+        .expect("opt_conn_inc button on Connection tab (tab 4)")
         .center();
     assert!(ctrl.handle_left_click_with_clipboard(
         inc_center.x,
@@ -1111,10 +1258,12 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
+    // Advance from Connection (4) to Proxy / Socks (5)
+    assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
     let prx_btn = ctrl
         .router
         .find_hit_rect("opt_sub:ProxyBypass")
-        .expect("ProxyBypass sub-modal button")
+        .expect("ProxyBypass sub-modal button on Proxy / Socks tab (tab 5)")
         .center();
     assert!(ctrl.handle_left_click_with_clipboard(prx_btn.x, prx_btn.y, mods, &cfg, &mut clip));
     // Sub-modal input should be focused automatically: type PAC URL, press Escape closes ONLY sub-modal
@@ -1314,13 +1463,30 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     assert!(ctrl.pending_commands.is_empty());
     ctrl.router.close();
 
-    // 8. ProgressDialog live unit toggle & TabStrip click + speed slider drag
-    let active_row = sample_row("prog-live", DownloadStatus::Downloading, false);
-    ctrl.router
-        .open(DialogId::Progress, &cfg, Some(&active_row));
+    // 8. ProgressDialog live unit toggle, Stop & Save MP4 for yt-dlp items, & TabStrip click
+    let mut ytdlp_row = sample_row("prog-live", DownloadStatus::Downloading, false);
+    ytdlp_row.is_ytdlp = true;
+    ctrl.router.open(DialogId::Progress, &cfg, Some(&ytdlp_row));
     dl.clear();
     ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
         .unwrap();
+    let stop_live_btn = ctrl
+        .router
+        .find_hit_rect("prog_stop_live")
+        .expect("prog_stop_live hitbox on yt-dlp download")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        stop_live_btn.x,
+        stop_live_btn.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::Pause { target }] if target == "prog-live"
+    ));
+    ctrl.pending_commands.clear();
     let unit_btn = ctrl
         .router
         .find_hit_rect("prog_unit_toggle")
@@ -1367,7 +1533,9 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     ));
     assert!(!ctrl.router.is_open());
 
-    // 9. OptionsDialog: open SiteLogin sub-modal, fill & confirm login_ok, switch to Appearance tab, bump scale & opt_ok -> emits UpdateConfig!
+    // 9. OptionsDialog: navigate to SitesLogins (tab 6), open SiteLogin sub-modal & save login_ok,
+    // return to General (tab 0), pick UI Scale 125% & Speed Unit Mbps from open_upward dropdowns,
+    // click opt_ok -> emits UpdateConfig + updates MainWindowController.speed_unit!
     ctrl.router.open(DialogId::Options, &cfg, None);
     dl.clear();
     ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
@@ -1376,16 +1544,13 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         .router
         .find_hit_rect("tab_strip")
         .expect("options tab_strip");
-    // Site Logins is tab index 5 (~5 * 100 DIP offset; press VK_RIGHT 5 times from tab 0? Actually click tab strip OR use TabStrip layout: tabs are >=88 wide + 4 gap = ~92-120px each)
-    // Click Appearance & Themes by navigating or clicking right arrow / direct click on SiteLogins
-    for _ in 0..5 {
-        // Focus is NOT on TabStrip? VK_RIGHT moves TabStrip when no input focused!
+    for _ in 0..6 {
         assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
     }
     let add_login_btn = ctrl
         .router
         .find_hit_rect("opt_sub:SiteLogin")
-        .expect("opt_sub:SiteLogin on Site Logins tab")
+        .expect("opt_sub:SiteLogin on Sites Logins tab (tab 6)")
         .center();
     assert!(ctrl.handle_left_click_with_clipboard(
         add_login_btn.x,
@@ -1412,16 +1577,125 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         "OptionsDialog stays open after login_ok"
     );
 
-    // Advance from SiteLogins (5) to AppearanceThemes (9) -> 4 VK_RIGHT steps
-    for _ in 0..4 {
-        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    // Return from SitesLogins (6) to General (0) via 6 VK_LEFT steps
+    for _ in 0..6 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x25, mods, false, &cfg, &mut clip));
     }
-    let scale_inc = ctrl
+    let scale_dd = ctrl
         .router
-        .find_hit_rect("opt_scale_inc")
-        .expect("opt_scale_inc on AppearanceThemes tab")
+        .find_hit_rect("opt_gen_scale")
+        .expect("opt_gen_scale dropdown on General tab");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        scale_dd.center().x,
+        scale_dd.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    // UI Scale popup opens upward (5 items * 24 DIP + 4 = 124 DIP tall): item 1 ("125%") is at dd.y - 88
+    assert!(ctrl.handle_left_click_with_clipboard(
+        scale_dd.center().x,
+        scale_dd.y - 88.0,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+
+    let speed_dd = ctrl
+        .router
+        .find_hit_rect("opt_gen_speed_unit")
+        .expect("opt_gen_speed_unit dropdown on General tab");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        speed_dd.center().x,
+        speed_dd.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    // Speed Unit popup opens upward (2 items * 24 DIP + 4 = 52 DIP tall): item 1 ("Mbps (Bits/sec)") is at dd.y - 16
+    assert!(ctrl.handle_left_click_with_clipboard(
+        speed_dd.center().x,
+        speed_dd.y - 16.0,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+
+    // Language upward dropdown (14 items * 21.0 + 4 = 298.0 tall): item 1 ("bn - ...") sits at dd.y - 266.5
+    let lang_dd = ctrl
+        .router
+        .find_hit_rect("opt_gen_lang")
+        .expect("opt_gen_lang dropdown on General tab");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        lang_dd.center().x,
+        lang_dd.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(ctrl.handle_left_click_with_clipboard(
+        lang_dd.center().x,
+        lang_dd.y - 266.5,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+
+    // AddBrowser sub-modal adds custom .exe into CheckedListBox + draft on addbr_ok
+    let add_br_btn = ctrl
+        .router
+        .find_hit_rect("opt_sub:AddBrowser")
+        .expect("opt_sub:AddBrowser button on General tab")
         .center();
-    assert!(ctrl.handle_left_click_with_clipboard(scale_inc.x, scale_inc.y, mods, &cfg, &mut clip));
+    assert!(ctrl.handle_left_click_with_clipboard(
+        add_br_btn.x,
+        add_br_btn.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    for ch in r"C:\Apps\custom-fox.exe".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    let addbr_ok = ctrl
+        .router
+        .find_hit_rect("addbr_ok")
+        .expect("addbr_ok hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(addbr_ok.x, addbr_ok.y, mods, &cfg, &mut clip));
+    assert!(ctrl.router.is_open());
+
+    // Hover state updates cleanly on tab strip and CheckedListBox without false repeats
+    assert!(ctrl.handle_mouse_move(opt_tabs.x + 12.0, opt_tabs.y + 8.0));
+    assert!(!ctrl.handle_mouse_move(opt_tabs.x + 14.0, opt_tabs.y + 8.0));
+    let clb_box = ctrl
+        .router
+        .find_hit_rect("opt_gen_browsers")
+        .expect("opt_gen_browsers hitbox");
+    assert!(ctrl.handle_mouse_move(clb_box.x + 20.0, clb_box.y + 8.0));
+    assert!(!ctrl.handle_mouse_move(clb_box.x + 24.0, clb_box.y + 8.0));
+
+    // Live typing in Global Hotkey syncs straight into draft on keystroke
+    let hk_box = ctrl
+        .router
+        .find_hit_rect("opt_gen_hotkey")
+        .expect("opt_gen_hotkey hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(hk_box.x, hk_box.y, mods, &cfg, &mut clip));
+    assert!(ctrl.handle_key_down_with_clipboard(
+        0x41,
+        GridKeyModifiers {
+            ctrl: true,
+            shift: false,
+        },
+        false,
+        &cfg,
+        &mut clip,
+    ));
+    for ch in "Ctrl+Shift+M".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+
     let opt_ok = ctrl
         .router
         .find_hit_rect("opt_ok")
@@ -1429,9 +1703,24 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         .center();
     assert!(ctrl.handle_left_click_with_clipboard(opt_ok.x, opt_ok.y, mods, &cfg, &mut clip));
     assert!(!ctrl.router.is_open());
+    assert_eq!(ctrl.speed_unit, SpeedUnit::MegaBitsPerSec);
     match ctrl.pending_commands.as_slice() {
         [EngineCommand::UpdateConfig(updated)] => {
-            assert_eq!(updated.ui_scale_percent, cfg.ui_scale_percent + 25);
+            assert_eq!(updated.ui_scale_percent, 125);
+            assert_eq!(updated.default_speed_unit, "Mbps");
+            assert_eq!(updated.language_code, "bn");
+            assert_eq!(updated.global_hotkey_spec, "Ctrl+Shift+M");
+            assert!(
+                updated
+                    .custom_browser_paths
+                    .iter()
+                    .any(|p| p == r"C:\Apps\custom-fox.exe"),
+                "AddBrowser sub-modal must persist custom_browser_paths"
+            );
+            assert!(
+                updated.enabled_browsers_csv.contains("custom-fox.exe"),
+                "AddBrowser sub-modal must enable added executable in CheckedListBox CSV"
+            );
             assert!(
                 updated
                     .site_logins
@@ -1442,13 +1731,26 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         }
         other => panic!("expected UpdateConfig, got {other:?}"),
     }
-    let _ = opt_tabs;
+    ctrl.pending_commands.clear();
+
+    // Direct click on header [x] (modal_close) closes OptionsDialog cleanly without saving
+    ctrl.router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let close_x = ctrl
+        .router
+        .find_hit_rect("modal_close")
+        .expect("modal_close header [x] hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(close_x.x, close_x.y, mods, &cfg, &mut clip));
+    assert!(!ctrl.router.is_open());
+    assert!(ctrl.pending_commands.is_empty());
 }
 
 #[test]
 fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
     use mhs_app::{UpdateInstallState, UpdateStatusView};
-    use mhs_ui::widgets::RibbonActionId;
 
     let mut cfg = AppConfig {
         categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
@@ -1465,9 +1767,16 @@ fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
     let mut clip = MemoryClipboard::default();
     let mut dl = DrawList::new();
 
-    // 1. Opening LanRemotePairing with empty code generates CSPRNG code & queues immediate UpdateConfig
+    // 1. Opening LanRemotePairing via Workspace Header Remote QR pill generates CSPRNG code & queues immediate UpdateConfig
     assert!(cfg.remote_pairing_code.is_empty());
-    ctrl.dispatch_ribbon_action(RibbonActionId::RemoteLan, &cfg);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let qr_center = ctrl
+        .header_pill_rect(WorkspacePillId::RemoteQr)
+        .expect("RemoteQr pill hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(qr_center.x, qr_center.y, mods, &cfg, &mut clip));
     assert_eq!(ctrl.router.active_id(), Some(DialogId::LanRemotePairing));
     let initial_pairing_code = match ctrl.pending_commands.as_slice() {
         [EngineCommand::UpdateConfig(updated)] => {
@@ -1625,4 +1934,189 @@ fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
     ctrl.build_draw_list(client_bounds, &upd_snap, &palette, &mut dl)
         .unwrap();
     assert!(format!("{dl:?}").contains("hash mismatch"));
+}
+
+#[test]
+fn v124_shell_parity_menubar_ribbon_header_footer_context_menu_and_storage_toggle() {
+    use mhs_ui::widgets::{RibbonActionId, SidebarHit};
+
+    let def_cfg = MainWindowConfig::default();
+    assert_eq!(def_cfg.width_dip, 1180.0);
+    assert_eq!(def_cfg.height_dip, 690.0);
+    assert!(def_cfg.title.contains("(Mehedi Hasan Shihab)"));
+
+    let mut cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    cfg.global_speed_limit_kb = 1500;
+    let dark = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let light = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Classic Light", 100);
+
+    let mut snap = sample_snapshot(1);
+    snap.items
+        .push(sample_row("done-1", DownloadStatus::Completed, false));
+    snap.items
+        .push(sample_row("tor-1", DownloadStatus::Paused, true));
+    snap.total_count = snap.items.len();
+    snap.completed_count = 1;
+    snap.paused_count = 1;
+
+    let mut ctrl = MainWindowController::new(&cfg);
+    ctrl.sync_from_snapshot(&snap, &cfg);
+    let bounds = mhs_ui::RectF::new(0.0, 0.0, 1180.0, 690.0);
+    let mods = GridKeyModifiers::default();
+    let mut clip = MemoryClipboard::default();
+    let mut dl = DrawList::new();
+
+    // Verify full layout in both dark & light themes: MenuBar, Ribbon, 224 DIP Sidebar, Header, Footer 4 pills
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    // Exact non-overlapping nested taffy bounds verification (prevents parent-origin offset regressions)
+    let mb_r = ctrl.menubar_item_rect(MenuBarId::Tasks);
+    let sb_r = ctrl.search_box_rect();
+    let gd_r = ctrl.grid_rect();
+    assert!(
+        (mb_r.y - 34.0).abs() < 2.0,
+        "Menu bar must sit right under 32 DIP caption, got {mb_r:?}"
+    );
+    assert!(
+        (gd_r.x - 224.0).abs() < 1.0,
+        "Grid must start right of 224 DIP sidebar, got {gd_r:?}"
+    );
+    assert!(
+        (sb_r.y - 135.0).abs() < 2.0 && sb_r.x > 224.0,
+        "Search box must sit inside 42 DIP workspace header right of sidebar, got {sb_r:?}"
+    );
+    assert!(
+        (gd_r.y - 170.0).abs() < 1.0 && (gd_r.bottom() - (bounds.bottom() - 38.0)).abs() < 1.0,
+        "Grid must span between workspace header (y=170) and 38 DIP footer (bottom=652), got {gd_r:?}"
+    );
+    assert!(dl.contains_text("Tasks"));
+    assert!(dl.contains_text("File"));
+    assert!(dl.contains_text("Downloads"));
+    assert!(dl.contains_text("View"));
+    assert!(dl.contains_text("Help"));
+    assert!(dl.contains_text("Registration"));
+    assert!(dl.contains_text("TRANSFERS"));
+    assert!(dl.contains_text("All Downloads (5)"));
+    assert!(dl.contains_text("5 items"));
+    assert!(dl.contains_text("Torrent"));
+    assert!(dl.contains_text("Media / YT"));
+    assert!(dl.contains_text("Remote QR"));
+    assert!(dl.contains_text("Filter transfers..."));
+    assert!(dl.contains_text("Total:"));
+    assert!(dl.contains_text("Downloaded:"));
+    assert!(dl.contains_text("Speed:"));
+    assert!(dl.contains_text("Active Sockets: 4"));
+
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &light, &mut dl)
+        .unwrap();
+    assert!(dl.contains_text("Delete Completed"));
+
+    // 1. DeleteCompleted ribbon button removes completed item without deleting disk file
+    ctrl.dispatch_ribbon_action(RibbonActionId::DeleteCompleted, &cfg);
+    assert!(ctrl.pending_commands.iter().any(|c| matches!(
+        c,
+        EngineCommand::Remove { id, delete_file: false } if id == "done-1"
+    )));
+    ctrl.pending_commands.clear();
+
+    // 2. LocalStorageCard speed link toggles global speed limiter inline
+    let spd_toggle = ctrl
+        .sidebar
+        .hitboxes()
+        .iter()
+        .find(|h| h.tag == SidebarHit::StorageSpeedToggle)
+        .expect("StorageSpeedToggle hitbox")
+        .rect
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        spd_toggle.x,
+        spd_toggle.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::SetGlobalSpeedLimit {
+            enabled: true,
+            limit_kbps: 1500
+        }]
+    ));
+    ctrl.pending_commands.clear();
+
+    // 3. Inline search filter & "×" clear button
+    let sb = ctrl.search_box_rect().center();
+    assert!(ctrl.handle_left_click_with_clipboard(sb.x, sb.y, mods, &cfg, &mut clip));
+    for ch in "tor-1".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    assert_eq!(ctrl.filtered_rows.len(), 1);
+    assert_eq!(ctrl.filtered_rows[0].id, "tor-1");
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    assert!(dl.contains_text("\u{00D7}"));
+    let clr = ctrl.search_clear_rect().center();
+    assert!(ctrl.handle_left_click_with_clipboard(clr.x, clr.y, mods, &cfg, &mut clip));
+    assert_eq!(ctrl.search_input.text(), "");
+    assert_eq!(ctrl.filtered_rows.len(), 5);
+
+    // 4. Row right-click opens Row Context Menu (including Torrent SHA-1 recheck on torrent row "tor-1" at index 4)
+    let row4_pt = mhs_ui::PointF::new(
+        ctrl.grid_rect().x + 80.0,
+        ctrl.grid_rect().y + ctrl.grid.header_height() + ctrl.grid.row_height() * 4.5,
+    );
+    assert!(ctrl.handle_right_click(row4_pt.x, row4_pt.y, &cfg));
+    assert!(ctrl.has_open_floating_popup());
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    assert!(dl.contains_text("Resume Download"));
+    assert!(dl.contains_text("Force Recheck Torrent (SHA-1)"));
+    assert!(dl.contains_text("Move to Queue"));
+    assert!(dl.contains_text("Remove + Delete File from Disk..."));
+
+    // Escape closes context menu cleanly without side effects
+    assert!(ctrl.handle_key_down_with_clipboard(0x1B, mods, false, &cfg, &mut clip));
+    assert!(!ctrl.has_open_floating_popup());
+
+    // 5. Menu bar click opens Tasks popup & hovering View switches popup seamlessly
+    let tasks_pt = ctrl.menubar_item_rect(MenuBarId::Tasks).center();
+    assert!(ctrl.handle_left_click_with_clipboard(tasks_pt.x, tasks_pt.y, mods, &cfg, &mut clip));
+    assert!(ctrl.has_open_floating_popup());
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    assert!(dl.contains_text("Add batch download from clipboard"));
+
+    let view_pt = ctrl.menubar_item_rect(MenuBarId::View).center();
+    assert!(ctrl.handle_mouse_move(view_pt.x, view_pt.y));
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    assert!(dl.contains_text("Show Categories / Transfers Sidebar"));
+    assert!(dl.contains_text("UI Scale"));
+
+    // Click "Show Categories / Transfers Sidebar" (first item inside View popup) -> hides sidebar & widens grid
+    let prev_grid_w = ctrl.grid_rect().width;
+    let first_view_item = mhs_ui::PointF::new(
+        view_pt.x + 20.0,
+        ctrl.menubar_item_rect(MenuBarId::View).bottom() + 18.0,
+    );
+    assert!(ctrl.handle_left_click_with_clipboard(
+        first_view_item.x,
+        first_view_item.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(!ctrl.is_sidebar_visible());
+    dl.clear();
+    ctrl.build_draw_list(bounds, &snap, &dark, &mut dl).unwrap();
+    assert!(ctrl.grid_rect().width > prev_grid_w + 150.0);
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::UpdateConfig(updated)] if !updated.show_categories_panel
+    ));
 }

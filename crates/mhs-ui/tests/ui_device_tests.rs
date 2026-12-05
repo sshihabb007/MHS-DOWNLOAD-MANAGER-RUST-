@@ -2,10 +2,11 @@ use mhs_storage::{RgbColor, ThemeRegistry};
 use mhs_ui::{
     BrushCache, CaptionButton, ChromeHitZone, ChromeWindow, ChromeWindowConfig, ColorToken,
     D2dDeviceManager, DEFAULT_CAPTION_HEIGHT_DIP, DEFAULT_RESIZE_BORDER_DIP, FontCache, PointPx,
-    RectPx, TextAlignment, TextStyle, ThemePaletteRuntime, classify_nc_hit_test,
+    RectPx, RibbonIconKind, TextAlignment, TextStyle, ThemePaletteRuntime, classify_nc_hit_test,
     is_background_minimize_hotkey, maximized_work_rect_inset, scale_dip_to_px_for_dpi,
 };
 use windows::Win32::Foundation::{E_FAIL, LPARAM, S_OK, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
@@ -266,7 +267,17 @@ fn font_cache_cleartype_ascii_bengali_and_arabic_rtl() {
         rtl: false,
         word_wrapping: false,
         trim_ellipsis: false,
+        underline_char: None,
     };
+
+    let mnemonic_style = TextStyle {
+        underline_char: Some(0),
+        ..style.clone()
+    };
+    let mn_metrics = fonts
+        .measure_text("Tasks", &mnemonic_style, 200.0)
+        .expect("mnemonic underline text measurement");
+    assert!(mn_metrics.width > 10.0 && mn_metrics.height > 5.0);
 
     let ascii = fonts
         .measure_text("MHS Download Manager 2.0", &style, 800.0)
@@ -411,6 +422,104 @@ grid_alt = "#162A40"
         ThemePaletteRuntime::from_preset(base, 450).scale_percent(),
         200
     );
+
+    // Verify exact v1.2.4 derived tokens across dark & light modes + ribbon gradient table
+    let reg = ThemeRegistry::default();
+    let dark_rt = ThemePaletteRuntime::from_registry(&reg, "Obsidian Dark", 100);
+    assert_eq!(
+        dark_rt.colorref(ColorToken::TitleBarBackground),
+        RgbColor::new(0x16, 0x18, 0x1E).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::MenuBarBackground),
+        RgbColor::new(0x1B, 0x1D, 0x23).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::RibbonBackground),
+        RgbColor::new(0x2B, 0x2D, 0x33).to_colorref()
+    );
+    assert_eq!(
+        dark_rt.colorref(ColorToken::FooterPillGreenText),
+        RgbColor::new(0x10, 0xB9, 0x81).to_colorref()
+    );
+    let add_grad = dark_rt.ribbon_icon_gradient(RibbonIconKind::AddUrl, true);
+    assert!((add_grad.top[1] - 232.0 / 255.0).abs() < 1e-4);
+    let dis_dark = dark_rt.ribbon_icon_gradient(RibbonIconKind::Resume, false);
+    assert!((dis_dark.top[0] - 124.0 / 255.0).abs() < 1e-4);
+
+    let light_rt = ThemePaletteRuntime::from_registry(&reg, "Classic Light", 100);
+    assert_eq!(
+        light_rt.colorref(ColorToken::TitleBarBackground),
+        RgbColor::new(0xF0, 0xF4, 0xF9).to_colorref()
+    );
+    assert_eq!(
+        light_rt.colorref(ColorToken::MenuBarBackground),
+        RgbColor::new(0xF4, 0xF6, 0xFA).to_colorref()
+    );
+    assert_eq!(
+        light_rt.colorref(ColorToken::RibbonBackground),
+        RgbColor::new(0xF1, 0xF5, 0xF9).to_colorref()
+    );
+    let dis_light = light_rt.ribbon_icon_gradient(RibbonIconKind::Resume, false);
+    assert!((dis_light.top[0] - 156.0 / 255.0).abs() < 1e-4);
+
+    // Smoke-test Direct2D gradient brush, round stroke style & app logo ICO decoding on WARP
+    let _lock = WIN32_HANDLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let warp = D2dDeviceManager::new(true).expect("WARP for primitives check");
+    let logo_win = ChromeWindow::new(
+        ChromeWindowConfig {
+            title: "Logo Check".to_string(),
+            width_dip: 320.0,
+            height_dip: 180.0,
+            visible: false,
+            ..Default::default()
+        },
+        dark_rt.clone(),
+    )
+    .expect("hidden logo window");
+    let target = warp
+        .create_hwnd_target(logo_win.hwnd(), 320, 180, 96.0)
+        .expect("hwnd target");
+    let mut b_cache = BrushCache::new();
+    let dc = warp.device_context();
+    target.begin_draw();
+    target.clear(dark_rt.color(ColorToken::BackgroundMain));
+    warp.draw_app_logo(
+        &mut b_cache,
+        D2D_RECT_F {
+            left: 10.0,
+            top: 8.0,
+            right: 26.0,
+            bottom: 24.0,
+        },
+    )
+    .expect("draw_app_logo must succeed on WARP");
+    let arrow_brush = b_cache
+        .get_or_create_on_context(dc, dark_rt.color(ColorToken::CaptionBgMinimizeArrow))
+        .expect("arrow brush must succeed on WARP")
+        .clone();
+    warp.draw_line_round(&mut b_cache, [40.0, 12.0], [56.0, 20.0], &arrow_brush, 1.5)
+        .expect("draw_line_round must succeed on WARP");
+    let _grad_brush = b_cache
+        .get_or_create_vertical_gradient_on_context(
+            dc,
+            add_grad.top,
+            add_grad.mid,
+            add_grad.bot,
+            D2D_RECT_F {
+                left: 60.0,
+                top: 8.0,
+                right: 92.0,
+                bottom: 40.0,
+            },
+        )
+        .expect("linear gradient brush must succeed on WARP");
+    let _ = target.end_draw_and_present(0).expect("present");
+    drop(target);
+    drop(logo_win);
+    pump_thread_messages();
 }
 
 #[test]

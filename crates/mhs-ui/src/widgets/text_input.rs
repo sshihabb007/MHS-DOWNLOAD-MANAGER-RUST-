@@ -1,4 +1,4 @@
-//! Core form primitives: `TextInput`, `Button`, `Checkbox`, `Dropdown`, `Slider`, `ModalDialogFrame`.
+//! Core form primitives: `TextInput`, `Button`, `Checkbox`, `Dropdown`, `Slider`, `CheckedListBox`, `ModalDialogFrame`.
 
 use std::borrow::Cow;
 
@@ -144,6 +144,7 @@ pub struct TextInput {
     text: String,
     placeholder: String,
     password_mode: bool,
+    multiline: bool,
     cursor: usize,
     selection_anchor: Option<usize>,
     focused: bool,
@@ -160,6 +161,7 @@ impl TextInput {
             text: String::new(),
             placeholder: String::new(),
             password_mode: false,
+            multiline: false,
             cursor: 0,
             selection_anchor: None,
             focused: false,
@@ -172,6 +174,11 @@ impl TextInput {
 
     pub fn with_password_mode(mut self, password_mode: bool) -> Self {
         self.password_mode = password_mode;
+        self
+    }
+
+    pub fn with_multiline(mut self, multiline: bool) -> Self {
+        self.multiline = multiline;
         self
     }
 
@@ -242,6 +249,11 @@ impl TextInput {
     #[inline]
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    #[inline]
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     #[inline]
@@ -482,24 +494,41 @@ impl TextInput {
         if bounds.width < 12.0 || bounds.height < 12.0 {
             return;
         }
-        draw_list.fill_rounded_rect(bounds, 6.0, ColorToken::BackgroundCard);
+        draw_list.fill_rounded_rect(bounds, 2.5, ColorToken::BackgroundCard);
         let border_col = if self.focused {
             ColorToken::AccentPrimary
         } else {
-            ColorToken::Border
+            ColorToken::ButtonBorder
         };
         draw_list.stroke_rounded_rect(
             bounds,
-            6.0,
+            2.5,
             if self.focused { 1.5 } else { 1.0 },
             border_col,
         );
 
-        let text_rect = bounds.inset(8.0, 2.0);
+        let text_rect = if self.multiline {
+            bounds.inset(6.0, 5.0)
+        } else {
+            bounds.inset(8.0, 2.0)
+        };
         draw_list.push_clip(text_rect);
-        let approx_char_w = 7.2f32;
+        let approx_char_w = 6.9f32;
+        let text_style = if self.multiline {
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading)
+                .with_word_wrapping(true)
+                .with_trim(false)
+        } else {
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading)
+        };
 
-        if let Some((sel_start, sel_end)) = self.selection_range() {
+        if !self.multiline
+            && let Some((sel_start, sel_end)) = self.selection_range()
+        {
             let prefix_chars = self.text[..sel_start].chars().count() as f32;
             let sel_chars = self.text[sel_start..sel_end].chars().count() as f32;
             let sx = text_rect.x + prefix_chars * approx_char_w;
@@ -517,26 +546,20 @@ impl TextInput {
                 draw_list.draw_text(
                     text_rect,
                     &self.placeholder,
-                    TextDrawStyle::default()
-                        .with_size(12.5)
-                        .with_alignment(TextAlignment::Leading),
+                    text_style,
                     ColorToken::TextSecondary,
                 );
             }
         } else {
             let disp = self.display_text();
-            draw_list.draw_text(
-                text_rect,
-                &disp,
-                TextDrawStyle::default()
-                    .with_size(12.5)
-                    .with_alignment(TextAlignment::Leading),
-                if self.enabled {
-                    ColorToken::TextPrimary
-                } else {
-                    ColorToken::CaptionMutedText
-                },
-            );
+            let fg = if !self.enabled {
+                ColorToken::CaptionMutedText
+            } else if self.read_only {
+                ColorToken::TextSecondary
+            } else {
+                ColorToken::TextPrimary
+            };
+            draw_list.draw_text(text_rect, &disp, text_style, fg);
             if let Some(ref preedit) = self.ime_composition {
                 let offset_x = disp.chars().count() as f32 * approx_char_w;
                 let ime_rect = RectF::from_ltrb(
@@ -550,7 +573,7 @@ impl TextInput {
                         ime_rect,
                         preedit,
                         TextDrawStyle::default()
-                            .with_size(12.5)
+                            .with_size(12.0)
                             .with_alignment(TextAlignment::Leading),
                         ColorToken::AccentCyan,
                     );
@@ -565,7 +588,7 @@ impl TextInput {
             }
         }
 
-        if self.focused && self.enabled {
+        if self.focused && self.enabled && !self.read_only && !self.multiline {
             let caret_chars = self.text[..clamp_char_boundary(&self.text, self.cursor)]
                 .chars()
                 .count() as f32;
@@ -610,6 +633,7 @@ impl TextInput {
 pub enum ButtonVariant {
     Primary,
     Secondary,
+    Success,
     Danger,
     Ghost,
 }
@@ -619,6 +643,7 @@ pub struct Button {
     pub id: String,
     pub label: String,
     pub variant: ButtonVariant,
+    pub width: Option<f32>,
     pub enabled: bool,
     pub hovered: bool,
     pub pressed: bool,
@@ -631,11 +656,17 @@ impl Button {
             id: id.into(),
             label: label.into(),
             variant,
+            width: None,
             enabled: true,
             hovered: false,
             pressed: false,
             focused: false,
         }
+    }
+
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = Some(width.max(40.0));
+        self
     }
 
     pub fn build_draw_list(
@@ -648,19 +679,42 @@ impl Button {
             return;
         }
         let (fill, fg, border) = match self.variant {
+            ButtonVariant::Success => (
+                if !self.enabled {
+                    ThemeColor::with_alpha(ColorToken::SuccessButtonFill, 0.45)
+                } else if self.pressed {
+                    ThemeColor::solid(ColorToken::SuccessButtonPressed)
+                } else if self.hovered {
+                    ThemeColor::solid(ColorToken::SuccessButtonHover)
+                } else {
+                    ThemeColor::solid(ColorToken::SuccessButtonFill)
+                },
+                ColorToken::CloseTextHot,
+                if self.focused {
+                    ColorToken::TextPrimary
+                } else {
+                    ColorToken::ButtonBorder
+                },
+            ),
             ButtonVariant::Primary => (
-                if self.pressed {
+                if !self.enabled {
+                    ThemeColor::with_alpha(ColorToken::AccentPrimary, 0.45)
+                } else if self.pressed {
                     ThemeColor::with_alpha(ColorToken::AccentPrimary, 0.85)
                 } else {
                     ThemeColor::solid(ColorToken::AccentPrimary)
                 },
                 ColorToken::CloseTextHot,
-                ColorToken::AccentPrimary,
+                if self.focused {
+                    ColorToken::AccentCyan
+                } else {
+                    ColorToken::ButtonBorder
+                },
             ),
             ButtonVariant::Danger => (
                 ThemeColor::solid(ColorToken::AccentRed),
                 ColorToken::CloseTextHot,
-                ColorToken::AccentRed,
+                ColorToken::ButtonBorder,
             ),
             ButtonVariant::Secondary => (
                 if self.pressed {
@@ -674,7 +728,7 @@ impl Button {
                 if self.focused {
                     ColorToken::AccentPrimary
                 } else {
-                    ColorToken::Border
+                    ColorToken::ButtonBorder
                 },
             ),
             ButtonVariant::Ghost => (
@@ -689,10 +743,10 @@ impl Button {
         };
 
         if fill.alpha > 0.01 {
-            draw_list.fill_rounded_rect(bounds, 6.0, fill);
+            draw_list.fill_rounded_rect(bounds, 3.0, fill);
         }
         if self.variant != ButtonVariant::Ghost || self.focused {
-            draw_list.stroke_rounded_rect(bounds, 6.0, 1.0, border);
+            draw_list.stroke_rounded_rect(bounds, 3.0, 1.0, border);
         }
         let text_col = if self.enabled {
             fg
@@ -703,7 +757,7 @@ impl Button {
             bounds.inset(8.0, 0.0),
             &self.label,
             TextDrawStyle::default()
-                .with_size(12.5)
+                .with_size(12.0)
                 .with_weight(600)
                 .with_alignment(TextAlignment::Center),
             text_col,
@@ -765,7 +819,7 @@ impl Checkbox {
         if bounds.width < 16.0 || bounds.height < 14.0 {
             return;
         }
-        let box_size = 16.0f32.min(bounds.height - 2.0);
+        let box_size = 14.0f32.min((bounds.height - 2.0).max(10.0));
         let box_rect = RectF::new(
             bounds.x + 2.0,
             bounds.y + (bounds.height - box_size) * 0.5,
@@ -773,29 +827,29 @@ impl Checkbox {
             box_size,
         );
         if self.checked {
-            draw_list.fill_rounded_rect(box_rect, 4.0, ColorToken::AccentPrimary);
+            draw_list.fill_rounded_rect(box_rect, 2.0, ColorToken::CheckboxCheckedFill);
             let tick = [
                 PointF::new(box_rect.x + box_size * 0.22, box_rect.y + box_size * 0.52),
                 PointF::new(box_rect.x + box_size * 0.44, box_rect.y + box_size * 0.74),
-                PointF::new(box_rect.x + box_size * 0.78, box_rect.y + box_size * 0.28),
+                PointF::new(box_rect.x + box_size * 0.80, box_rect.y + box_size * 0.26),
             ];
             draw_list.draw_polyline(&tick, 1.8, ColorToken::CloseTextHot);
         } else {
-            draw_list.fill_rounded_rect(box_rect, 4.0, ColorToken::BackgroundCard);
+            draw_list.fill_rounded_rect(box_rect, 2.0, ColorToken::CheckboxUncheckedFill);
             draw_list.stroke_rounded_rect(
                 box_rect,
-                4.0,
-                1.2,
+                2.0,
+                1.0,
                 if self.focused {
                     ColorToken::AccentPrimary
                 } else {
-                    ColorToken::Border
+                    ColorToken::CheckboxUncheckedBorder
                 },
             );
         }
 
         let label_rect = RectF::from_ltrb(
-            box_rect.right() + 8.0,
+            box_rect.right() + 6.0,
             bounds.y,
             bounds.right(),
             bounds.bottom(),
@@ -804,7 +858,7 @@ impl Checkbox {
             label_rect,
             &self.label,
             TextDrawStyle::default()
-                .with_size(12.5)
+                .with_size(12.0)
                 .with_alignment(TextAlignment::Leading),
             if self.enabled {
                 ColorToken::TextPrimary
@@ -841,6 +895,8 @@ pub struct Dropdown {
     options: Vec<String>,
     selected_index: Option<usize>,
     pub open: bool,
+    pub open_upward: bool,
+    pub item_height: f32,
     pub hovered_index: Option<usize>,
     pub enabled: bool,
     pub focused: bool,
@@ -854,10 +910,35 @@ impl Dropdown {
             options,
             selected_index,
             open: false,
+            open_upward: false,
+            item_height: 26.0,
             hovered_index: None,
             enabled: true,
             focused: false,
         }
+    }
+
+    pub fn with_open_upward(mut self, open_upward: bool) -> Self {
+        self.open_upward = open_upward;
+        self
+    }
+
+    pub fn with_item_height(mut self, item_height: f32) -> Self {
+        self.item_height = item_height.max(16.0);
+        self
+    }
+
+    pub fn options(&self) -> &[String] {
+        &self.options
+    }
+
+    pub fn set_options(&mut self, options: Vec<String>) {
+        self.options = options;
+        self.selected_index = match self.selected_index {
+            Some(i) if i < self.options.len() => Some(i),
+            _ if !self.options.is_empty() => Some(0),
+            _ => None,
+        };
     }
 
     pub fn select(&mut self, index: Option<usize>) {
@@ -884,13 +965,14 @@ impl Dropdown {
         if !self.open || self.options.is_empty() {
             return None;
         }
-        let item_h = 26.0;
-        Some(RectF::new(
-            bounds.x,
-            bounds.bottom() + 2.0,
-            bounds.width,
-            (self.options.len() as f32) * item_h + 4.0,
-        ))
+        let item_h = self.item_height.max(16.0);
+        let list_h = (self.options.len() as f32) * item_h + 4.0;
+        let list_y = if self.open_upward {
+            (bounds.y - list_h - 2.0).max(4.0)
+        } else {
+            bounds.bottom() + 2.0
+        };
+        Some(RectF::new(bounds.x, list_y, bounds.width, list_h))
     }
 
     /// Handles a left click at `(x, y)` for a dropdown positioned at `bounds`.
@@ -902,8 +984,9 @@ impl Dropdown {
         if let Some(list_rect) = self.option_list_rect(bounds)
             && list_rect.contains(x, y)
         {
+            let item_h = self.item_height.max(16.0);
             let rel_y = (y - (list_rect.y + 2.0)).max(0.0);
-            let idx = (rel_y / 26.0).floor() as usize;
+            let idx = (rel_y / item_h).floor() as usize;
             let changed = idx < self.options.len() && self.selected_index != Some(idx);
             if idx < self.options.len() {
                 self.select(Some(idx));
@@ -931,21 +1014,38 @@ impl Dropdown {
         if bounds.width < 16.0 || bounds.height < 14.0 {
             return;
         }
-        draw_list.fill_rounded_rect(bounds, 6.0, ColorToken::BackgroundCard);
+        draw_list.fill_rounded_rect(bounds, 2.5, ColorToken::BackgroundCard);
+        let arrow_w = 20.0f32.min((bounds.width - 14.0).max(0.0));
+        let arrow_rect = RectF::new(
+            bounds.right() - arrow_w - 1.0,
+            bounds.y + 1.0,
+            arrow_w,
+            (bounds.height - 2.0).max(8.0),
+        );
+        if arrow_w > 6.0 {
+            draw_list.fill_rect(arrow_rect, ColorToken::ComboArrowBg);
+            let c = arrow_rect.center();
+            let tri = [
+                PointF::new(c.x - 3.5, c.y - 1.8),
+                PointF::new(c.x + 3.5, c.y - 1.8),
+                PointF::new(c.x, c.y + 2.5),
+            ];
+            draw_list.fill_polygon(&tri, ColorToken::ComboArrowFg);
+        }
         draw_list.stroke_rounded_rect(
             bounds,
-            6.0,
+            2.5,
             if self.focused || self.open { 1.5 } else { 1.0 },
             if self.focused || self.open {
                 ColorToken::AccentPrimary
             } else {
-                ColorToken::Border
+                ColorToken::ButtonBorder
             },
         );
         let text_rect = RectF::from_ltrb(
-            bounds.x + 8.0,
+            bounds.x + 7.0,
             bounds.y,
-            (bounds.right() - 24.0).max(bounds.x + 12.0),
+            (arrow_rect.x - 3.0).max(bounds.x + 10.0),
             bounds.bottom(),
         );
         draw_list.draw_text(
@@ -957,25 +1057,10 @@ impl Dropdown {
             ColorToken::TextPrimary,
         );
 
-        let cx = bounds.right() - 12.0;
-        let cy = bounds.y + bounds.height * 0.5;
-        let chev = [
-            PointF::new(cx - 4.0, cy - 2.0),
-            PointF::new(cx, cy + 2.5),
-            PointF::new(cx + 4.0, cy - 2.0),
-        ];
-        draw_list.draw_polyline(&chev, 1.5, ColorToken::TextSecondary);
-
-        if self.open && !self.options.is_empty() {
-            let item_h = 26.0;
-            let list_rect = RectF::new(
-                bounds.x,
-                bounds.bottom() + 2.0,
-                bounds.width,
-                (self.options.len() as f32) * item_h + 4.0,
-            );
-            draw_list.fill_rounded_rect(list_rect, 6.0, ColorToken::BackgroundCard);
-            draw_list.stroke_rounded_rect(list_rect, 6.0, 1.0, ColorToken::Border);
+        if let Some(list_rect) = self.option_list_rect(bounds) {
+            let item_h = self.item_height.max(16.0);
+            draw_list.fill_rounded_rect(list_rect, 4.0, ColorToken::DropdownSurface);
+            draw_list.stroke_rounded_rect(list_rect, 4.0, 1.0, ColorToken::DropdownBorder);
             for (idx, opt) in self.options.iter().enumerate() {
                 let row_rect = RectF::new(
                     list_rect.x + 2.0,
@@ -984,7 +1069,13 @@ impl Dropdown {
                     item_h,
                 );
                 if self.hovered_index == Some(idx) || self.selected_index == Some(idx) {
-                    draw_list.fill_rounded_rect(row_rect, 4.0, ColorToken::CaptionButtonHover);
+                    draw_list.fill_rounded_rect(row_rect, 3.0, ColorToken::DropdownItemHover);
+                    draw_list.stroke_rounded_rect(
+                        row_rect,
+                        3.0,
+                        1.0,
+                        ColorToken::DropdownItemHoverBorder,
+                    );
                 }
                 draw_list.draw_text(
                     row_rect.inset(8.0, 0.0),
@@ -992,11 +1083,366 @@ impl Dropdown {
                     TextDrawStyle::default()
                         .with_size(12.0)
                         .with_alignment(TextAlignment::Leading),
-                    ColorToken::TextPrimary,
+                    ColorToken::DropdownText,
                 );
             }
         }
     }
+}
+
+/// Scrollable multi-item checkbox list matching WinForms `CheckedListBox` (`19.0` DIP rows + scrollbar).
+#[derive(Debug, Clone)]
+pub struct CheckedListBox {
+    pub id: String,
+    pub items: Vec<(String, bool)>,
+    pub scroll_offset: usize,
+    pub visible_rows: usize,
+    pub hovered_index: Option<usize>,
+    pub focused: bool,
+    pub enabled: bool,
+}
+
+impl CheckedListBox {
+    pub fn new(id: impl Into<String>, items: Vec<(String, bool)>, visible_rows: usize) -> Self {
+        Self {
+            id: id.into(),
+            items,
+            scroll_offset: 0,
+            visible_rows: visible_rows.max(1),
+            hovered_index: None,
+            focused: false,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    pub const fn row_height(&self) -> f32 {
+        19.0
+    }
+
+    #[inline]
+    pub fn max_scroll(&self) -> usize {
+        self.items.len().saturating_sub(self.visible_rows.max(1))
+    }
+
+    pub fn scroll_by(&mut self, delta_rows: isize) -> bool {
+        let max_s = self.max_scroll();
+        let next = if delta_rows < 0 {
+            self.scroll_offset.saturating_sub(delta_rows.unsigned_abs())
+        } else {
+            self.scroll_offset
+                .saturating_add(delta_rows as usize)
+                .min(max_s)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_items(&mut self, items: Vec<(String, bool)>) {
+        self.items = items;
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll());
+        self.hovered_index = self.hovered_index.filter(|&i| i < self.items.len());
+    }
+
+    pub fn checked_labels(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|(_, checked)| *checked)
+            .map(|(label, _)| label.clone())
+            .collect()
+    }
+
+    pub fn hit_test_item(&self, bounds: RectF, x: f32, y: f32) -> Option<usize> {
+        if !self.enabled || !bounds.contains(x, y) {
+            return None;
+        }
+        let sb_left = bounds.right() - 15.0;
+        if x >= sb_left {
+            return None;
+        }
+        let rel_y = y - (bounds.y + 1.0);
+        if rel_y < 0.0 {
+            return None;
+        }
+        let vis_row = (rel_y / self.row_height()).floor() as usize;
+        if vis_row >= self.visible_rows {
+            return None;
+        }
+        let start = self.scroll_offset.min(self.max_scroll());
+        let idx = start + vis_row;
+        (idx < self.items.len()).then_some(idx)
+    }
+
+    /// Handles mouse hover over items, returning `true` when hover changed.
+    pub fn update_hover(&mut self, bounds: RectF, x: f32, y: f32) -> bool {
+        let next = self.hit_test_item(bounds, x, y);
+        if next != self.hovered_index {
+            self.hovered_index = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a left click inside the list box (toggles item or scrolls track), returning `true` if state changed.
+    pub fn handle_click(&mut self, bounds: RectF, x: f32, y: f32) -> bool {
+        if !self.enabled || !bounds.contains(x, y) {
+            return false;
+        }
+        let sb_left = bounds.right() - 15.0;
+        if x >= sb_left {
+            let max_s = self.max_scroll();
+            if max_s == 0 {
+                return false;
+            }
+            let track_top = bounds.y + 1.0;
+            let track_h = (bounds.height - 2.0).max(16.0);
+            let frac = self.scroll_offset.min(max_s) as f32 / max_s as f32;
+            let thumb_h = ((self.visible_rows as f32 / self.items.len() as f32) * track_h)
+                .clamp(16.0, track_h);
+            let thumb_y = track_top + frac * (track_h - thumb_h);
+            let thumb_mid = thumb_y + thumb_h * 0.5;
+            let page = self.visible_rows.max(1) as isize;
+            if y < thumb_mid {
+                return self.scroll_by(-page);
+            } else {
+                return self.scroll_by(page);
+            }
+        }
+        if let Some(idx) = self.hit_test_item(bounds, x, y) {
+            self.items[idx].1 = !self.items[idx].1;
+            return true;
+        }
+        false
+    }
+
+    pub fn build_draw_list(
+        &self,
+        bounds: RectF,
+        _palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+    ) {
+        if bounds.width < 24.0 || bounds.height < 18.0 {
+            return;
+        }
+        draw_list.fill_rect(bounds, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(
+            bounds,
+            1.0,
+            if self.focused {
+                ColorToken::AccentPrimary
+            } else {
+                ColorToken::ButtonBorder
+            },
+        );
+
+        let sb_w = 14.0f32.min((bounds.width * 0.25).max(8.0));
+        let sb_rect = RectF::new(
+            bounds.right() - sb_w - 1.0,
+            bounds.y + 1.0,
+            sb_w,
+            (bounds.height - 2.0).max(4.0),
+        );
+        let content_clip = RectF::from_ltrb(
+            bounds.x + 1.0,
+            bounds.y + 1.0,
+            (sb_rect.x - 1.0).max(bounds.x + 4.0),
+            bounds.bottom() - 1.0,
+        );
+
+        let start = self.scroll_offset.min(self.max_scroll());
+        let end = (start + self.visible_rows).min(self.items.len());
+        let row_h = self.row_height();
+
+        draw_list.push_clip(content_clip);
+        for (vis_idx, idx) in (start..end).enumerate() {
+            let (ref label, checked) = self.items[idx];
+            let row_rect = RectF::new(
+                content_clip.x,
+                content_clip.y + (vis_idx as f32) * row_h,
+                content_clip.width,
+                row_h,
+            );
+            if self.hovered_index == Some(idx) {
+                draw_list.fill_rect(row_rect, ColorToken::TabHoverFill);
+            }
+            let box_rect = RectF::new(row_rect.x + 5.0, row_rect.y + 3.0, 13.0, 13.0);
+            if checked {
+                draw_list.fill_rounded_rect(box_rect, 2.0, ColorToken::CheckboxCheckedFill);
+                let tick = [
+                    PointF::new(box_rect.x + 2.8, box_rect.y + 6.7),
+                    PointF::new(box_rect.x + 5.6, box_rect.y + 9.5),
+                    PointF::new(box_rect.x + 10.3, box_rect.y + 3.4),
+                ];
+                draw_list.draw_polyline(&tick, 1.7, ColorToken::CloseTextHot);
+            } else {
+                draw_list.fill_rounded_rect(box_rect, 2.0, ColorToken::CheckboxListUncheckedFill);
+                draw_list.stroke_rounded_rect(
+                    box_rect,
+                    2.0,
+                    1.0,
+                    ColorToken::CheckboxListUncheckedBorder,
+                );
+            }
+            let label_rect = RectF::from_ltrb(
+                box_rect.right() + 6.0,
+                row_rect.y,
+                (row_rect.right() - 4.0).max(box_rect.right() + 10.0),
+                row_rect.bottom(),
+            );
+            draw_list.draw_text(
+                label_rect,
+                label,
+                TextDrawStyle::default()
+                    .with_size(12.0)
+                    .with_alignment(TextAlignment::Leading),
+                ColorToken::TextPrimary,
+            );
+        }
+        draw_list.pop_clip();
+
+        // Vertical scrollbar channel & thumb
+        draw_list.fill_rect(sb_rect, ColorToken::TabStripCanvas);
+        draw_list.draw_line(
+            PointF::new(sb_rect.x, sb_rect.y),
+            PointF::new(sb_rect.x, sb_rect.bottom()),
+            1.0,
+            ColorToken::TabFrameBorder,
+        );
+        let max_s = self.max_scroll();
+        if max_s > 0 && sb_rect.height > 12.0 {
+            let frac = (start as f32) / (max_s as f32);
+            let thumb_h = ((self.visible_rows as f32 / self.items.len() as f32) * sb_rect.height)
+                .clamp(16.0, sb_rect.height - 4.0);
+            let travel = (sb_rect.height - thumb_h - 4.0).max(0.0);
+            let thumb_rect = RectF::new(
+                sb_rect.x + 3.0,
+                sb_rect.y + 2.0 + frac * travel,
+                (sb_rect.width - 6.0).max(4.0),
+                thumb_h,
+            );
+            draw_list.fill_rounded_rect(thumb_rect, 3.0, ColorToken::SectionDivider);
+        }
+    }
+}
+
+/// Draws a right-aligned `13.3` DIP section banner heading + `1px` `SectionDivider` underline.
+pub fn draw_section_banner(
+    draw_list: &mut DrawList,
+    rect: RectF,
+    title: &str,
+    _palette: &ThemePaletteRuntime,
+) {
+    if rect.width < 16.0 || rect.height < 14.0 {
+        return;
+    }
+    let line_y = (rect.y + 21.5).min(rect.bottom() - 0.5);
+    let text_rect = RectF::new(
+        rect.x,
+        rect.y,
+        rect.width,
+        (line_y - rect.y - 2.0).max(16.0),
+    );
+    draw_list.draw_text(
+        text_rect,
+        title,
+        TextDrawStyle::default()
+            .with_size(13.3)
+            .with_weight(700)
+            .with_alignment(TextAlignment::Trailing),
+        ColorToken::TextPrimary,
+    );
+    draw_list.draw_line(
+        PointF::new(rect.x, line_y),
+        PointF::new(rect.right(), line_y),
+        1.0,
+        ColorToken::SectionDivider,
+    );
+}
+
+/// Draws a WinForms-style notched `GroupBox` perimeter with the title seated along the top gap.
+pub fn draw_group_box(
+    draw_list: &mut DrawList,
+    rect: RectF,
+    title: &str,
+    _palette: &ThemePaletteRuntime,
+) {
+    if rect.width < 24.0 || rect.height < 18.0 {
+        return;
+    }
+    let border_y = rect.y + 7.5;
+    let text_x = rect.x + 10.0;
+    let title_w = approx_segoe_ui_text_width(title, 12.0, false);
+    let gap_start = (rect.x + 7.0).min(rect.right() - 4.0);
+    let gap_end = (text_x + title_w + 5.0)
+        .min(rect.right() - 6.0)
+        .max(gap_start);
+
+    draw_list.draw_line(
+        PointF::new(rect.x, border_y),
+        PointF::new(gap_start, border_y),
+        1.0,
+        ColorToken::SectionDivider,
+    );
+    if gap_end < rect.right() {
+        draw_list.draw_line(
+            PointF::new(gap_end, border_y),
+            PointF::new(rect.right(), border_y),
+            1.0,
+            ColorToken::SectionDivider,
+        );
+    }
+    draw_list.draw_line(
+        PointF::new(rect.x + 0.5, border_y),
+        PointF::new(rect.x + 0.5, rect.bottom()),
+        1.0,
+        ColorToken::SectionDivider,
+    );
+    draw_list.draw_line(
+        PointF::new(rect.right() - 0.5, border_y),
+        PointF::new(rect.right() - 0.5, rect.bottom()),
+        1.0,
+        ColorToken::SectionDivider,
+    );
+    draw_list.draw_line(
+        PointF::new(rect.x, rect.bottom() - 0.5),
+        PointF::new(rect.right(), rect.bottom() - 0.5),
+        1.0,
+        ColorToken::SectionDivider,
+    );
+
+    if !title.is_empty() && gap_end > text_x {
+        draw_list.draw_text(
+            RectF::new(text_x, rect.y, (gap_end - text_x).max(16.0), 15.0),
+            title,
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_weight(400)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+    }
+}
+
+/// Lightweight glyph-width heuristic matching WinForms `Segoe UI` metrics for notched GroupBox gaps.
+pub(crate) fn approx_segoe_ui_text_width(text: &str, font_size_dip: f32, bold: bool) -> f32 {
+    let factor = font_size_dip / 12.0 * if bold { 1.07 } else { 1.0 };
+    let base: f32 = text
+        .chars()
+        .map(|c| match c {
+            ' ' | 'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '|' | '\'' | '!' => 3.5,
+            'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '/' | '-' => 4.6,
+            'w' | 'W' | 'm' | 'M' | '@' => 9.2,
+            c if c.is_ascii_uppercase() => 7.4,
+            c if c.is_ascii_digit() || c.is_ascii_lowercase() => 6.1,
+            _ => 8.5,
+        })
+        .sum();
+    base * factor
 }
 
 #[derive(Debug, Clone)]
@@ -1093,11 +1539,12 @@ impl Slider {
     }
 }
 
-/// Modal dialog frame laid out via `taffy` (header, body content area, footer action row).
+/// Modal dialog frame laid out via `taffy` (header with logo + `[×]`, body content area, footer action row).
 #[derive(Debug)]
 pub struct ModalDialogFrame {
     pub title: String,
     pub buttons: Vec<Button>,
+    pub preferred_size: Option<(f32, f32)>,
 }
 
 impl ModalDialogFrame {
@@ -1105,7 +1552,24 @@ impl ModalDialogFrame {
         Self {
             title: title.into(),
             buttons,
+            preferred_size: None,
         }
+    }
+
+    pub fn with_preferred_size(mut self, width: f32, height: f32) -> Self {
+        self.preferred_size = Some((width.max(320.0), height.max(200.0)));
+        self
+    }
+
+    /// Returns the bounds of the header close `[×]` button for a computed `header_rect`.
+    pub fn close_button_rect(header_rect: RectF) -> RectF {
+        let size = (header_rect.height - 8.0).clamp(18.0, 28.0);
+        RectF::new(
+            (header_rect.right() - size - 8.0).max(header_rect.x),
+            header_rect.y + (header_rect.height - size) * 0.5,
+            size,
+            size,
+        )
     }
 
     /// Computes exact `(header_rect, content_rect, footer_rect, button_rects)` via `taffy`.
@@ -1118,7 +1582,7 @@ impl ModalDialogFrame {
         let header = engine.new_leaf(Style {
             size: taffy::Size {
                 width: Dimension::Percent(1.0),
-                height: Dimension::Length(40.0),
+                height: Dimension::Length(36.0),
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -1129,10 +1593,10 @@ impl ModalDialogFrame {
         })?;
 
         let mut btn_nodes = Vec::with_capacity(self.buttons.len());
-        for _ in &self.buttons {
+        for btn in &self.buttons {
             btn_nodes.push(engine.new_leaf(Style {
                 size: taffy::Size {
-                    width: Dimension::Length(110.0),
+                    width: Dimension::Length(btn.width.unwrap_or(110.0)),
                     height: Dimension::Length(32.0),
                 },
                 flex_shrink: 0.0,
@@ -1151,13 +1615,13 @@ impl ModalDialogFrame {
                 },
                 padding: taffy::Rect {
                     left: LengthPercentage::Length(14.0),
-                    right: LengthPercentage::Length(14.0),
+                    right: LengthPercentage::Length(16.0),
                     top: LengthPercentage::Length(6.0),
-                    bottom: LengthPercentage::Length(10.0),
+                    bottom: LengthPercentage::Length(8.0),
                 },
                 size: taffy::Size {
                     width: Dimension::Percent(1.0),
-                    height: Dimension::Length(48.0),
+                    height: Dimension::Length(46.0),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
@@ -1206,17 +1670,55 @@ impl ModalDialogFrame {
         let (header_rect, content_rect, footer_rect, btn_rects) =
             self.layout_rects(bounds, palette.scale_factor())?;
 
-        draw_list.fill_rounded_rect(bounds, 10.0, ColorToken::BackgroundMain);
-        draw_list.stroke_rounded_rect(bounds, 10.0, 1.0, ColorToken::Border);
+        draw_list.fill_rounded_rect(bounds, 8.0, ColorToken::BackgroundMain);
+        draw_list.fill_rect(
+            RectF::new(
+                bounds.x + 1.0,
+                header_rect.y + 1.0,
+                (bounds.width - 2.0).max(4.0),
+                (header_rect.height - 1.0).max(4.0),
+            ),
+            ColorToken::TitleBarBackground,
+        );
+
+        let logo_rect = RectF::new(
+            header_rect.x + 12.0,
+            header_rect.y + (header_rect.height - 16.0) * 0.5,
+            16.0,
+            16.0,
+        );
+        draw_list.draw_app_logo(logo_rect);
+
+        let close_rect = Self::close_button_rect(header_rect);
         draw_list.draw_text(
-            header_rect.inset(14.0, 0.0),
+            RectF::from_ltrb(
+                logo_rect.right() + 6.0,
+                header_rect.y,
+                (close_rect.x - 6.0).max(logo_rect.right() + 12.0),
+                header_rect.bottom(),
+            ),
             &self.title,
             TextDrawStyle::default()
-                .with_size(14.0)
-                .with_weight(700)
+                .with_size(12.5)
+                .with_weight(600)
                 .with_alignment(TextAlignment::Leading),
-            ColorToken::TextPrimary,
+            ColorToken::TitleBarText,
         );
+
+        let cc = close_rect.center();
+        draw_list.draw_line(
+            PointF::new(cc.x - 4.5, cc.y - 4.5),
+            PointF::new(cc.x + 4.5, cc.y + 4.5),
+            1.35,
+            ColorToken::TitleBarMuted,
+        );
+        draw_list.draw_line(
+            PointF::new(cc.x + 4.5, cc.y - 4.5),
+            PointF::new(cc.x - 4.5, cc.y + 4.5),
+            1.35,
+            ColorToken::TitleBarMuted,
+        );
+
         draw_list.draw_line(
             PointF::new(bounds.x, header_rect.bottom()),
             PointF::new(bounds.right(), header_rect.bottom()),
@@ -1229,6 +1731,7 @@ impl ModalDialogFrame {
             1.0,
             ColorToken::Border,
         );
+        draw_list.stroke_rounded_rect(bounds, 8.0, 1.0, ColorToken::Border);
 
         for (btn, rect) in self.buttons.iter().zip(btn_rects) {
             btn.build_draw_list(rect, palette, draw_list);

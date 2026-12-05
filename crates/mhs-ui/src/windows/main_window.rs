@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -6,11 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use mhs_app::{DownloadRowView, EngineCommand, UiSnapshot, UpdateCheckResult};
+use mhs_app::{
+    AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry, DownloadRowView, EngineCommand,
+    UiSnapshot, UpdateCheckResult,
+};
 use mhs_core::error::MhsResult;
-use mhs_core::format::format_speed;
+use mhs_core::format::{
+    SPEED_UNIT_BITS_PER_SEC, format_bytes, format_speed_with_suffix, normalize_speed_unit,
+};
 use mhs_core::models::{AppConfig, DownloadStatus};
+use mhs_core::path_safety::is_unc_or_device_path;
 use mhs_core::ssrf::validate_external_uri;
+use mhs_storage::ThemeRegistry;
+use mhs_win32::fs_ops::check_disk_preflight;
 use taffy::{Dimension, FlexDirection, NodeId, Style};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -38,9 +47,7 @@ use super::tray::{
     apply_tray_tooltip_unlocked, ensure_tray_added_unlocked, show_tray_balloon_unlocked,
     show_tray_context_menu_unlocked,
 };
-use super::{
-    DialogId, ModalInteractionOutcome, UiRouter, WM_APP_SNAPSHOT, WM_APP_TRAY, format_bytes_compact,
-};
+use super::{DialogId, ModalInteractionOutcome, UiRouter, WM_APP_SNAPSHOT, WM_APP_TRAY};
 use crate::chrome_window::{
     ChromeAction, ChromeWindow, ChromeWindowConfig, DEFAULT_CAPTION_HEIGHT_DIP, RectPx,
 };
@@ -48,10 +55,13 @@ use crate::d2d_device::{
     BrushCache, D2dDeviceManager, DEFAULT_DPI, HwndRenderTarget, sanitize_dpi,
 };
 use crate::font_cache::{FontCache, TextAlignment};
-use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
+use crate::theme_runtime::{
+    ColorToken, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemePaletteRuntime,
+};
+use crate::widgets::sidebar::format_sidebar_speed_cap;
 use crate::widgets::{
-    Button, ButtonVariant, ClipboardBackend, DrawList, DroppedTarget, GridDropTarget,
-    GridHitTarget, GridKeyModifiers, GridNavKey, PointF, RectF, RibbonActionId, RibbonBar,
+    ClipboardBackend, DrawList, DroppedTarget, GridColumnId, GridDropTarget, GridHitTarget,
+    GridKeyModifiers, GridNavKey, PointF, RectF, RibbonActionId, RibbonBar, RibbonDropdownAction,
     RibbonHit, SidebarHit, SpeedUnit, TaffyLayoutEngine, TextDrawStyle, TextInput, TextInputKey,
     ThemeColor, TransfersSidebar, VirtualGrid, Win32Clipboard, render_draw_list,
 };
@@ -62,6 +72,14 @@ const REPAINT_INTERVAL_MS: u32 = 16;
 const COMPLETION_COALESCE_TIMER_ID: usize = 2;
 const GLOBAL_HOTKEY_ID: i32 = 0x5310;
 
+const MENU_BAR_HEIGHT_DIP: f32 = 24.0;
+const WORKSPACE_HEADER_HEIGHT_DIP: f32 = 42.0;
+const SIDEBAR_WIDTH_DIP: f32 = 224.0;
+const FOOTER_HEIGHT_DIP: f32 = 38.0;
+const POPUP_ROW_HEIGHT_DIP: f32 = 26.0;
+const POPUP_SEP_HEIGHT_DIP: f32 = 9.0;
+const DEFAULT_UPDATE_REPO_SLUG: &str = "MehediHasanShihab/MHS-Download-Manager";
+
 /// Directive returned by [`MainWindowController`] indicating whether the 60 Hz active repaint timer
 /// must start, stop immediately (zero idle wakeups), or stay unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +87,187 @@ pub enum RepaintTimerDirective {
     Start60Hz,
     Stop,
     Unchanged,
+}
+
+/// Top menu-strip categories matching v1.2.4 `ShihabMainIdmWindow.BuildShihabTopMenuStrip`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum MenuBarId {
+    Tasks = 0,
+    File = 1,
+    Downloads = 2,
+    View = 3,
+    Help = 4,
+    Registration = 5,
+}
+
+impl MenuBarId {
+    pub const ALL: [Self; 6] = [
+        Self::Tasks,
+        Self::File,
+        Self::Downloads,
+        Self::View,
+        Self::Help,
+        Self::Registration,
+    ];
+
+    #[inline]
+    pub const fn mnemonic_label(self) -> &'static str {
+        match self {
+            Self::Tasks => "&Tasks",
+            Self::File => "&File",
+            Self::Downloads => "&Downloads",
+            Self::View => "&View",
+            Self::Help => "&Help",
+            Self::Registration => "&Registration",
+        }
+    }
+
+    #[inline]
+    pub const fn plain_label(self) -> &'static str {
+        match self {
+            Self::Tasks => "Tasks",
+            Self::File => "File",
+            Self::Downloads => "Downloads",
+            Self::View => "View",
+            Self::Help => "Help",
+            Self::Registration => "Registration",
+        }
+    }
+}
+
+/// Workspace header pill identifiers matching `RepositionShihabHeaderControls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspacePillId {
+    Torrent,
+    MediaYt,
+    Rss,
+    Folder,
+    RemoteQr,
+    Update,
+    OverflowMenu,
+}
+
+impl WorkspacePillId {
+    #[inline]
+    pub const fn width_dip(self) -> f32 {
+        match self {
+            Self::Torrent => 62.0,
+            Self::MediaYt => 78.0,
+            Self::Rss => 48.0,
+            Self::Folder => 60.0,
+            Self::RemoteQr => 80.0,
+            Self::Update => 96.0,
+            Self::OverflowMenu => 34.0,
+        }
+    }
+
+    #[inline]
+    pub const fn base_label(self) -> &'static str {
+        match self {
+            Self::Torrent => "Torrent",
+            Self::MediaYt => "Media / YT",
+            Self::Rss => "RSS",
+            Self::Folder => "Folder",
+            Self::RemoteQr => "Remote QR",
+            Self::Update => "Update!",
+            Self::OverflowMenu => "\u{2261}",
+        }
+    }
+}
+
+/// Shell-launch action deferred outside the UI borrow lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellActionRequest {
+    OpenPath(PathBuf),
+    OpenWith(PathBuf),
+    OpenFolder(PathBuf),
+    OpenExternalUrl(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MenuAction {
+    OpenDialog(DialogId),
+    OpenAddUrlEmpty,
+    AddBatchFromClipboard,
+    OpenTorrent,
+    OpenImportExport,
+    ToggleDropTarget,
+    ExitApp,
+    StopSelected,
+    ResumeSelected,
+    OpenProgressSelected,
+    OpenCompletedFile {
+        open_with: bool,
+    },
+    OpenFolderSelectedOrDefault,
+    RefreshAddressSelected,
+    RedownloadSelected,
+    ForceRecheckTorrent,
+    MoveToQueue(String),
+    RemoveSelected {
+        prompt: bool,
+        delete_from_disk: bool,
+    },
+    OpenPropertiesSelected,
+    PauseAllDownloads,
+    DeleteAllCompleted,
+    FocusSearch,
+    StartQueue(String),
+    StopQueue(String),
+    StopAllQueues,
+    SetSpeedLimiterEnabled(bool),
+    ToggleCompletionExitApp,
+    ToggleCompletionHangUp,
+    ToggleCompletionShutdown,
+    ToggleSidebar,
+    ToggleRibbonVisible,
+    SetRibbonCompact(bool),
+    SortBy(GridColumnId),
+    SelectTheme(String),
+    ToggleDarkLightTheme,
+    SelectUiScale(i32),
+    MinimizeToBackgroundTray,
+    OpenExtensionFolder,
+    OpenGitHubSuffix(&'static str),
+}
+
+#[derive(Debug, Clone)]
+enum PopupEntry {
+    Action {
+        label: String,
+        shortcut: Option<&'static str>,
+        checked: bool,
+        enabled: bool,
+        action: MenuAction,
+    },
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<PopupEntry>,
+    },
+    Separator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupOrigin {
+    MenuBar(MenuBarId),
+    OverflowButton,
+    RowContextMenu,
+}
+
+#[derive(Debug, Clone)]
+struct FloatingPopup {
+    origin: PopupOrigin,
+    anchor: PointF,
+    entries: Vec<PopupEntry>,
+    hovered_idx: Option<usize>,
+    open_sub_idx: Option<usize>,
+    sub_hovered_idx: Option<usize>,
+    main_rect: RectF,
+    sub_rect: Option<RectF>,
+    item_rects: Vec<Option<RectF>>,
+    sub_item_rects: Vec<Option<RectF>>,
 }
 
 /// Coalesces back-to-back file completions inside a 600 ms quiet window into one summary popup.
@@ -113,29 +312,50 @@ impl CompletionCoalescer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainWindowToolbarHit {
-    SpeedUnitToggle,
-    BatchBtn,
-    GrabberBtn,
-    DiagnosticsBtn,
+enum MainWindowHoverTarget {
+    MenuBar(MenuBarId),
+    HeaderPill(WorkspacePillId),
+    SearchClear,
+    FooterSpeedPill,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainWindowPressTarget {
+    HeaderPill(WorkspacePillId),
+}
+
+#[derive(Debug, Clone, Default)]
 struct MainLayoutRects {
+    menubar: RectF,
+    menubar_items: [RectF; 6],
     ribbon: RectF,
-    toolbar: RectF,
-    search_box: RectF,
-    unit_btn: RectF,
-    batch_btn: RectF,
-    grabber_btn: RectF,
-    diag_btn: RectF,
     sidebar: RectF,
+    workspace_header: RectF,
+    header_pills: Vec<(WorkspacePillId, RectF)>,
+    search_box: RectF,
+    search_clear_btn: RectF,
     grid: RectF,
-    status: RectF,
+    footer: RectF,
+    footer_speed_pill: RectF,
 }
 
-/// Pure testable state controller for the main desktop window (layout, filtering, zero-idle-timer policy,
-/// 600 ms completion popup coalescing, tray/drop-target sync, clipboard capture, and dialog routing).
+#[derive(Debug, Clone, Copy)]
+struct MainLayoutNodes {
+    root: NodeId,
+    menubar: NodeId,
+    ribbon: NodeId,
+    body: NodeId,
+    sidebar: NodeId,
+    right_workspace: NodeId,
+    workspace_header: NodeId,
+    grid: NodeId,
+    footer: NodeId,
+}
+
+/// Pure testable state controller for the main desktop window (v1.2.4 menu strip, 11-button ribbon,
+/// 224 DIP sidebar + Local Storage card, 42 DIP workspace header bar + pills + search clear,
+/// O(visible) virtual grid + context menu, 38 DIP 4-pill footer, zero-idle-timer policy, and
+/// 600 ms completion coalescing).
 #[derive(Debug)]
 pub struct MainWindowController {
     pub ribbon: RibbonBar,
@@ -156,6 +376,11 @@ pub struct MainWindowController {
     pub update_available: bool,
     pub latest_version: Option<String>,
     pub total_count: usize,
+    pub total_known_bytes: i64,
+    pub total_downloaded_bytes: i64,
+    pub speed_limit_enabled: bool,
+    pub speed_limit_kbps: i32,
+    pub sidebar_visible: bool,
     pub filtered_rows: Vec<DownloadRowView>,
     pub last_clipboard_text: String,
     pub status_message: String,
@@ -163,22 +388,27 @@ pub struct MainWindowController {
     pub pending_commands: Vec<EngineCommand>,
     pub last_shell_open_request: Option<PathBuf>,
     pending_shell_open: Option<PathBuf>,
+    pending_shell_action: Option<ShellActionRequest>,
+    pending_clipboard_set: Option<String>,
+    pending_toggle_drop_target: Option<bool>,
+    pending_minimize_to_tray: bool,
+    pending_exit: bool,
     downloads_root: PathBuf,
+    base_dir: Option<PathBuf>,
+    cached_all_items: Vec<DownloadRowView>,
+    cached_cfg: AppConfig,
+    last_cfg_show_sidebar: bool,
+    last_cfg_speed_unit: String,
+    last_snapshot_any_running: bool,
+    last_drive_poll: Option<Instant>,
+    available_themes: Vec<String>,
     layout_engine: TaffyLayoutEngine,
     layout_nodes: Option<MainLayoutNodes>,
-    last_layout_bounds: Option<(RectF, u32)>,
+    last_layout_bounds: Option<(RectF, u32, bool, f32)>,
     rects: MainLayoutRects,
-    hovered_toolbar: Option<MainWindowToolbarHit>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct MainLayoutNodes {
-    root: NodeId,
-    ribbon: NodeId,
-    toolbar: NodeId,
-    sidebar: NodeId,
-    grid: NodeId,
-    status: NodeId,
+    hovered_target: Option<MainWindowHoverTarget>,
+    pressed_target: Option<MainWindowPressTarget>,
+    floating_popup: Option<FloatingPopup>,
 }
 
 impl MainWindowController {
@@ -186,7 +416,7 @@ impl MainWindowController {
         let speed_unit = parse_speed_unit(&cfg.default_speed_unit);
         let mut grid = VirtualGrid::new();
         grid.set_speed_unit(speed_unit);
-        let search_input = TextInput::new("main_search").with_placeholder("Filter downloads...");
+        let search_input = TextInput::new("main_search").with_placeholder("Filter transfers...");
         let downloads_root = default_downloads_root(cfg);
         let mut drop_target_state = DropTargetState::new(
             cfg.drop_target_x,
@@ -194,9 +424,16 @@ impl MainWindowController {
             RectPx::new(0, 0, 1920, 1040),
         );
         drop_target_state.visible = cfg.show_floating_drop_target;
+        let available_themes = ThemeRegistry::new(None).list_available_theme_names();
+
+        let mut ribbon = RibbonBar::new();
+        ribbon.set_enabled(RibbonActionId::Resume, false);
+        ribbon.set_enabled(RibbonActionId::Stop, false);
+        ribbon.set_enabled(RibbonActionId::StopAll, false);
+        ribbon.set_enabled(RibbonActionId::Delete, false);
 
         Self {
-            ribbon: RibbonBar::new(),
+            ribbon,
             sidebar: TransfersSidebar::new(),
             grid,
             router: UiRouter::new(),
@@ -214,6 +451,11 @@ impl MainWindowController {
             update_available: false,
             latest_version: None,
             total_count: 0,
+            total_known_bytes: 0,
+            total_downloaded_bytes: 0,
+            speed_limit_enabled: cfg.global_speed_limiter_enabled,
+            speed_limit_kbps: cfg.global_speed_limit_kb,
+            sidebar_visible: cfg.show_categories_panel,
             filtered_rows: Vec::new(),
             last_clipboard_text: String::new(),
             status_message: "Ready".to_string(),
@@ -221,12 +463,27 @@ impl MainWindowController {
             pending_commands: Vec::new(),
             last_shell_open_request: None,
             pending_shell_open: None,
+            pending_shell_action: None,
+            pending_clipboard_set: None,
+            pending_toggle_drop_target: None,
+            pending_minimize_to_tray: false,
+            pending_exit: false,
             downloads_root,
+            base_dir: None,
+            cached_all_items: Vec::new(),
+            cached_cfg: cfg.clone(),
+            last_cfg_show_sidebar: cfg.show_categories_panel,
+            last_cfg_speed_unit: cfg.default_speed_unit.clone(),
+            last_snapshot_any_running: false,
+            last_drive_poll: None,
+            available_themes,
             layout_engine: TaffyLayoutEngine::with_capacity(16),
             layout_nodes: None,
             last_layout_bounds: None,
             rects: MainLayoutRects::default(),
-            hovered_toolbar: None,
+            hovered_target: None,
+            pressed_target: None,
+            floating_popup: None,
         }
     }
 
@@ -237,6 +494,9 @@ impl MainWindowController {
 
     pub fn set_paths(&mut self, downloads_root: PathBuf, base_dir: Option<PathBuf>) {
         self.downloads_root = downloads_root.clone();
+        self.base_dir = base_dir.clone();
+        self.available_themes =
+            ThemeRegistry::new(base_dir.as_deref()).list_available_theme_names();
         self.router.set_paths(downloads_root, base_dir);
     }
 
@@ -244,8 +504,88 @@ impl MainWindowController {
         self.pending_shell_open.take()
     }
 
+    pub fn take_pending_shell_action(&mut self) -> Option<ShellActionRequest> {
+        self.pending_shell_action.take()
+    }
+
+    pub fn take_pending_clipboard_text(&mut self) -> Option<String> {
+        self.pending_clipboard_set.take()
+    }
+
+    pub fn take_pending_toggle_drop_target(&mut self) -> Option<bool> {
+        self.pending_toggle_drop_target.take()
+    }
+
+    pub fn take_pending_minimize_to_tray(&mut self) -> bool {
+        std::mem::take(&mut self.pending_minimize_to_tray)
+    }
+
+    pub fn take_pending_exit(&mut self) -> bool {
+        std::mem::take(&mut self.pending_exit)
+    }
+
+    #[inline]
+    pub fn is_menu_or_popup_open(&self) -> bool {
+        self.floating_popup.is_some() || self.ribbon.is_queues_dropdown_open()
+    }
+
+    #[inline]
+    pub fn has_open_floating_popup(&self) -> bool {
+        self.floating_popup.is_some()
+    }
+
+    #[inline]
+    pub fn is_sidebar_visible(&self) -> bool {
+        self.sidebar_visible
+    }
+
+    pub fn header_pill_rect(&self, pill: WorkspacePillId) -> Option<RectF> {
+        self.rects
+            .header_pills
+            .iter()
+            .find(|(id, _)| *id == pill)
+            .map(|(_, r)| *r)
+    }
+
+    pub fn menubar_item_rect(&self, id: MenuBarId) -> RectF {
+        self.rects.menubar_items[id as usize]
+    }
+
+    pub fn search_box_rect(&self) -> RectF {
+        self.rects.search_box
+    }
+
+    pub fn search_clear_rect(&self) -> RectF {
+        self.rects.search_clear_btn
+    }
+
+    pub fn grid_rect(&self) -> RectF {
+        self.rects.grid
+    }
+
+    pub fn footer_rect(&self) -> RectF {
+        self.rects.footer
+    }
+
     fn apply_modal_outcome(&mut self, out: ModalInteractionOutcome) -> bool {
         if !out.commands.is_empty() {
+            for cmd in &out.commands {
+                if let EngineCommand::UpdateConfig(updated) = cmd {
+                    self.cached_cfg = (**updated).clone();
+                    if updated.show_categories_panel != self.last_cfg_show_sidebar {
+                        self.last_cfg_show_sidebar = updated.show_categories_panel;
+                        self.sidebar_visible = updated.show_categories_panel;
+                        self.last_layout_bounds = None;
+                    }
+                    if normalize_speed_unit(&updated.default_speed_unit)
+                        != normalize_speed_unit(&self.last_cfg_speed_unit)
+                    {
+                        self.last_cfg_speed_unit = updated.default_speed_unit.clone();
+                        self.speed_unit = parse_speed_unit(&updated.default_speed_unit);
+                        self.grid.set_speed_unit(self.speed_unit);
+                    }
+                }
+            }
             self.pending_commands.extend(out.commands);
         }
         if let Some(req) = out.open_file_request.or(out.open_folder_request) {
@@ -285,11 +625,44 @@ impl MainWindowController {
         self.update_timer_state()
     }
 
+    fn refresh_disk_stats_if_due(&mut self, active: bool) {
+        let now = Instant::now();
+        let interval = Duration::from_secs(if active { 5 } else { 60 });
+        if self
+            .last_drive_poll
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return;
+        }
+        self.last_drive_poll = Some(now);
+        if let Ok(info) = check_disk_preflight(&self.downloads_root, 0)
+            && info.total_bytes > 0
+        {
+            let used = info.total_bytes.saturating_sub(info.free_bytes);
+            self.sidebar
+                .update_storage_totals(used, info.total_bytes, info.free_bytes);
+        }
+    }
+
     pub fn sync_from_snapshot(
         &mut self,
         snapshot: &UiSnapshot,
         cfg: &AppConfig,
     ) -> RepaintTimerDirective {
+        self.cached_cfg = cfg.clone();
+        if cfg.show_categories_panel != self.last_cfg_show_sidebar {
+            self.last_cfg_show_sidebar = cfg.show_categories_panel;
+            self.sidebar_visible = cfg.show_categories_panel;
+            self.last_layout_bounds = None;
+        }
+        if normalize_speed_unit(&cfg.default_speed_unit)
+            != normalize_speed_unit(&self.last_cfg_speed_unit)
+        {
+            self.last_cfg_speed_unit = cfg.default_speed_unit.clone();
+            self.speed_unit = parse_speed_unit(&cfg.default_speed_unit);
+            self.grid.set_speed_unit(self.speed_unit);
+        }
+
         self.active_count = snapshot.active_count;
         self.global_speed_bps = snapshot.global_speed_bps;
         self.active_socket_count = snapshot.active_socket_count;
@@ -297,19 +670,45 @@ impl MainWindowController {
         self.update_available = snapshot.update_status.update_available;
         self.latest_version = snapshot.update_status.latest_version.clone();
         self.total_count = snapshot.total_count;
+        self.speed_limit_enabled = snapshot.speed_limit_enabled;
+        self.speed_limit_kbps = snapshot.speed_limit_kbps;
+
+        let mut known_total = 0i64;
+        let mut known_downloaded = 0i64;
+        for row in &snapshot.items {
+            let row_tot = if row.total_bytes > 0 {
+                row.total_bytes
+            } else {
+                row.downloaded_bytes.max(0)
+            };
+            let row_down = if row.status == DownloadStatus::Completed {
+                row_tot
+            } else {
+                row.downloaded_bytes.max(0)
+            };
+            known_total = known_total.saturating_add(row_tot);
+            known_downloaded = known_downloaded.saturating_add(row_down);
+        }
+        self.total_known_bytes = known_total;
+        self.total_downloaded_bytes = known_downloaded;
 
         self.ribbon.set_queues(&snapshot.queues);
-        self.sidebar.update_from_snapshot(snapshot);
-        self.rebuild_filtered_rows(&snapshot.items);
+        let use_bits = self.speed_unit == SpeedUnit::MegaBitsPerSec;
+        self.sidebar
+            .update_from_snapshot_with_unit(snapshot, use_bits);
 
-        self.ribbon
-            .set_enabled(RibbonActionId::Pause, snapshot.active_count > 0);
-        self.ribbon
-            .set_enabled(RibbonActionId::StopAll, snapshot.active_count > 0);
-        self.ribbon
-            .set_enabled(RibbonActionId::Resume, snapshot.total_count > 0);
-        self.ribbon
-            .set_enabled(RibbonActionId::Remove, !self.filtered_rows.is_empty());
+        let any_queue_running = snapshot.queues.iter().any(|q| q.is_running);
+        self.last_snapshot_any_running = snapshot.active_count > 0 || any_queue_running;
+
+        if self.cached_all_items != snapshot.items {
+            self.cached_all_items = snapshot.items.clone();
+        }
+        self.rebuild_filtered_rows_from_cache();
+        self.update_ribbon_action_states();
+
+        if self.visible && !self.minimized {
+            self.refresh_disk_stats_if_due(snapshot.active_count > 0);
+        }
 
         self.tray_state
             .update_from_snapshot(snapshot, self.speed_unit);
@@ -320,11 +719,44 @@ impl MainWindowController {
         self.update_timer_state()
     }
 
-    fn rebuild_filtered_rows(&mut self, all_items: &[DownloadRowView]) {
+    fn update_ribbon_action_states(&mut self) {
+        let (_, can_resume, can_stop, has_sel, _) = self.selection_capabilities();
+        self.ribbon.set_enabled(RibbonActionId::AddUrl, true);
+        self.ribbon.set_enabled(RibbonActionId::Resume, can_resume);
+        self.ribbon.set_enabled(RibbonActionId::Stop, can_stop);
+        self.ribbon
+            .set_enabled(RibbonActionId::StopAll, self.last_snapshot_any_running);
+        self.ribbon.set_enabled(RibbonActionId::Delete, has_sel);
+        self.ribbon
+            .set_enabled(RibbonActionId::DeleteCompleted, true);
+    }
+
+    fn selection_capabilities(&self) -> (bool, bool, bool, bool, bool) {
+        let selected = self.selected_rows();
+        let has_sel = !selected.is_empty();
+        let mut can_resume = false;
+        let mut can_stop = false;
+        let mut can_open_completed = false;
+        for row in &selected {
+            let active = is_row_active(row);
+            if active {
+                can_stop = true;
+            } else if row.status != DownloadStatus::Completed {
+                can_resume = true;
+            }
+            if row.status == DownloadStatus::Completed {
+                can_open_completed = true;
+            }
+        }
+        let is_torrent = selected.first().is_some_and(|r| r.is_torrent);
+        (has_sel, can_resume, can_stop, has_sel, is_torrent).into_sel_tuple(can_open_completed)
+    }
+
+    fn rebuild_filtered_rows_from_cache(&mut self) {
         let active_filter = self.sidebar.active_filter();
         let needle = self.search_input.text().trim().to_ascii_lowercase();
         self.filtered_rows.clear();
-        for row in all_items {
+        for row in &self.cached_all_items {
             if !active_filter.matches_row(row) {
                 continue;
             }
@@ -376,6 +808,11 @@ impl MainWindowController {
     pub fn toggle_speed_unit(&mut self) -> SpeedUnit {
         self.speed_unit = self.speed_unit.toggled();
         self.grid.set_speed_unit(self.speed_unit);
+        self.sidebar.update_storage_totals(
+            self.sidebar.storage_card().used_bytes,
+            self.sidebar.storage_card().total_bytes,
+            self.sidebar.storage_card().free_bytes,
+        );
         self.speed_unit
     }
 
@@ -447,7 +884,7 @@ impl MainWindowController {
             return;
         }
         if let Some(ep) = ef2_path {
-            self.router.open(DialogId::ImportExport, cfg, None);
+            self.router.open_import_export(&self.cached_all_items);
             self.status_message = format!("Opened batch import: {}", ep.display());
             return;
         }
@@ -458,7 +895,7 @@ impl MainWindowController {
         } else if urls.len() > 1 {
             let links = urls
                 .into_iter()
-                .map(|url| mhs_app::BatchLinkEntry {
+                .map(|url| BatchLinkEntry {
                     url,
                     text: String::new(),
                     file_type: String::new(),
@@ -466,7 +903,7 @@ impl MainWindowController {
                 })
                 .collect();
             self.pending_commands
-                .push(EngineCommand::add_batch(mhs_app::BatchCaptureRequest {
+                .push(EngineCommand::add_batch(BatchCaptureRequest {
                     links,
                     start_immediately: true,
                     ..Default::default()
@@ -476,27 +913,39 @@ impl MainWindowController {
     }
 
     pub fn handle_ribbon_hit(&mut self, hit: RibbonHit, cfg: &AppConfig) {
+        self.floating_popup = None;
         match hit {
-            RibbonHit::SplitDropdown(RibbonActionId::Queues) => {
-                self.ribbon.toggle_queues_dropdown();
+            RibbonHit::SplitDropdown(action) if action.has_split_dropdown() => {
+                self.ribbon.toggle_dropdown(action);
             }
             RibbonHit::DropdownItem(idx) => {
-                if let Some(item) = self.ribbon.queue_items().get(idx).cloned() {
-                    if item.is_running {
-                        self.pending_commands.push(EngineCommand::StopQueue {
-                            queue_name: item.queue_name,
-                        });
-                    } else {
-                        self.pending_commands.push(EngineCommand::StartQueue {
-                            queue_name: item.queue_name,
-                        });
+                if let Some(dd_action) = self.ribbon.dropdown_action(idx) {
+                    match dd_action {
+                        RibbonDropdownAction::StartQueue(queue_name) => {
+                            self.pending_commands
+                                .push(EngineCommand::StartQueue { queue_name });
+                        }
+                        RibbonDropdownAction::StopQueue(queue_name) => {
+                            self.pending_commands
+                                .push(EngineCommand::StopQueue { queue_name });
+                        }
+                        RibbonDropdownAction::StopAllQueues => {
+                            self.pending_commands.push(EngineCommand::StopQueue {
+                                queue_name: "all".to_string(),
+                            });
+                        }
+                        RibbonDropdownAction::OpenScheduler => {
+                            self.router.open_scheduler(cfg, &self.filtered_rows);
+                        }
                     }
                 }
                 self.ribbon.close_dropdown();
             }
             RibbonHit::Primary(action) | RibbonHit::SplitDropdown(action) => {
                 self.ribbon.close_dropdown();
-                self.dispatch_ribbon_action(action, cfg);
+                if self.ribbon.is_enabled(action) {
+                    self.dispatch_ribbon_action(action, cfg);
+                }
             }
         }
     }
@@ -504,9 +953,7 @@ impl MainWindowController {
     pub fn dispatch_ribbon_action(&mut self, action: RibbonActionId, cfg: &AppConfig) {
         match action {
             RibbonActionId::AddUrl => {
-                let selected = self.primary_selected_row().cloned();
-                self.router
-                    .open(DialogId::AddDownload, cfg, selected.as_ref());
+                self.router.open(DialogId::AddDownload, cfg, None);
             }
             RibbonActionId::Resume => {
                 let selected = self.selected_rows();
@@ -516,12 +963,14 @@ impl MainWindowController {
                     });
                 } else {
                     for row in selected {
-                        self.pending_commands
-                            .push(EngineCommand::Resume { target: row.id });
+                        if row.status != DownloadStatus::Completed {
+                            self.pending_commands
+                                .push(EngineCommand::Resume { target: row.id });
+                        }
                     }
                 }
             }
-            RibbonActionId::Pause => {
+            RibbonActionId::Stop => {
                 let selected = self.selected_rows();
                 if selected.is_empty() {
                     self.pending_commands.push(EngineCommand::Pause {
@@ -529,8 +978,10 @@ impl MainWindowController {
                     });
                 } else {
                     for row in selected {
-                        self.pending_commands
-                            .push(EngineCommand::Pause { target: row.id });
+                        if is_row_active(&row) {
+                            self.pending_commands
+                                .push(EngineCommand::Pause { target: row.id });
+                        }
                     }
                 }
             }
@@ -538,75 +989,116 @@ impl MainWindowController {
                 self.pending_commands.push(EngineCommand::Pause {
                     target: "all".to_string(),
                 });
+                self.pending_commands.push(EngineCommand::StopQueue {
+                    queue_name: "all".to_string(),
+                });
             }
-            RibbonActionId::Remove => {
+            RibbonActionId::Delete => {
                 let selected = self.selected_rows();
                 if !selected.is_empty() {
-                    self.router.open_delete_confirm(selected);
+                    self.router.open_delete_confirm_with_mode(selected, false);
                 }
             }
-            RibbonActionId::Queues => {
-                if let Some(main_q) = self.ribbon.queue_items().first() {
-                    if main_q.is_running {
-                        self.pending_commands.push(EngineCommand::StopQueue {
-                            queue_name: main_q.queue_name.clone(),
-                        });
-                    } else {
-                        self.pending_commands.push(EngineCommand::StartQueue {
-                            queue_name: main_q.queue_name.clone(),
-                        });
-                    }
-                }
-            }
-            RibbonActionId::Scheduler => {
-                self.router.open_scheduler(cfg, &self.filtered_rows);
-            }
-            RibbonActionId::MediaYouTube => {
-                self.router.open(DialogId::MediaHelpers, cfg, None);
-            }
-            RibbonActionId::Torrents => {
-                let selected = self.primary_selected_row().cloned();
-                self.router
-                    .open(DialogId::TorrentInspector, cfg, selected.as_ref());
+            RibbonActionId::DeleteCompleted => {
+                self.delete_all_completed();
             }
             RibbonActionId::Options => {
                 self.router.open(DialogId::Options, cfg, None);
             }
-            RibbonActionId::RemoteLan => {
-                self.router.open(DialogId::LanRemotePairing, cfg, None);
+            RibbonActionId::Scheduler => {
+                self.router.open_scheduler(cfg, &self.filtered_rows);
+            }
+            RibbonActionId::StartQueue => {
+                let q_name = self
+                    .ribbon
+                    .queue_items()
+                    .first()
+                    .map(|q| q.queue_name.clone())
+                    .unwrap_or_else(|| "Main Download Queue".to_string());
                 self.pending_commands
-                    .extend(self.router.take_pending_commands());
+                    .push(EngineCommand::StartQueue { queue_name: q_name });
+            }
+            RibbonActionId::StopQueue => {
+                self.pending_commands.push(EngineCommand::StopQueue {
+                    queue_name: "all".to_string(),
+                });
+            }
+            RibbonActionId::TellAFriend => {
+                self.router.open(DialogId::TellAFriend, cfg, None);
             }
         }
     }
 
+    fn delete_all_completed(&mut self) {
+        let mut removed_ids = Vec::new();
+        for row in &self.cached_all_items {
+            if row.status == DownloadStatus::Completed {
+                removed_ids.push(row.id.clone());
+            }
+        }
+        if removed_ids.is_empty() {
+            for row in &self.filtered_rows {
+                if row.status == DownloadStatus::Completed {
+                    removed_ids.push(row.id.clone());
+                }
+            }
+        }
+        let count = removed_ids.len();
+        for id in removed_ids {
+            self.pending_commands.push(EngineCommand::Remove {
+                id,
+                delete_file: false,
+            });
+        }
+        self.status_message = if count > 0 {
+            format!("Cleared {count} completed item(s)")
+        } else {
+            "No completed items to clear".to_string()
+        };
+    }
+
     pub fn layout(&mut self, bounds: RectF, scale: f32) -> MhsResult<()> {
         let scale_key = (scale * 1000.0).round() as u32;
-        if self.last_layout_bounds == Some((bounds, scale_key)) && self.layout_nodes.is_some() {
+        let ribbon_h = self.ribbon.preferred_height_dip();
+        let layout_key = (bounds, scale_key, self.sidebar_visible, ribbon_h);
+        if self.last_layout_bounds == Some(layout_key) && self.layout_nodes.is_some() {
+            self.recompute_header_controls();
             return Ok(());
         }
 
         if self.layout_nodes.is_none() {
-            let ribbon = self.layout_engine.new_leaf(Style {
+            let menubar = self.layout_engine.new_leaf(Style {
                 size: taffy::Size {
                     width: Dimension::Percent(1.0),
-                    height: Dimension::Length(74.0),
+                    height: Dimension::Length(MENU_BAR_HEIGHT_DIP),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
             })?;
-            let toolbar = self.layout_engine.new_leaf(Style {
+            let ribbon = self.layout_engine.new_leaf(Style {
                 size: taffy::Size {
                     width: Dimension::Percent(1.0),
-                    height: Dimension::Length(34.0),
+                    height: Dimension::Length(ribbon_h),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
             })?;
             let sidebar = self.layout_engine.new_leaf(Style {
                 size: taffy::Size {
-                    width: Dimension::Length(228.0),
+                    width: Dimension::Length(if self.sidebar_visible {
+                        SIDEBAR_WIDTH_DIP
+                    } else {
+                        0.0
+                    }),
                     height: Dimension::Percent(1.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })?;
+            let workspace_header = self.layout_engine.new_leaf(Style {
+                size: taffy::Size {
+                    width: Dimension::Percent(1.0),
+                    height: Dimension::Length(WORKSPACE_HEADER_HEIGHT_DIP),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
@@ -615,22 +1107,30 @@ impl MainWindowController {
                 flex_grow: 1.0,
                 ..Default::default()
             })?;
+            let footer = self.layout_engine.new_leaf(Style {
+                size: taffy::Size {
+                    width: Dimension::Percent(1.0),
+                    height: Dimension::Length(FOOTER_HEIGHT_DIP),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            })?;
+            let right_workspace = self.layout_engine.new_with_children(
+                Style {
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    ..Default::default()
+                },
+                &[workspace_header, grid, footer],
+            )?;
             let body = self.layout_engine.new_with_children(
                 Style {
                     flex_direction: FlexDirection::Row,
                     flex_grow: 1.0,
                     ..Default::default()
                 },
-                &[sidebar, grid],
+                &[sidebar, right_workspace],
             )?;
-            let status = self.layout_engine.new_leaf(Style {
-                size: taffy::Size {
-                    width: Dimension::Percent(1.0),
-                    height: Dimension::Length(28.0),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
-            })?;
             let root = self.layout_engine.new_with_children(
                 Style {
                     flex_direction: FlexDirection::Column,
@@ -646,19 +1146,48 @@ impl MainWindowController {
                     },
                     ..Default::default()
                 },
-                &[ribbon, toolbar, body, status],
+                &[menubar, ribbon, body],
             )?;
             self.layout_nodes = Some(MainLayoutNodes {
                 root,
+                menubar,
                 ribbon,
-                toolbar,
+                body,
                 sidebar,
+                right_workspace,
+                workspace_header,
                 grid,
-                status,
+                footer,
             });
         }
 
         let nodes = self.layout_nodes.expect("layout nodes initialized");
+        let _ = self.layout_engine.set_style(
+            nodes.ribbon,
+            Style {
+                size: taffy::Size {
+                    width: Dimension::Percent(1.0),
+                    height: Dimension::Length(ribbon_h),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+        );
+        let _ = self.layout_engine.set_style(
+            nodes.sidebar,
+            Style {
+                size: taffy::Size {
+                    width: Dimension::Length(if self.sidebar_visible {
+                        SIDEBAR_WIDTH_DIP
+                    } else {
+                        0.0
+                    }),
+                    height: Dimension::Percent(1.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+        );
         let _ = self.layout_engine.set_style(
             nodes.root,
             Style {
@@ -676,55 +1205,134 @@ impl MainWindowController {
                 ..Default::default()
             },
         );
+
         self.layout_engine.compute_layout(
             nodes.root,
             bounds.width.max(320.0),
             bounds.height.max(240.0),
         )?;
 
+        let root_rect = self
+            .layout_engine
+            .node_rect_at(nodes.root, bounds.x, bounds.y, scale)?;
+        self.rects.menubar =
+            self.layout_engine
+                .node_rect_at(nodes.menubar, root_rect.x, root_rect.y, scale)?;
         self.rects.ribbon =
             self.layout_engine
-                .node_rect_at(nodes.ribbon, bounds.x, bounds.y, scale)?;
-        self.rects.toolbar =
+                .node_rect_at(nodes.ribbon, root_rect.x, root_rect.y, scale)?;
+        let body_rect =
             self.layout_engine
-                .node_rect_at(nodes.toolbar, bounds.x, bounds.y, scale)?;
+                .node_rect_at(nodes.body, root_rect.x, root_rect.y, scale)?;
         self.rects.sidebar =
             self.layout_engine
-                .node_rect_at(nodes.sidebar, bounds.x, bounds.y, scale)?;
+                .node_rect_at(nodes.sidebar, body_rect.x, body_rect.y, scale)?;
+        let rw_rect = self.layout_engine.node_rect_at(
+            nodes.right_workspace,
+            body_rect.x,
+            body_rect.y,
+            scale,
+        )?;
+        self.rects.workspace_header =
+            self.layout_engine
+                .node_rect_at(nodes.workspace_header, rw_rect.x, rw_rect.y, scale)?;
         self.rects.grid = self
             .layout_engine
-            .node_rect_at(nodes.grid, bounds.x, bounds.y, scale)?;
-        self.rects.status =
+            .node_rect_at(nodes.grid, rw_rect.x, rw_rect.y, scale)?;
+        self.rects.footer =
             self.layout_engine
-                .node_rect_at(nodes.status, bounds.x, bounds.y, scale)?;
+                .node_rect_at(nodes.footer, rw_rect.x, rw_rect.y, scale)?;
 
-        let tb = self.rects.toolbar;
-        let search_w = (tb.width * 0.34).clamp(160.0, 320.0);
-        self.rects.search_box = RectF::new(tb.x + 12.0, tb.y + 4.0, search_w, tb.height - 8.0);
-        let right_end = (tb.right() - 12.0).max(self.rects.search_box.right() + 20.0);
-        let btn_h = (tb.height - 8.0).max(20.0);
-        self.rects.diag_btn = RectF::new((right_end - 98.0).max(tb.x), tb.y + 4.0, 98.0, btn_h);
-        self.rects.grabber_btn = RectF::new(
-            (self.rects.diag_btn.x - 102.0).max(tb.x),
-            tb.y + 4.0,
-            96.0,
-            btn_h,
-        );
-        self.rects.batch_btn = RectF::new(
-            (self.rects.grabber_btn.x - 98.0).max(tb.x),
-            tb.y + 4.0,
-            92.0,
-            btn_h,
-        );
-        self.rects.unit_btn = RectF::new(
-            (self.rects.batch_btn.x - 94.0).max(tb.x),
-            tb.y + 4.0,
-            88.0,
-            btn_h,
-        );
+        // MenuStrip top-level item rects
+        let mb = self.rects.menubar;
+        let mut mx = mb.x + 6.0;
+        let item_y = mb.y + 2.0;
+        let item_h = (mb.height - 4.0).max(16.0);
+        for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+            let item_w = measure_approx_segoe_ui_dip(id.plain_label(), 12.0, false) + 16.0;
+            self.rects.menubar_items[i] = RectF::new(mx, item_y, item_w, item_h);
+            mx += item_w + 2.0;
+        }
 
-        self.last_layout_bounds = Some((bounds, scale_key));
+        self.grid.fit_columns_to_width(self.rects.grid.width);
+        self.recompute_header_controls();
+        self.last_layout_bounds = Some(layout_key);
         Ok(())
+    }
+
+    fn recompute_header_controls(&mut self) {
+        let hb = self.rects.workspace_header;
+        if hb.width < 100.0 || hb.height < 16.0 {
+            self.rects.header_pills.clear();
+            self.rects.search_box = RectF::default();
+            self.rects.search_clear_btn = RectF::default();
+            return;
+        }
+
+        let search_w = (hb.width - 280.0).clamp(120.0, 206.0);
+        let search_x = (hb.right() - search_w - 12.0)
+            .max(hb.x + 280.0)
+            .min(hb.right() - search_w.min(hb.width));
+        let search_y = hb.y + (hb.height - 28.0) * 0.5;
+        self.rects.search_box = RectF::new(search_x, search_y, search_w, 28.0);
+        self.rects.search_clear_btn = RectF::new(
+            (self.rects.search_box.right() - 23.0).max(self.rects.search_box.x + 2.0),
+            self.rects.search_box.y + 4.0,
+            20.0,
+            20.0,
+        );
+
+        let title = self.sidebar.active_filter().label();
+        let count = self.filtered_rows.len();
+        let badge_text = if count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{count} items")
+        };
+        let title_w = measure_approx_segoe_ui_dip(title, 14.0, true) + 4.0;
+        let badge_w = measure_approx_segoe_ui_dip(&badge_text, 10.7, true) + 14.0;
+        let mut cur_x = hb.x + 14.0 + title_w + 8.0 + badge_w + 14.0;
+        let pill_y = hb.y + (hb.height - 28.0) * 0.5;
+        let limit_x = self.rects.search_box.x - 8.0;
+
+        self.rects.header_pills.clear();
+        let pills = [
+            WorkspacePillId::Torrent,
+            WorkspacePillId::MediaYt,
+            WorkspacePillId::Rss,
+            WorkspacePillId::Folder,
+            WorkspacePillId::RemoteQr,
+            WorkspacePillId::Update,
+            WorkspacePillId::OverflowMenu,
+        ];
+        for pill in pills {
+            if pill == WorkspacePillId::Update && !self.update_available {
+                continue;
+            }
+            let pw = if pill == WorkspacePillId::Update {
+                let ver = self.latest_version.as_deref().unwrap_or("");
+                if ver.is_empty() {
+                    pill.width_dip()
+                } else {
+                    (measure_approx_segoe_ui_dip(&format!("Update v{ver}"), 11.5, true) + 20.0)
+                        .clamp(82.0, 124.0)
+                }
+            } else {
+                pill.width_dip()
+            };
+            let fits = cur_x + pw <= limit_x;
+            if fits || pill == WorkspacePillId::OverflowMenu {
+                let px = if fits {
+                    cur_x
+                } else {
+                    (limit_x - pw).max(hb.x + 8.0)
+                };
+                self.rects
+                    .header_pills
+                    .push((pill, RectF::new(px, pill_y, pw, 28.0)));
+                cur_x = px + pw + 6.0;
+            }
+        }
     }
 
     pub fn build_draw_list(
@@ -736,110 +1344,45 @@ impl MainWindowController {
     ) -> MhsResult<()> {
         let scale = palette.scale_factor();
         self.layout(client_bounds, scale)?;
+        self.recompute_header_controls();
 
-        // Main shell background
+        // 1. Main shell background
         draw_list.fill_rect(client_bounds, ColorToken::BackgroundMain);
 
-        // Top toolbar / search & quick utilities strip
-        let tb = self.rects.toolbar;
-        draw_list.fill_rect(tb, ColorToken::BackgroundSidebar);
-        draw_list.draw_line(
-            PointF::new(tb.x, tb.bottom() - 0.5),
-            PointF::new(tb.right(), tb.bottom() - 0.5),
-            1.0,
-            ColorToken::Border,
-        );
-        self.search_input
-            .build_draw_list(self.rects.search_box, palette, draw_list);
+        // 2. Left Sidebar (224 DIP, full height below ribbon)
+        if self.sidebar_visible && self.rects.sidebar.width >= 16.0 {
+            self.sidebar
+                .build_draw_list(self.rects.sidebar, palette, draw_list)?;
+        }
 
-        let unit_label = self.speed_unit.as_mhs_unit_str();
-        let mut unit_btn = Button::new("main_unit_btn", unit_label, ButtonVariant::Secondary);
-        unit_btn.hovered = self.hovered_toolbar == Some(MainWindowToolbarHit::SpeedUnitToggle);
-        unit_btn.build_draw_list(self.rects.unit_btn, palette, draw_list);
+        // 3. Workspace Header Bar (42 DIP)
+        self.build_workspace_header_draw_list(palette, draw_list);
 
-        let mut batch_btn = Button::new("main_batch_btn", "Batch URL", ButtonVariant::Secondary);
-        batch_btn.hovered = self.hovered_toolbar == Some(MainWindowToolbarHit::BatchBtn);
-        batch_btn.build_draw_list(self.rects.batch_btn, palette, draw_list);
-
-        let mut grab_btn = Button::new("main_grab_btn", "Site Grabber", ButtonVariant::Secondary);
-        grab_btn.hovered = self.hovered_toolbar == Some(MainWindowToolbarHit::GrabberBtn);
-        grab_btn.build_draw_list(self.rects.grabber_btn, palette, draw_list);
-
-        let mut diag_btn = Button::new("main_diag_btn", "Diagnostics", ButtonVariant::Secondary);
-        diag_btn.hovered = self.hovered_toolbar == Some(MainWindowToolbarHit::DiagnosticsBtn);
-        diag_btn.build_draw_list(self.rects.diag_btn, palette, draw_list);
-
-        // Sidebar and O(visible) virtual grid
-        self.sidebar
-            .build_draw_list(self.rects.sidebar, palette, draw_list)?;
+        // 4. O(visible) VirtualGrid
         self.grid
             .build_draw_list(&self.filtered_rows, self.rects.grid, palette, draw_list);
 
-        // Ribbon painted after body/grid so queues dropdown naturally overlaps top of grid
-        self.ribbon
-            .build_draw_list(self.rects.ribbon, palette, draw_list)?;
+        // 5. Bottom 4-pill Status Footer Bar (38 DIP)
+        self.build_footer_draw_list(snapshot, draw_list);
 
-        // Bottom status bar
-        let sb = self.rects.status;
-        draw_list.fill_rect(sb, ColorToken::BackgroundSidebar);
-        draw_list.draw_line(
-            PointF::new(sb.x, sb.y),
-            PointF::new(sb.right(), sb.y),
-            1.0,
-            ColorToken::Border,
-        );
-        let speed_str = if snapshot.global_speed_bps > 1.0 {
-            format_speed(snapshot.global_speed_bps, self.speed_unit.as_mhs_unit_str())
-        } else {
-            "0 B/s".to_string()
-        };
-        let free_str = if snapshot.free_disk_bytes >= 0 {
-            format_bytes_compact(snapshot.free_disk_bytes)
-        } else {
-            "N/A".to_string()
-        };
-        let update_str = if snapshot.update_status.update_available {
-            format!(
-                " • Update v{} ready",
-                snapshot
-                    .update_status
-                    .latest_version
-                    .as_deref()
-                    .unwrap_or("")
-            )
-        } else {
-            String::new()
-        };
-        draw_list.draw_text_fmt(
-            RectF::from_ltrb(sb.x + 12.0, sb.y, sb.right() - 220.0, sb.bottom()),
-            TextDrawStyle::default()
-                .with_size(11.0)
-                .with_alignment(TextAlignment::Leading),
-            ColorToken::TextSecondary,
-            format_args!(
-                "{} • Items: {} ({} active) • Speed: {} • Sockets: {} • Free: {}{}",
-                self.status_message,
-                snapshot.total_count,
-                snapshot.active_count,
-                speed_str,
-                snapshot.active_socket_count,
-                free_str,
-                update_str
-            ),
-        );
-        draw_list.draw_text(
-            RectF::new((sb.right() - 210.0).max(sb.x), sb.y, 198.0, sb.height),
-            &format!(
-                "{} ({}%)",
-                snapshot.active_theme_name, snapshot.ui_scale_percent
-            ),
-            TextDrawStyle::default()
-                .with_size(10.5)
-                .with_alignment(TextAlignment::Trailing),
-            ColorToken::TextSecondary,
-        );
+        // 6. Top MenuStrip Bar (24 DIP)
+        self.build_menubar_draw_list(draw_list);
 
-        // Modal dialog scrim + active modal dialog
+        // 7. Top Ribbon Bar (painted after body so Start Queue / Stop Queue dropdowns overlap grid)
+        if self.ribbon.is_visible() {
+            self.ribbon
+                .build_draw_list(self.rects.ribbon, palette, draw_list)?;
+        }
+
+        // 8. Floating Menu / Overflow / Row Context Menu Overlay (if open)
+        if self.floating_popup.is_some() {
+            self.layout_floating_popup(client_bounds);
+            if let Some(ref popup) = self.floating_popup {
+                draw_floating_popup(popup, draw_list);
+            }
+        }
+
+        // 9. Modal dialog scrim + active modal dialog
         if self.router.is_open() {
             draw_list.fill_rect(
                 RectF::from_ltrb(
@@ -850,13 +1393,16 @@ impl MainWindowController {
                 ),
                 ThemeColor::with_alpha(ColorToken::BackgroundMain, 0.72),
             );
-            let modal_w = (client_bounds.width - 64.0).clamp(360.0, 820.0);
-            let modal_h = (client_bounds.height - 96.0).clamp(280.0, 580.0);
+            let (pref_w, pref_h) = self.router.preferred_size().unwrap_or((820.0, 580.0));
+            let modal_w =
+                (client_bounds.width - 32.0).clamp(360.0_f32.min(client_bounds.width), pref_w);
+            let modal_h = (client_bounds.height - DEFAULT_CAPTION_HEIGHT_DIP - 24.0)
+                .clamp(280.0_f32.min(client_bounds.height), pref_h);
             let modal_rect = RectF::new(
                 client_bounds.x + (client_bounds.width - modal_w) * 0.5,
                 DEFAULT_CAPTION_HEIGHT_DIP
                     + ((client_bounds.height - DEFAULT_CAPTION_HEIGHT_DIP - modal_h) * 0.5)
-                        .max(12.0),
+                        .max(8.0),
                 modal_w,
                 modal_h,
             );
@@ -867,27 +1413,423 @@ impl MainWindowController {
         Ok(())
     }
 
+    fn build_menubar_draw_list(&self, draw_list: &mut DrawList) {
+        let mb = self.rects.menubar;
+        if mb.height < 4.0 {
+            return;
+        }
+        draw_list.fill_rect(mb, ColorToken::MenuBarBackground);
+        draw_list.draw_line(
+            PointF::new(mb.x, mb.bottom() - 0.5),
+            PointF::new(mb.right(), mb.bottom() - 0.5),
+            1.0,
+            ColorToken::MenuBarBorder,
+        );
+
+        let active_menu_id = match self.floating_popup.as_ref().map(|p| p.origin) {
+            Some(PopupOrigin::MenuBar(id)) => Some(id),
+            _ => None,
+        };
+
+        let style = TextDrawStyle::default()
+            .with_size(12.0)
+            .with_weight(400)
+            .with_alignment(TextAlignment::Center);
+
+        for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+            let rect = self.rects.menubar_items[i];
+            if rect.right() > mb.right() {
+                break;
+            }
+            let open = active_menu_id == Some(id);
+            let hovered = self.hovered_target == Some(MainWindowHoverTarget::MenuBar(id));
+            if open || hovered {
+                draw_list.fill_rounded_rect(rect, 4.0, ColorToken::DropdownItemHover);
+                draw_list.stroke_rounded_rect(rect, 4.0, 1.0, ColorToken::DropdownItemHoverBorder);
+            }
+            draw_list.draw_text_mnemonic(rect, id.mnemonic_label(), style, ColorToken::MenuBarText);
+        }
+    }
+
+    fn build_workspace_header_draw_list(
+        &self,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+    ) {
+        let hb = self.rects.workspace_header;
+        if hb.height < 12.0 || hb.width < 60.0 {
+            return;
+        }
+        draw_list.push_clip(hb);
+        draw_list.fill_rect(hb, ColorToken::BackgroundMain);
+        draw_list.draw_line(
+            PointF::new(hb.x, hb.bottom() - 0.5),
+            PointF::new(hb.right(), hb.bottom() - 0.5),
+            1.0,
+            ColorToken::SidebarDivider,
+        );
+
+        let title = self.sidebar.active_filter().label();
+        let title_w = measure_approx_segoe_ui_dip(title, 14.0, true) + 4.0;
+        let title_rect = RectF::new(hb.x + 14.0, hb.y, title_w, hb.height - 1.0);
+        draw_list.draw_text(
+            title_rect,
+            title,
+            TextDrawStyle::default()
+                .with_size(14.0)
+                .with_weight(700)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::HeaderPillText,
+        );
+
+        let count = self.filtered_rows.len();
+        let badge_text = if count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{count} items")
+        };
+        let badge_w = measure_approx_segoe_ui_dip(&badge_text, 10.7, true) + 14.0;
+        let badge_rect = RectF::new(
+            title_rect.right() + 8.0,
+            hb.y + (hb.height - 22.0) * 0.5,
+            badge_w,
+            22.0,
+        );
+        draw_list.fill_rounded_rect(badge_rect, 6.0, ColorToken::HeaderBadgeFill);
+        draw_list.stroke_rounded_rect(badge_rect, 6.0, 1.0, ColorToken::HeaderBadgeBorder);
+        draw_list.draw_text(
+            badge_rect,
+            &badge_text,
+            TextDrawStyle::default()
+                .with_size(10.7)
+                .with_weight(600)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::HeaderBadgeText,
+        );
+
+        // Quick action pills
+        for &(pill, rect) in &self.rects.header_pills {
+            let hovered = self.hovered_target == Some(MainWindowHoverTarget::HeaderPill(pill));
+            let pressed = self.pressed_target == Some(MainWindowPressTarget::HeaderPill(pill));
+            let overflow_open = pill == WorkspacePillId::OverflowMenu
+                && self
+                    .floating_popup
+                    .as_ref()
+                    .is_some_and(|p| p.origin == PopupOrigin::OverflowButton);
+
+            let (fill, border, fg) = if pill == WorkspacePillId::Update {
+                (
+                    if pressed {
+                        ColorToken::HeaderPrimaryPillPressed
+                    } else if hovered {
+                        ColorToken::HeaderPrimaryPillHover
+                    } else {
+                        ColorToken::HeaderPrimaryPillFill
+                    },
+                    ColorToken::HeaderPrimaryPillBorder,
+                    ColorToken::CloseTextHot,
+                )
+            } else {
+                (
+                    if pressed {
+                        ColorToken::HeaderPillPressed
+                    } else if hovered || overflow_open {
+                        ColorToken::HeaderPillHover
+                    } else {
+                        ColorToken::HeaderPillFill
+                    },
+                    if hovered || overflow_open {
+                        ColorToken::HeaderPillHoverBorder
+                    } else {
+                        ColorToken::HeaderPillBorder
+                    },
+                    ColorToken::HeaderPillText,
+                )
+            };
+
+            draw_list.fill_rounded_rect(rect, 6.0, fill);
+            draw_list.stroke_rounded_rect(rect, 6.0, 1.0, border);
+            let label = if pill == WorkspacePillId::Update {
+                let ver = self.latest_version.as_deref().unwrap_or("");
+                if ver.is_empty() {
+                    pill.base_label().to_string()
+                } else {
+                    format!("Update v{ver}")
+                }
+            } else {
+                pill.base_label().to_string()
+            };
+            draw_list.draw_text(
+                rect,
+                &label,
+                TextDrawStyle::default()
+                    .with_size(if pill == WorkspacePillId::OverflowMenu {
+                        12.5
+                    } else {
+                        11.5
+                    })
+                    .with_weight(600)
+                    .with_alignment(TextAlignment::Center),
+                fg,
+            );
+        }
+
+        // Right-aligned Search box + inline clear button ("×") when non-empty
+        if self.rects.search_box.width >= 40.0 {
+            self.search_input
+                .build_draw_list(self.rects.search_box, palette, draw_list);
+            if !self.search_input.text().is_empty() {
+                let clr = self.rects.search_clear_btn;
+                let clr_bg = if self.hovered_target == Some(MainWindowHoverTarget::SearchClear) {
+                    ColorToken::HeaderPillHover
+                } else {
+                    ColorToken::BackgroundCard
+                };
+                draw_list.fill_rounded_rect(clr, 4.0, clr_bg);
+                draw_list.draw_text(
+                    clr,
+                    "\u{00D7}",
+                    TextDrawStyle::default()
+                        .with_size(12.5)
+                        .with_weight(600)
+                        .with_alignment(TextAlignment::Center),
+                    if self.hovered_target == Some(MainWindowHoverTarget::SearchClear) {
+                        ColorToken::TextPrimary
+                    } else {
+                        ColorToken::TextSecondary
+                    },
+                );
+            }
+        }
+
+        draw_list.pop_clip();
+    }
+
+    fn build_footer_draw_list(&mut self, snapshot: &UiSnapshot, draw_list: &mut DrawList) {
+        let fb = self.rects.footer;
+        if fb.height < 12.0 || fb.width < 60.0 {
+            self.rects.footer_speed_pill = RectF::default();
+            return;
+        }
+        draw_list.push_clip(fb);
+        draw_list.fill_rect(fb, ColorToken::FooterBackground);
+        draw_list.draw_line(
+            PointF::new(fb.x, fb.y + 0.5),
+            PointF::new(fb.right(), fb.y + 0.5),
+            1.0,
+            ColorToken::FooterTopBorder,
+        );
+
+        let (sum_total, sum_down) = if !snapshot.items.is_empty() {
+            let mut tot = 0i64;
+            let mut down = 0i64;
+            for row in &snapshot.items {
+                let rt = if row.total_bytes > 0 {
+                    row.total_bytes
+                } else {
+                    row.downloaded_bytes.max(0)
+                };
+                let rd = if row.status == DownloadStatus::Completed {
+                    rt
+                } else {
+                    row.downloaded_bytes.max(0)
+                };
+                tot = tot.saturating_add(rt);
+                down = down.saturating_add(rd);
+            }
+            (tot, down)
+        } else {
+            (self.total_known_bytes, self.total_downloaded_bytes)
+        };
+
+        let total_txt = format!("Total: {}", format_bytes(sum_total));
+        let down_txt = format!("Downloaded: {}", format_bytes(sum_down));
+
+        let unit_str = self.speed_unit.as_mhs_unit_str();
+        let mut speed_txt = if snapshot.global_speed_bps > 5.0 {
+            format!(
+                "Speed: {}",
+                format_speed_with_suffix(snapshot.global_speed_bps, unit_str, true)
+            )
+        } else {
+            match self.speed_unit {
+                SpeedUnit::MegaBytesPerSec => "Speed: 0 KB/s".to_string(),
+                SpeedUnit::MegaBitsPerSec => "Speed: 0 Kbps".to_string(),
+            }
+        };
+        if snapshot.speed_limit_enabled && snapshot.speed_limit_kbps > 0 {
+            let cap = if self.speed_unit == SpeedUnit::MegaBitsPerSec {
+                let kbps_bits = f64::from(snapshot.speed_limit_kbps) * 8.0;
+                if kbps_bits >= 1000.0 {
+                    format!("{:.1} Mbps", kbps_bits / 1000.0)
+                } else {
+                    format!("{:.0} Kbps", kbps_bits)
+                }
+            } else {
+                format!("{} KB/s", snapshot.speed_limit_kbps)
+            };
+            speed_txt.push_str(" (Lim: ");
+            speed_txt.push_str(&cap);
+            speed_txt.push(')');
+        }
+        let sockets_txt = format!("Active Sockets: {}", snapshot.active_socket_count);
+
+        let pill_h = 22.0;
+        let pill_y = fb.y + (fb.height - pill_h) * 0.5 + 0.5;
+        let pill_font = TextDrawStyle::default()
+            .with_size(10.8)
+            .with_weight(600)
+            .with_alignment(TextAlignment::Center);
+
+        let mut left_x = fb.x + 12.0;
+        let total_w = (measure_approx_segoe_ui_dip(&total_txt, 10.8, true) + 20.0).max(88.0);
+        let total_rect = RectF::new(left_x, pill_y, total_w, pill_h);
+        draw_footer_pill(
+            draw_list,
+            total_rect,
+            &total_txt,
+            pill_font,
+            ColorToken::FooterPillNeutralFill,
+            ColorToken::FooterPillNeutralBorder,
+            ColorToken::FooterPillNeutralText,
+        );
+        left_x = total_rect.right() + 8.0;
+
+        let down_w = (measure_approx_segoe_ui_dip(&down_txt, 10.8, true) + 20.0).max(108.0);
+        let down_rect = RectF::new(left_x, pill_y, down_w, pill_h);
+        draw_footer_pill(
+            draw_list,
+            down_rect,
+            &down_txt,
+            pill_font,
+            ColorToken::FooterPillGreenFill,
+            ColorToken::FooterPillGreenBorder,
+            ColorToken::FooterPillGreenText,
+        );
+
+        let mut right_x = fb.right() - 12.0;
+        let sock_w = (measure_approx_segoe_ui_dip(&sockets_txt, 10.8, true) + 20.0).max(104.0);
+        let sock_rect = RectF::new(right_x - sock_w, pill_y, sock_w, pill_h);
+        if sock_rect.x > down_rect.right() + 6.0 {
+            draw_footer_pill(
+                draw_list,
+                sock_rect,
+                &sockets_txt,
+                pill_font,
+                ColorToken::FooterPillNeutralFill,
+                ColorToken::FooterPillNeutralBorder,
+                ColorToken::FooterPillNeutralText,
+            );
+            right_x = sock_rect.x - 8.0;
+        }
+
+        let spd_w = (measure_approx_segoe_ui_dip(&speed_txt, 10.8, true) + 20.0).max(96.0);
+        let spd_rect = RectF::new(right_x - spd_w, pill_y, spd_w, pill_h);
+        if spd_rect.x > down_rect.right() + 6.0 {
+            draw_footer_pill(
+                draw_list,
+                spd_rect,
+                &speed_txt,
+                pill_font,
+                ColorToken::FooterPillBlueFill,
+                ColorToken::FooterPillBlueBorder,
+                ColorToken::FooterPillBlueText,
+            );
+            self.rects.footer_speed_pill = spd_rect;
+        } else {
+            self.rects.footer_speed_pill = RectF::default();
+        }
+
+        draw_list.pop_clip();
+    }
+
     pub fn handle_mouse_move(&mut self, x: f32, y: f32) -> bool {
         if self.router.is_open() {
             return self.router.handle_mouse_move(x, y);
         }
+
+        // Hover over open floating popup / submenu first
+        if let Some(ref mut popup) = self.floating_popup {
+            // Switch top-level menu bar dropdown if user hovers another menu title while one is open
+            if matches!(popup.origin, PopupOrigin::MenuBar(_)) {
+                for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+                    if self.rects.menubar_items[i].contains(x, y) {
+                        self.hovered_target = Some(MainWindowHoverTarget::MenuBar(id));
+                        if popup.origin != PopupOrigin::MenuBar(id) {
+                            let cfg_clone = self.cached_cfg.clone();
+                            self.open_menubar_popup(id, &cfg_clone);
+                        }
+                        return true;
+                    }
+                }
+            }
+
+            if let Some(sub_rect) = popup.sub_rect
+                && sub_rect.contains(x, y)
+            {
+                popup.sub_hovered_idx = popup
+                    .sub_item_rects
+                    .iter()
+                    .position(|r| r.is_some_and(|rect| rect.contains(x, y)));
+                return true;
+            }
+            if popup.main_rect.contains(x, y) {
+                let hit_idx = popup
+                    .item_rects
+                    .iter()
+                    .position(|r| r.is_some_and(|rect| rect.contains(x, y)));
+                popup.hovered_idx = hit_idx;
+                if let Some(idx) = hit_idx {
+                    if matches!(
+                        popup.entries.get(idx),
+                        Some(PopupEntry::Submenu { enabled: true, .. })
+                    ) {
+                        popup.open_sub_idx = Some(idx);
+                        popup.sub_hovered_idx = None;
+                    } else {
+                        popup.open_sub_idx = None;
+                        popup.sub_hovered_idx = None;
+                        popup.sub_rect = None;
+                    }
+                }
+                return true;
+            }
+        }
+
         let rib_hit = self.ribbon.hit_test(x, y);
         self.ribbon.set_hovered(rib_hit);
-        let side_hit = self.sidebar.hit_test(x, y);
-        self.sidebar.set_hovered(side_hit);
-
-        let tb_hit = if self.rects.unit_btn.contains(x, y) {
-            Some(MainWindowToolbarHit::SpeedUnitToggle)
-        } else if self.rects.batch_btn.contains(x, y) {
-            Some(MainWindowToolbarHit::BatchBtn)
-        } else if self.rects.grabber_btn.contains(x, y) {
-            Some(MainWindowToolbarHit::GrabberBtn)
-        } else if self.rects.diag_btn.contains(x, y) {
-            Some(MainWindowToolbarHit::DiagnosticsBtn)
+        let side_hit = if self.sidebar_visible {
+            let h = self.sidebar.hit_test(x, y);
+            self.sidebar.set_hovered(h);
+            h
         } else {
+            self.sidebar.set_hovered(None);
             None
         };
-        self.hovered_toolbar = tb_hit;
+
+        let mut hover_target = None;
+        for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+            if self.rects.menubar_items[i].contains(x, y) {
+                hover_target = Some(MainWindowHoverTarget::MenuBar(id));
+                break;
+            }
+        }
+        if hover_target.is_none() {
+            if !self.search_input.text().is_empty() && self.rects.search_clear_btn.contains(x, y) {
+                hover_target = Some(MainWindowHoverTarget::SearchClear);
+            } else if let Some(&(pill, _)) = self
+                .rects
+                .header_pills
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+            {
+                hover_target = Some(MainWindowHoverTarget::HeaderPill(pill));
+            } else if self.rects.footer_speed_pill.contains(x, y) {
+                hover_target = Some(MainWindowHoverTarget::FooterSpeedPill);
+            }
+        }
+        let target_changed = self.hovered_target != hover_target;
+        self.hovered_target = hover_target;
 
         let grid_hit = self
             .grid
@@ -897,10 +1839,17 @@ impl MainWindowController {
             _ => None,
         };
         self.grid.set_hovered_row(hover_row);
-        rib_hit.is_some() || side_hit.is_some() || tb_hit.is_some() || grid_hit.is_some()
+
+        rib_hit.is_some()
+            || side_hit.is_some()
+            || target_changed
+            || hover_target.is_some()
+            || grid_hit.is_some()
     }
 
     pub fn handle_left_up(&mut self, x: f32, y: f32) -> bool {
+        self.pressed_target = None;
+        self.ribbon.set_pressed(None);
         if self.router.is_open() {
             return self.router.handle_left_up(x, y);
         }
@@ -926,18 +1875,84 @@ impl MainWindowController {
         cfg: &AppConfig,
         clipboard: &mut dyn ClipboardBackend,
     ) -> bool {
+        self.cached_cfg = cfg.clone();
+
         if self.router.is_open() {
             let out = self.router.handle_left_click(x, y, cfg, clipboard);
             return self.apply_modal_outcome(out);
         }
 
-        if let Some(hit) = self.ribbon.hit_test(x, y) {
+        // 1. Handle clicks inside or outside currently open floating menu / context menu popup
+        if self.floating_popup.is_some() {
+            if let Some(action) = self.hit_test_floating_popup_click(x, y) {
+                self.floating_popup = None;
+                self.execute_menu_action(action, cfg, clipboard);
+                return true;
+            }
+            let clicked_inside_menu_chrome = self.floating_popup.as_ref().is_some_and(|p| {
+                p.main_rect.contains(x, y) || p.sub_rect.is_some_and(|s| s.contains(x, y))
+            });
+            if clicked_inside_menu_chrome {
+                return true;
+            }
+
+            // If user clicked the menu bar title that owns the open popup, toggle it closed;
+            // if another menu bar title, switch directly to it.
+            for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+                if self.rects.menubar_items[i].contains(x, y) {
+                    let was_same = self
+                        .floating_popup
+                        .as_ref()
+                        .is_some_and(|p| p.origin == PopupOrigin::MenuBar(id));
+                    self.floating_popup = None;
+                    if !was_same {
+                        self.open_menubar_popup(id, cfg);
+                    }
+                    return true;
+                }
+            }
+            let was_overflow = self
+                .floating_popup
+                .as_ref()
+                .is_some_and(|p| p.origin == PopupOrigin::OverflowButton)
+                && self
+                    .header_pill_rect(WorkspacePillId::OverflowMenu)
+                    .is_some_and(|r| r.contains(x, y));
+            self.floating_popup = None;
+            if was_overflow {
+                return true;
+            }
+        }
+
+        // 2. Menu Bar top items
+        for (i, id) in MenuBarId::ALL.into_iter().enumerate() {
+            if self.rects.menubar_items[i].contains(x, y) {
+                self.ribbon.close_dropdown();
+                self.search_input.set_focused(false);
+                self.open_menubar_popup(id, cfg);
+                return true;
+            }
+        }
+
+        // 3. Top Ribbon (including open queue dropdown)
+        if self.ribbon.is_visible()
+            && let Some(hit) = self.ribbon.hit_test(x, y)
+        {
             self.search_input.set_focused(false);
             self.handle_ribbon_hit(hit, cfg);
             return true;
         }
+        let had_ribbon_dd = self.ribbon.is_queues_dropdown_open();
         self.ribbon.close_dropdown();
 
+        // 4. Workspace Header: inline search clear ("×") or search input
+        if !self.search_input.text().is_empty() && self.rects.search_clear_btn.contains(x, y) {
+            self.search_input.set_text("");
+            self.search_input.set_focused(true);
+            self.rebuild_filtered_rows_from_cache();
+            self.update_ribbon_action_states();
+            return true;
+        }
         if self.rects.search_box.contains(x, y) {
             self.search_input.set_focused(true);
             return true;
@@ -945,35 +1960,58 @@ impl MainWindowController {
         let search_was_focused = self.search_input.focused();
         self.search_input.set_focused(false);
 
-        if self.rects.unit_btn.contains(x, y) {
-            self.toggle_speed_unit();
-            return true;
-        }
-        if self.rects.batch_btn.contains(x, y) {
-            self.router.open(DialogId::BatchDownload, cfg, None);
-            return true;
-        }
-        if self.rects.grabber_btn.contains(x, y) {
-            self.router.open(DialogId::SiteGrabber, cfg, None);
-            return true;
-        }
-        if self.rects.diag_btn.contains(x, y) {
-            self.router.open(DialogId::NetworkDiagnostics, cfg, None);
+        // 5. Workspace Header quick pills
+        if let Some(&(pill, rect)) = self
+            .rects
+            .header_pills
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+        {
+            self.pressed_target = Some(MainWindowPressTarget::HeaderPill(pill));
+            self.handle_header_pill_click(pill, rect, cfg);
             return true;
         }
 
-        if let Some(side_hit) = self.sidebar.hit_test(x, y) {
+        // 6. Left Sidebar
+        if self.sidebar_visible
+            && let Some(side_hit) = self.sidebar.hit_test(x, y)
+        {
             match side_hit {
                 SidebarHit::Filter(filter) => {
                     self.sidebar.set_active_filter(filter);
+                    self.rebuild_filtered_rows_from_cache();
+                    self.update_ribbon_action_states();
+                    self.recompute_header_controls();
                 }
                 SidebarHit::StorageSpeedToggle => {
-                    self.router.open(DialogId::SpeedLimiter, cfg, None);
+                    let next_enabled = !self.speed_limit_enabled;
+                    self.speed_limit_enabled = next_enabled;
+                    self.cached_cfg.global_speed_limiter_enabled = next_enabled;
+                    let limit_kbps = self.speed_limit_kbps.max(cfg.global_speed_limit_kb).max(1);
+                    self.pending_commands
+                        .push(EngineCommand::SetGlobalSpeedLimit {
+                            enabled: next_enabled,
+                            limit_kbps,
+                        });
+                    self.sidebar.update_storage_totals(
+                        self.sidebar.storage_card().used_bytes,
+                        self.sidebar.storage_card().total_bytes,
+                        self.sidebar.storage_card().free_bytes,
+                    );
+                    let lbl = format_sidebar_speed_cap(
+                        next_enabled,
+                        limit_kbps,
+                        self.speed_unit == SpeedUnit::MegaBitsPerSec,
+                    );
+                    let c = self.sidebar.storage_card().clone();
+                    self.sidebar
+                        .set_storage_stats(c.used_bytes, c.total_bytes, c.free_bytes, lbl);
                 }
             }
             return true;
         }
 
+        // 7. VirtualGrid
         if let Some(grid_hit) = self
             .grid
             .hit_test(x, y, self.rects.grid, self.filtered_rows.len())
@@ -985,12 +2023,59 @@ impl MainWindowController {
                 GridHitTarget::Row(vis_row) => {
                     self.grid
                         .click_row(vis_row, modifiers, self.filtered_rows.len());
+                    self.update_ribbon_action_states();
                 }
                 GridHitTarget::ColumnDivider(_) => {}
             }
             return true;
         }
-        search_was_focused
+
+        // 8. Footer Speed Pill click toggles MBps / Mbps
+        if self.rects.footer_speed_pill.contains(x, y) {
+            self.toggle_speed_unit();
+            return true;
+        }
+
+        search_was_focused || had_ribbon_dd
+    }
+
+    pub fn handle_right_click(&mut self, x: f32, y: f32, cfg: &AppConfig) -> bool {
+        self.cached_cfg = cfg.clone();
+        if self.router.is_open() {
+            return false;
+        }
+        self.ribbon.close_dropdown();
+        self.floating_popup = None;
+
+        if let Some(GridHitTarget::Row(vis_row)) =
+            self.grid
+                .hit_test(x, y, self.rects.grid, self.filtered_rows.len())
+        {
+            if let Some(data_idx) = self.grid.visual_to_data_index(vis_row)
+                && !self.grid.is_data_row_selected(data_idx)
+            {
+                self.grid.click_row(
+                    vis_row,
+                    GridKeyModifiers::default(),
+                    self.filtered_rows.len(),
+                );
+                self.update_ribbon_action_states();
+            }
+            self.open_row_context_menu(PointF::new(x, y), cfg);
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_context_menu_key(&mut self, cfg: &AppConfig) -> bool {
+        self.cached_cfg = cfg.clone();
+        if self.router.is_open() || self.primary_selected_row().is_none() {
+            return false;
+        }
+        self.ribbon.close_dropdown();
+        let anchor = PointF::new(self.rects.grid.x + 80.0, self.rects.grid.y + 42.0);
+        self.open_row_context_menu(anchor, cfg);
+        true
     }
 
     pub fn handle_double_click(&mut self, x: f32, y: f32, cfg: &AppConfig) -> bool {
@@ -1003,7 +2088,11 @@ impl MainWindowController {
             && let Some(data_idx) = self.grid.visual_to_data_index(vis_row)
             && let Some(row) = self.filtered_rows.get(data_idx).cloned()
         {
-            self.router.open(DialogId::Progress, cfg, Some(&row));
+            if row.status == DownloadStatus::Completed {
+                self.queue_open_completed_row(&row, false);
+            } else {
+                self.router.open(DialogId::Progress, cfg, Some(&row));
+            }
             return true;
         }
         false
@@ -1013,6 +2102,7 @@ impl MainWindowController {
         if self.router.is_open() {
             return self.router.handle_wheel(delta_lines);
         }
+        self.floating_popup = None;
         self.grid.scroll_by(
             -delta_lines * self.grid.row_height() * 3.0,
             self.filtered_rows.len(),
@@ -1053,16 +2143,58 @@ impl MainWindowController {
         const VK_DOWN: u16 = 0x28;
         const VK_DELETE: u16 = 0x2E;
         const VK_BACK: u16 = 0x08;
+        const VK_F: u16 = 0x46;
+        const VK_N: u16 = 0x4E;
+        const VK_U: u16 = 0x55;
+        const VK_B: u16 = 0x42;
         const VK_A: u16 = 0x41;
         const VK_C: u16 = 0x43;
         const VK_V: u16 = 0x56;
         const VK_X: u16 = 0x58;
+        const VK_F2: u16 = 0x71;
+        const VK_F3: u16 = 0x72;
+
+        self.cached_cfg = cfg.clone();
 
         if self.router.is_open() {
             let out = self
                 .router
                 .handle_key_down(vk, modifiers.ctrl, shift_down, cfg, clipboard);
             return self.apply_modal_outcome(out);
+        }
+
+        if vk == VK_ESCAPE {
+            if self.floating_popup.take().is_some() {
+                return true;
+            }
+            if self.ribbon.is_queues_dropdown_open() {
+                self.ribbon.close_dropdown();
+                return true;
+            }
+        }
+
+        if (modifiers.ctrl && vk == VK_F) || vk == VK_F3 {
+            self.floating_popup = None;
+            self.search_input.set_focused(true);
+            self.search_input.select_all();
+            return true;
+        }
+        if modifiers.ctrl && vk == VK_N {
+            self.floating_popup = None;
+            self.router.open(DialogId::AddDownload, cfg, None);
+            return true;
+        }
+        if modifiers.ctrl && vk == VK_U {
+            self.floating_popup = None;
+            self.pending_commands
+                .push(EngineCommand::CheckForUpdates { force: true });
+            self.router.open(DialogId::AutoUpdater, cfg, None);
+            return true;
+        }
+        if modifiers.ctrl && shift_down && vk == VK_B {
+            self.floating_popup = None;
+            self.pending_minimize_to_tray = true;
+            return true;
         }
 
         if self.search_input.focused() {
@@ -1084,55 +2216,112 @@ impl MainWindowController {
                 _ => None,
             };
             if let Some(k) = key {
-                return self.search_input.handle_key(k, shift_down, clipboard);
+                let changed = self.search_input.handle_key(k, shift_down, clipboard);
+                if matches!(
+                    k,
+                    TextInputKey::Backspace
+                        | TextInputKey::Delete
+                        | TextInputKey::Paste
+                        | TextInputKey::Cut
+                ) {
+                    self.rebuild_filtered_rows_from_cache();
+                    self.update_ribbon_action_states();
+                }
+                return changed;
             }
         }
 
         match vk {
-            VK_UP => self.grid.handle_key(
-                GridNavKey::Up,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
-            VK_DOWN => self.grid.handle_key(
-                GridNavKey::Down,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
-            VK_PRIOR => self.grid.handle_key(
-                GridNavKey::PageUp,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
-            VK_NEXT => self.grid.handle_key(
-                GridNavKey::PageDown,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
-            VK_HOME => self.grid.handle_key(
-                GridNavKey::Home,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
-            VK_END => self.grid.handle_key(
-                GridNavKey::End,
-                modifiers,
-                self.filtered_rows.len(),
-                self.rects.grid,
-            ),
+            VK_UP => {
+                let r = self.grid.handle_key(
+                    GridNavKey::Up,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
+            VK_DOWN => {
+                let r = self.grid.handle_key(
+                    GridNavKey::Down,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
+            VK_PRIOR => {
+                let r = self.grid.handle_key(
+                    GridNavKey::PageUp,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
+            VK_NEXT => {
+                let r = self.grid.handle_key(
+                    GridNavKey::PageDown,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
+            VK_HOME => {
+                let r = self.grid.handle_key(
+                    GridNavKey::Home,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
+            VK_END => {
+                let r = self.grid.handle_key(
+                    GridNavKey::End,
+                    modifiers,
+                    self.filtered_rows.len(),
+                    self.rects.grid,
+                );
+                if r {
+                    self.update_ribbon_action_states();
+                }
+                r
+            }
             VK_A if modifiers.ctrl => {
                 self.grid.select_all(self.filtered_rows.len());
+                self.update_ribbon_action_states();
                 true
             }
             VK_DELETE => {
                 let selected = self.selected_rows();
                 if !selected.is_empty() {
-                    self.router.open_delete_confirm(selected);
+                    self.router
+                        .open_delete_confirm_with_mode(selected, shift_down);
+                    true
+                } else {
+                    false
+                }
+            }
+            VK_F2 => {
+                if let Some(row) = self.primary_selected_row().cloned() {
+                    self.router.open(DialogId::Properties, cfg, Some(&row));
                     true
                 } else {
                     false
@@ -1140,7 +2329,7 @@ impl MainWindowController {
             }
             VK_SPACE => {
                 for row in self.selected_rows() {
-                    if row.is_active {
+                    if is_row_active(&row) {
                         self.pending_commands
                             .push(EngineCommand::Pause { target: row.id });
                     } else if row.status != DownloadStatus::Completed {
@@ -1152,7 +2341,11 @@ impl MainWindowController {
             }
             VK_RETURN => {
                 if let Some(row) = self.primary_selected_row().cloned() {
-                    self.router.open(DialogId::Progress, cfg, Some(&row));
+                    if row.status == DownloadStatus::Completed {
+                        self.queue_open_completed_row(&row, false);
+                    } else {
+                        self.router.open(DialogId::Progress, cfg, Some(&row));
+                    }
                     true
                 } else {
                     false
@@ -1177,11 +2370,1865 @@ impl MainWindowController {
             return out.needs_render;
         }
         if self.search_input.focused() && !ch.is_control() {
-            return self
+            let changed = self
                 .search_input
                 .handle_key(TextInputKey::Char(ch), false, clipboard);
+            if changed {
+                self.rebuild_filtered_rows_from_cache();
+                self.update_ribbon_action_states();
+            }
+            return changed;
         }
         false
+    }
+
+    fn handle_header_pill_click(&mut self, pill: WorkspacePillId, rect: RectF, cfg: &AppConfig) {
+        match pill {
+            WorkspacePillId::Torrent => {
+                let selected = self.primary_selected_row().cloned();
+                self.router
+                    .open(DialogId::TorrentInspector, cfg, selected.as_ref());
+            }
+            WorkspacePillId::MediaYt => {
+                self.router.open(DialogId::MediaHelpers, cfg, None);
+            }
+            WorkspacePillId::Rss => {
+                self.router.open(DialogId::RssFeedManager, cfg, None);
+            }
+            WorkspacePillId::Folder => {
+                self.queue_open_selected_or_default_folder();
+            }
+            WorkspacePillId::RemoteQr => {
+                self.router.open(DialogId::LanRemotePairing, cfg, None);
+                self.pending_commands
+                    .extend(self.router.take_pending_commands());
+            }
+            WorkspacePillId::Update => {
+                self.router.open(DialogId::AutoUpdater, cfg, None);
+            }
+            WorkspacePillId::OverflowMenu => {
+                self.open_overflow_popup(PointF::new(rect.x, rect.bottom() + 2.0), cfg);
+            }
+        }
+    }
+
+    fn open_menubar_popup(&mut self, id: MenuBarId, cfg: &AppConfig) {
+        let rect = self.rects.menubar_items[id as usize];
+        let entries = match id {
+            MenuBarId::Tasks => build_tasks_menu(cfg, self.drop_target_state.visible),
+            MenuBarId::File => self.build_file_menu(),
+            MenuBarId::Downloads => self.build_downloads_menu(cfg),
+            MenuBarId::View => self.build_view_menu(cfg),
+            MenuBarId::Help => build_help_menu(),
+            MenuBarId::Registration => build_registration_menu(),
+        };
+        self.floating_popup = Some(FloatingPopup::new(
+            PopupOrigin::MenuBar(id),
+            PointF::new(rect.x, self.rects.menubar.bottom()),
+            entries,
+        ));
+    }
+
+    fn open_overflow_popup(&mut self, anchor: PointF, cfg: &AppConfig) {
+        let entries = self.build_overflow_menu(cfg);
+        self.floating_popup = Some(FloatingPopup::new(
+            PopupOrigin::OverflowButton,
+            anchor,
+            entries,
+        ));
+    }
+
+    fn open_row_context_menu(&mut self, anchor: PointF, cfg: &AppConfig) {
+        let entries = self.build_row_context_menu(cfg);
+        self.floating_popup = Some(FloatingPopup::new(
+            PopupOrigin::RowContextMenu,
+            anchor,
+            entries,
+        ));
+    }
+
+    fn layout_floating_popup(&mut self, client_bounds: RectF) {
+        if let Some(ref mut popup) = self.floating_popup {
+            popup.compute_layout(client_bounds);
+        }
+    }
+
+    fn hit_test_floating_popup_click(&self, x: f32, y: f32) -> Option<MenuAction> {
+        let popup = self.floating_popup.as_ref()?;
+        if let Some(sub_rect) = popup.sub_rect
+            && sub_rect.contains(x, y)
+            && let Some(open_sub_idx) = popup.open_sub_idx
+            && let Some(PopupEntry::Submenu { children, .. }) = popup.entries.get(open_sub_idx)
+        {
+            for (ci, rect_opt) in popup.sub_item_rects.iter().enumerate() {
+                if rect_opt.is_some_and(|r| r.contains(x, y))
+                    && let Some(PopupEntry::Action {
+                        enabled: true,
+                        action,
+                        ..
+                    }) = children.get(ci)
+                {
+                    return Some(action.clone());
+                }
+            }
+        }
+        if popup.main_rect.contains(x, y) {
+            for (idx, rect_opt) in popup.item_rects.iter().enumerate() {
+                if rect_opt.is_some_and(|r| r.contains(x, y))
+                    && let Some(PopupEntry::Action {
+                        enabled: true,
+                        action,
+                        ..
+                    }) = popup.entries.get(idx)
+                {
+                    return Some(action.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn build_file_menu(&self) -> Vec<PopupEntry> {
+        let (has_sel, can_resume, can_stop, _, _) = self.selection_capabilities();
+        let can_open_completed = self
+            .selected_rows()
+            .iter()
+            .any(|r| r.status == DownloadStatus::Completed);
+        vec![
+            act(
+                "Stop download",
+                None,
+                false,
+                can_stop,
+                MenuAction::StopSelected,
+            ),
+            act(
+                "Resume download",
+                None,
+                false,
+                can_resume,
+                MenuAction::ResumeSelected,
+            ),
+            act(
+                "Show live progress window",
+                None,
+                false,
+                has_sel,
+                MenuAction::OpenProgressSelected,
+            ),
+            PopupEntry::Separator,
+            act(
+                "Open",
+                Some("Enter"),
+                false,
+                can_open_completed,
+                MenuAction::OpenCompletedFile { open_with: false },
+            ),
+            act(
+                "Open With...",
+                None,
+                false,
+                can_open_completed,
+                MenuAction::OpenCompletedFile { open_with: true },
+            ),
+            act(
+                "Open folder",
+                None,
+                false,
+                true,
+                MenuAction::OpenFolderSelectedOrDefault,
+            ),
+            PopupEntry::Separator,
+            act(
+                "Redownload",
+                None,
+                false,
+                has_sel,
+                MenuAction::RedownloadSelected,
+            ),
+            act(
+                "Refresh download address...",
+                None,
+                false,
+                has_sel,
+                MenuAction::RefreshAddressSelected,
+            ),
+            act(
+                "Remove",
+                Some("Del"),
+                false,
+                has_sel,
+                MenuAction::RemoveSelected {
+                    prompt: true,
+                    delete_from_disk: false,
+                },
+            ),
+            act(
+                "Remove + delete file from disk...",
+                Some("Shift+Del"),
+                false,
+                has_sel,
+                MenuAction::RemoveSelected {
+                    prompt: true,
+                    delete_from_disk: true,
+                },
+            ),
+            PopupEntry::Separator,
+            act(
+                "Properties...",
+                Some("Alt+Enter"),
+                false,
+                has_sel,
+                MenuAction::OpenPropertiesSelected,
+            ),
+        ]
+    }
+
+    fn build_downloads_menu(&self, cfg: &AppConfig) -> Vec<PopupEntry> {
+        let start_children =
+            build_start_queue_entries(&self.cached_all_items, self.ribbon.queue_items());
+        let stop_children = build_stop_queue_entries(self.ribbon.queue_items());
+        let mq = cfg
+            .queues
+            .iter()
+            .find(|q| q.queue_name.eq_ignore_ascii_case("Main Download Queue"))
+            .or_else(|| cfg.queues.first());
+        let exit_done = mq.is_some_and(|q| q.exit_app_when_done);
+        let shutdown_done = mq.is_some_and(|q| {
+            q.system_power_action_when_done
+                .eq_ignore_ascii_case("Shutdown")
+        });
+
+        vec![
+            act(
+                "Pause all",
+                None,
+                false,
+                self.last_snapshot_any_running,
+                MenuAction::PauseAllDownloads,
+            ),
+            act(
+                "Delete all completed",
+                None,
+                false,
+                true,
+                MenuAction::DeleteAllCompleted,
+            ),
+            act(
+                "Find...",
+                Some("Ctrl+F"),
+                false,
+                true,
+                MenuAction::FocusSearch,
+            ),
+            PopupEntry::Separator,
+            act(
+                "Scheduler...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::Scheduler),
+            ),
+            PopupEntry::Submenu {
+                label: "Start Now".to_string(),
+                enabled: true,
+                children: start_children,
+            },
+            PopupEntry::Submenu {
+                label: "Stop".to_string(),
+                enabled: true,
+                children: stop_children,
+            },
+            PopupEntry::Separator,
+            PopupEntry::Submenu {
+                label: "Speed Limiter".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "Turn On",
+                        None,
+                        self.speed_limit_enabled,
+                        true,
+                        MenuAction::SetSpeedLimiterEnabled(true),
+                    ),
+                    act(
+                        "Turn Off",
+                        None,
+                        !self.speed_limit_enabled,
+                        true,
+                        MenuAction::SetSpeedLimiterEnabled(false),
+                    ),
+                    PopupEntry::Separator,
+                    act(
+                        "Settings...",
+                        None,
+                        false,
+                        true,
+                        MenuAction::OpenDialog(DialogId::SpeedLimiter),
+                    ),
+                ],
+            },
+            PopupEntry::Submenu {
+                label: "Options on completion".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "Exit MHS Download Manager when done",
+                        None,
+                        exit_done,
+                        true,
+                        MenuAction::ToggleCompletionExitApp,
+                    ),
+                    act(
+                        "Hang up modem / VPN when done",
+                        None,
+                        cfg.hang_up_when_done,
+                        true,
+                        MenuAction::ToggleCompletionHangUp,
+                    ),
+                    act(
+                        "Shut down computer when done",
+                        None,
+                        shutdown_done,
+                        true,
+                        MenuAction::ToggleCompletionShutdown,
+                    ),
+                ],
+            },
+            PopupEntry::Separator,
+            act(
+                "Options...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::Options),
+            ),
+        ]
+    }
+
+    fn build_view_menu(&self, cfg: &AppConfig) -> Vec<PopupEntry> {
+        let scales = [90, 100, 115, 125, 150, 175, 200];
+        let scale_children = scales
+            .into_iter()
+            .map(|pct| {
+                let label = if pct == 100 {
+                    "100% (Default)".to_string()
+                } else {
+                    format!("{pct}%")
+                };
+                act(
+                    &label,
+                    None,
+                    cfg.ui_scale_percent == pct,
+                    true,
+                    MenuAction::SelectUiScale(pct),
+                )
+            })
+            .collect();
+
+        let theme_children = self
+            .available_themes
+            .iter()
+            .map(|t| {
+                act(
+                    t,
+                    None,
+                    cfg.theme_name.eq_ignore_ascii_case(t),
+                    true,
+                    MenuAction::SelectTheme(t.clone()),
+                )
+            })
+            .collect();
+
+        vec![
+            act(
+                "Show Categories / Transfers Sidebar",
+                None,
+                self.sidebar_visible,
+                true,
+                MenuAction::ToggleSidebar,
+            ),
+            PopupEntry::Submenu {
+                label: "Toolbar".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "Show Top Icon Toolbar",
+                        None,
+                        self.ribbon.is_visible(),
+                        true,
+                        MenuAction::ToggleRibbonVisible,
+                    ),
+                    PopupEntry::Separator,
+                    act(
+                        "Large Gradient Icons",
+                        None,
+                        self.ribbon.is_visible() && !self.ribbon.is_compact_mode(),
+                        true,
+                        MenuAction::SetRibbonCompact(false),
+                    ),
+                    act(
+                        "Compact Icons",
+                        None,
+                        self.ribbon.is_visible() && self.ribbon.is_compact_mode(),
+                        true,
+                        MenuAction::SetRibbonCompact(true),
+                    ),
+                ],
+            },
+            act(
+                "Show Floating Drop Target",
+                None,
+                self.drop_target_state.visible,
+                true,
+                MenuAction::ToggleDropTarget,
+            ),
+            PopupEntry::Separator,
+            PopupEntry::Submenu {
+                label: "Arrange Files".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "By Order Added",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::Index),
+                        true,
+                        MenuAction::SortBy(GridColumnId::Index),
+                    ),
+                    act(
+                        "By File Name",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::FileName),
+                        true,
+                        MenuAction::SortBy(GridColumnId::FileName),
+                    ),
+                    act(
+                        "By Size",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::Size),
+                        true,
+                        MenuAction::SortBy(GridColumnId::Size),
+                    ),
+                    act(
+                        "By Progress",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::Progress),
+                        true,
+                        MenuAction::SortBy(GridColumnId::Progress),
+                    ),
+                    act(
+                        "By Speed",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::Speed),
+                        true,
+                        MenuAction::SortBy(GridColumnId::Speed),
+                    ),
+                    act(
+                        "By Status",
+                        None,
+                        self.grid.sort_column() == Some(GridColumnId::Status),
+                        true,
+                        MenuAction::SortBy(GridColumnId::Status),
+                    ),
+                ],
+            },
+            PopupEntry::Submenu {
+                label: "Theme".to_string(),
+                enabled: true,
+                children: theme_children,
+            },
+            PopupEntry::Submenu {
+                label: "UI Scale".to_string(),
+                enabled: true,
+                children: scale_children,
+            },
+            PopupEntry::Separator,
+            act(
+                "Minimize to Background (System Tray)",
+                Some("Ctrl+Shift+B"),
+                false,
+                true,
+                MenuAction::MinimizeToBackgroundTray,
+            ),
+        ]
+    }
+
+    fn build_overflow_menu(&self, cfg: &AppConfig) -> Vec<PopupEntry> {
+        vec![
+            act(
+                "Add New Download (Ctrl+N)...",
+                None,
+                false,
+                true,
+                MenuAction::OpenAddUrlEmpty,
+            ),
+            act(
+                "Add BitTorrent / Magnet (.torrent)...",
+                None,
+                false,
+                true,
+                MenuAction::OpenTorrent,
+            ),
+            act(
+                "Video / Playlist, Subtitles & Gallery Downloader...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::MediaHelpers),
+            ),
+            act(
+                "RSS / Atom Feed Reader & Auto-Downloader...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::RssFeedManager),
+            ),
+            act(
+                "Add Batch Download (Wildcard *)...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::BatchDownload),
+            ),
+            act(
+                "Add Batch from Clipboard",
+                None,
+                false,
+                true,
+                MenuAction::AddBatchFromClipboard,
+            ),
+            act(
+                "Run Site Grabber...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::SiteGrabber),
+            ),
+            PopupEntry::Separator,
+            act(
+                "LAN Remote Web UI & Mobile Pairing (QR)...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::LanRemotePairing),
+            ),
+            act(
+                "Checksum Verifier & Safe Archive Extractor...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::ChecksumTool),
+            ),
+            PopupEntry::Separator,
+            act(
+                "Start Main Queue",
+                None,
+                false,
+                true,
+                MenuAction::StartQueue("Main Download Queue".to_string()),
+            ),
+            act(
+                "Stop Main Queue",
+                None,
+                false,
+                true,
+                MenuAction::StopQueue("Main Download Queue".to_string()),
+            ),
+            act(
+                "Scheduler & Queues...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::Scheduler),
+            ),
+            act(
+                "Delete All Completed",
+                None,
+                false,
+                true,
+                MenuAction::DeleteAllCompleted,
+            ),
+            PopupEntry::Separator,
+            PopupEntry::Submenu {
+                label: "Import / Export".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "Export to IDM (.ef2)...",
+                        None,
+                        false,
+                        true,
+                        MenuAction::OpenImportExport,
+                    ),
+                    act(
+                        "Export to Text (.txt)...",
+                        None,
+                        false,
+                        true,
+                        MenuAction::OpenImportExport,
+                    ),
+                    PopupEntry::Separator,
+                    act(
+                        "Import (.ef2 / .txt)...",
+                        None,
+                        false,
+                        true,
+                        MenuAction::OpenImportExport,
+                    ),
+                ],
+            },
+            PopupEntry::Submenu {
+                label: "View & Theme".to_string(),
+                enabled: true,
+                children: vec![
+                    act(
+                        "Toggle Transfers Sidebar",
+                        None,
+                        self.sidebar_visible,
+                        true,
+                        MenuAction::ToggleSidebar,
+                    ),
+                    act(
+                        if cfg.dark_mode {
+                            "Switch to Classic Light Theme"
+                        } else {
+                            "Switch to Obsidian Dark Theme"
+                        },
+                        None,
+                        false,
+                        true,
+                        MenuAction::ToggleDarkLightTheme,
+                    ),
+                    act(
+                        "Show Floating Drop Target",
+                        None,
+                        self.drop_target_state.visible,
+                        true,
+                        MenuAction::ToggleDropTarget,
+                    ),
+                ],
+            },
+            act(
+                "Options & Settings...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::Options),
+            ),
+            act(
+                "Check for Updates (GitHub Releases)... (Ctrl+U)",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::AutoUpdater),
+            ),
+            PopupEntry::Separator,
+            act(
+                "Open Browser Extension Folder...",
+                None,
+                false,
+                true,
+                MenuAction::OpenExtensionFolder,
+            ),
+            act(
+                "Browser Extension Setup Guide",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::About),
+            ),
+            act(
+                "About Mehedi Hasan Shihab...",
+                None,
+                false,
+                true,
+                MenuAction::OpenDialog(DialogId::About),
+            ),
+            PopupEntry::Separator,
+            act("Exit Application", None, false, true, MenuAction::ExitApp),
+        ]
+    }
+
+    fn build_row_context_menu(&self, cfg: &AppConfig) -> Vec<PopupEntry> {
+        let (has_sel, can_resume, can_stop, _, is_torrent) = self.selection_capabilities();
+        let can_open_completed = self
+            .selected_rows()
+            .iter()
+            .any(|r| r.status == DownloadStatus::Completed);
+
+        let mut move_children = vec![act(
+            "(None \u{2014} Direct)",
+            None,
+            false,
+            has_sel,
+            MenuAction::MoveToQueue(String::new()),
+        )];
+        for q in &cfg.queues {
+            move_children.push(act(
+                &q.queue_name,
+                None,
+                false,
+                has_sel,
+                MenuAction::MoveToQueue(q.queue_name.clone()),
+            ));
+        }
+
+        let mut items = vec![
+            act(
+                "Resume Download",
+                None,
+                false,
+                can_resume,
+                MenuAction::ResumeSelected,
+            ),
+            act(
+                "Stop Download",
+                None,
+                false,
+                can_stop,
+                MenuAction::StopSelected,
+            ),
+            act(
+                "Show Live Progress Window",
+                None,
+                false,
+                has_sel,
+                MenuAction::OpenProgressSelected,
+            ),
+            PopupEntry::Separator,
+            act(
+                "Open",
+                None,
+                false,
+                can_open_completed,
+                MenuAction::OpenCompletedFile { open_with: false },
+            ),
+            act(
+                "Open With...",
+                None,
+                false,
+                can_open_completed,
+                MenuAction::OpenCompletedFile { open_with: true },
+            ),
+            act(
+                "Open Folder",
+                None,
+                false,
+                has_sel,
+                MenuAction::OpenFolderSelectedOrDefault,
+            ),
+            PopupEntry::Separator,
+            act(
+                "Refresh Download Address...",
+                None,
+                false,
+                has_sel,
+                MenuAction::RefreshAddressSelected,
+            ),
+            act(
+                "Redownload from Beginning",
+                None,
+                false,
+                has_sel,
+                MenuAction::RedownloadSelected,
+            ),
+        ];
+        if is_torrent {
+            items.push(act(
+                "Force Recheck Torrent (SHA-1)",
+                None,
+                false,
+                true,
+                MenuAction::ForceRecheckTorrent,
+            ));
+        }
+        items.push(PopupEntry::Submenu {
+            label: "Move to Queue".to_string(),
+            enabled: has_sel,
+            children: move_children,
+        });
+        items.extend([
+            PopupEntry::Separator,
+            act(
+                "Remove from List",
+                None,
+                false,
+                has_sel,
+                MenuAction::RemoveSelected {
+                    prompt: false,
+                    delete_from_disk: false,
+                },
+            ),
+            act(
+                "Remove + Delete File from Disk...",
+                None,
+                false,
+                has_sel,
+                MenuAction::RemoveSelected {
+                    prompt: true,
+                    delete_from_disk: true,
+                },
+            ),
+            PopupEntry::Separator,
+            act(
+                "Properties...",
+                None,
+                false,
+                has_sel,
+                MenuAction::OpenPropertiesSelected,
+            ),
+        ]);
+        items
+    }
+
+    fn execute_menu_action(
+        &mut self,
+        action: MenuAction,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
+    ) {
+        match action {
+            MenuAction::OpenDialog(id) => {
+                if id == DialogId::Scheduler {
+                    self.router.open_scheduler(cfg, &self.filtered_rows);
+                } else {
+                    let row = self.primary_selected_row().cloned();
+                    self.router.open(id, cfg, row.as_ref());
+                    self.pending_commands
+                        .extend(self.router.take_pending_commands());
+                }
+            }
+            MenuAction::OpenAddUrlEmpty => {
+                self.router.open(DialogId::AddDownload, cfg, None);
+            }
+            MenuAction::AddBatchFromClipboard => {
+                if let Some(raw) = clipboard.get_text() {
+                    let urls = extract_batch_urls_from_text(&raw);
+                    if urls.is_empty() {
+                        self.status_message =
+                            "No HTTP/FTP/Magnet URLs found in clipboard".to_string();
+                    } else {
+                        let count = urls.len();
+                        let links = urls
+                            .into_iter()
+                            .map(|url| BatchLinkEntry {
+                                url,
+                                text: "Clipboard URL".to_string(),
+                                ..Default::default()
+                            })
+                            .collect();
+                        self.pending_commands
+                            .push(EngineCommand::add_batch(BatchCaptureRequest {
+                                links,
+                                start_immediately: true,
+                                ..Default::default()
+                            }));
+                        self.status_message = format!("Queued {count} URL(s) from clipboard");
+                    }
+                }
+            }
+            MenuAction::OpenTorrent => {
+                let row = self.primary_selected_row().cloned();
+                self.router
+                    .open(DialogId::TorrentInspector, cfg, row.as_ref());
+            }
+            MenuAction::OpenImportExport => {
+                self.router.open_import_export(&self.cached_all_items);
+            }
+            MenuAction::ToggleDropTarget => {
+                let next_vis = !self.drop_target_state.visible;
+                self.drop_target_state.visible = next_vis;
+                self.pending_toggle_drop_target = Some(next_vis);
+                let mut updated = cfg.clone();
+                updated.show_floating_drop_target = next_vis;
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::ExitApp => {
+                self.pending_exit = true;
+                self.pending_commands.push(EngineCommand::Shutdown);
+            }
+            MenuAction::StopSelected => {
+                self.dispatch_ribbon_action(RibbonActionId::Stop, cfg);
+            }
+            MenuAction::ResumeSelected => {
+                self.dispatch_ribbon_action(RibbonActionId::Resume, cfg);
+            }
+            MenuAction::OpenProgressSelected => {
+                if let Some(row) = self.primary_selected_row().cloned() {
+                    self.router.open(DialogId::Progress, cfg, Some(&row));
+                }
+            }
+            MenuAction::OpenCompletedFile { open_with } => {
+                if let Some(row) = self
+                    .selected_rows()
+                    .into_iter()
+                    .find(|r| r.status == DownloadStatus::Completed)
+                {
+                    self.queue_open_completed_row(&row, open_with);
+                }
+            }
+            MenuAction::OpenFolderSelectedOrDefault => {
+                self.queue_open_selected_or_default_folder();
+            }
+            MenuAction::RefreshAddressSelected => {
+                if let Some(row) = self.primary_selected_row().cloned() {
+                    self.router.open(DialogId::AddDownload, cfg, Some(&row));
+                }
+            }
+            MenuAction::RedownloadSelected => {
+                if let Some(row) = self.primary_selected_row().cloned() {
+                    self.pending_commands.push(EngineCommand::Pause {
+                        target: row.id.clone(),
+                    });
+                    self.pending_commands.push(EngineCommand::Remove {
+                        id: row.id.clone(),
+                        delete_file: false,
+                    });
+                    self.pending_commands
+                        .push(EngineCommand::add_download(AddDownloadRequest {
+                            url: row.url,
+                            file_name: Some(row.file_name),
+                            save_directory: (!row.save_directory.is_empty())
+                                .then_some(row.save_directory),
+                            category: (!row.category_name.is_empty()).then_some(row.category_name),
+                            queue: (!row.queue_name.is_empty()).then_some(row.queue_name),
+                            max_connections: Some(row.max_connections.max(1)),
+                            incognito: row.is_private,
+                            start_immediately: true,
+                            ..Default::default()
+                        }));
+                }
+            }
+            MenuAction::ForceRecheckTorrent => {
+                if let Some(row) = self.primary_selected_row().cloned()
+                    && row.is_torrent
+                {
+                    if row.status == DownloadStatus::Completed {
+                        self.router.open_torrent_source(&row.url);
+                    } else {
+                        self.pending_commands.push(EngineCommand::Pause {
+                            target: row.id.clone(),
+                        });
+                        self.pending_commands
+                            .push(EngineCommand::Resume { target: row.id });
+                    }
+                }
+            }
+            MenuAction::MoveToQueue(q_name) => {
+                if q_name.is_empty() {
+                    for row in self.selected_rows() {
+                        if row.status != DownloadStatus::Completed {
+                            self.pending_commands
+                                .push(EngineCommand::Resume { target: row.id });
+                        }
+                    }
+                } else {
+                    self.router.open_scheduler(cfg, &self.filtered_rows);
+                    self.status_message =
+                        format!("Manage queue assignment in Scheduler ({q_name})");
+                }
+            }
+            MenuAction::RemoveSelected {
+                prompt,
+                delete_from_disk,
+            } => {
+                let selected = self.selected_rows();
+                if !selected.is_empty() {
+                    if prompt {
+                        self.router
+                            .open_delete_confirm_with_mode(selected, delete_from_disk);
+                    } else {
+                        for row in selected {
+                            self.pending_commands.push(EngineCommand::Remove {
+                                id: row.id,
+                                delete_file: delete_from_disk,
+                            });
+                        }
+                    }
+                }
+            }
+            MenuAction::OpenPropertiesSelected => {
+                if let Some(row) = self.primary_selected_row().cloned() {
+                    self.router.open(DialogId::Properties, cfg, Some(&row));
+                }
+            }
+            MenuAction::PauseAllDownloads => {
+                self.dispatch_ribbon_action(RibbonActionId::StopAll, cfg);
+            }
+            MenuAction::DeleteAllCompleted => {
+                self.delete_all_completed();
+            }
+            MenuAction::FocusSearch => {
+                self.search_input.set_focused(true);
+                self.search_input.select_all();
+            }
+            MenuAction::StartQueue(q) => {
+                self.pending_commands
+                    .push(EngineCommand::StartQueue { queue_name: q });
+            }
+            MenuAction::StopQueue(q) => {
+                self.pending_commands
+                    .push(EngineCommand::StopQueue { queue_name: q });
+            }
+            MenuAction::StopAllQueues => {
+                self.pending_commands.push(EngineCommand::StopQueue {
+                    queue_name: "all".to_string(),
+                });
+            }
+            MenuAction::SetSpeedLimiterEnabled(enabled) => {
+                self.speed_limit_enabled = enabled;
+                self.cached_cfg.global_speed_limiter_enabled = enabled;
+                let limit_kbps = self.speed_limit_kbps.max(cfg.global_speed_limit_kb).max(1);
+                self.pending_commands
+                    .push(EngineCommand::SetGlobalSpeedLimit {
+                        enabled,
+                        limit_kbps,
+                    });
+            }
+            MenuAction::ToggleCompletionExitApp => {
+                let mut updated = cfg.clone();
+                if let Some(mq) = find_main_queue_mut(&mut updated) {
+                    mq.exit_app_when_done = !mq.exit_app_when_done;
+                    self.cached_cfg = updated.clone();
+                    self.pending_commands
+                        .push(EngineCommand::update_config(updated));
+                }
+            }
+            MenuAction::ToggleCompletionHangUp => {
+                let mut updated = cfg.clone();
+                updated.hang_up_when_done = !updated.hang_up_when_done;
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::ToggleCompletionShutdown => {
+                let mut updated = cfg.clone();
+                if let Some(mq) = find_main_queue_mut(&mut updated) {
+                    let is_sd = mq
+                        .system_power_action_when_done
+                        .eq_ignore_ascii_case("Shutdown");
+                    mq.system_power_action_when_done = if is_sd {
+                        "None".to_string()
+                    } else {
+                        "Shutdown".to_string()
+                    };
+                    self.cached_cfg = updated.clone();
+                    self.pending_commands
+                        .push(EngineCommand::update_config(updated));
+                }
+            }
+            MenuAction::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.last_layout_bounds = None;
+                let mut updated = cfg.clone();
+                updated.show_categories_panel = self.sidebar_visible;
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::ToggleRibbonVisible => {
+                self.ribbon.set_visible(!self.ribbon.is_visible());
+                self.last_layout_bounds = None;
+            }
+            MenuAction::SetRibbonCompact(compact) => {
+                self.ribbon.set_visible(true);
+                self.ribbon.set_compact_mode(compact);
+                self.last_layout_bounds = None;
+            }
+            MenuAction::SortBy(col) => {
+                self.grid.toggle_sort(&self.filtered_rows, col);
+            }
+            MenuAction::SelectTheme(name) => {
+                let mut updated = cfg.clone();
+                let preset = ThemeRegistry::new(self.base_dir.as_deref()).resolve(&name);
+                updated.theme_name = preset.name.clone();
+                updated.dark_mode = preset.is_dark();
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::ToggleDarkLightTheme => {
+                let target = if cfg.dark_mode {
+                    "Classic Light"
+                } else {
+                    "Obsidian Dark"
+                };
+                let mut updated = cfg.clone();
+                let preset = ThemeRegistry::new(self.base_dir.as_deref()).resolve(target);
+                updated.theme_name = preset.name.clone();
+                updated.dark_mode = preset.is_dark();
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::SelectUiScale(pct) => {
+                let clamped = pct.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+                let mut updated = cfg.clone();
+                updated.ui_scale_percent = clamped;
+                self.cached_cfg = updated.clone();
+                self.pending_commands
+                    .push(EngineCommand::update_config(updated));
+            }
+            MenuAction::MinimizeToBackgroundTray => {
+                self.pending_minimize_to_tray = true;
+            }
+            MenuAction::OpenExtensionFolder => {
+                if let Some(ext_dir) = resolve_extension_dir() {
+                    let ext_str = ext_dir.to_string_lossy().into_owned();
+                    clipboard.set_text(&ext_str);
+                    self.pending_clipboard_set = Some(ext_str);
+                    self.last_shell_open_request = Some(ext_dir.clone());
+                    self.pending_shell_open = Some(ext_dir.clone());
+                    self.pending_shell_action = Some(ShellActionRequest::OpenFolder(ext_dir));
+                } else {
+                    self.router.open(DialogId::About, cfg, None);
+                }
+            }
+            MenuAction::OpenGitHubSuffix(suffix) => {
+                let slug = normalize_repo_slug(&cfg.update_repo_slug);
+                let url = format!("https://github.com/{slug}{suffix}");
+                if validate_external_uri(&url, false).is_ok() {
+                    self.pending_shell_action = Some(ShellActionRequest::OpenExternalUrl(url));
+                }
+            }
+        }
+    }
+
+    fn queue_open_completed_row(&mut self, row: &DownloadRowView, open_with: bool) {
+        let dir = Path::new(row.save_directory.trim());
+        let name = row.file_name.trim();
+        let target = if !row.save_directory.trim().is_empty() && !name.is_empty() {
+            dir.join(name)
+        } else {
+            self.downloads_root.join(name)
+        };
+        if target
+            .to_str()
+            .is_none_or(|s| s.chars().any(char::is_control) || is_unc_or_device_path(s))
+        {
+            return;
+        }
+        self.last_shell_open_request = Some(target.clone());
+        self.pending_shell_open = Some(target.clone());
+        self.pending_shell_action = Some(if open_with {
+            ShellActionRequest::OpenWith(target)
+        } else {
+            ShellActionRequest::OpenPath(target)
+        });
+    }
+
+    fn queue_open_selected_or_default_folder(&mut self) {
+        let folder = if let Some(row) = self.primary_selected_row() {
+            let trimmed = row.save_directory.trim();
+            if !trimmed.is_empty() && !is_unc_or_device_path(trimmed) {
+                PathBuf::from(trimmed)
+            } else {
+                self.downloads_root.clone()
+            }
+        } else {
+            self.downloads_root.clone()
+        };
+        if folder
+            .to_str()
+            .is_some_and(|s| !s.chars().any(char::is_control) && !is_unc_or_device_path(s))
+        {
+            self.last_shell_open_request = Some(folder.clone());
+            self.pending_shell_open = Some(folder.clone());
+            self.pending_shell_action = Some(ShellActionRequest::OpenFolder(folder));
+        }
+    }
+}
+
+trait SelTupleExt {
+    fn into_sel_tuple(self, can_open_completed: bool) -> (bool, bool, bool, bool, bool);
+}
+
+impl SelTupleExt for (bool, bool, bool, bool, bool) {
+    fn into_sel_tuple(self, _can_open_completed: bool) -> (bool, bool, bool, bool, bool) {
+        self
+    }
+}
+
+impl FloatingPopup {
+    fn new(origin: PopupOrigin, anchor: PointF, entries: Vec<PopupEntry>) -> Self {
+        let count = entries.len();
+        Self {
+            origin,
+            anchor,
+            entries,
+            hovered_idx: None,
+            open_sub_idx: None,
+            sub_hovered_idx: None,
+            main_rect: RectF::default(),
+            sub_rect: None,
+            item_rects: vec![None; count],
+            sub_item_rects: Vec::new(),
+        }
+    }
+
+    fn compute_layout(&mut self, bounds: RectF) {
+        let (menu_w, total_h) = measure_menu_box(&self.entries);
+        let x = self.anchor.x.clamp(
+            bounds.x + 4.0,
+            (bounds.right() - menu_w - 4.0).max(bounds.x + 4.0),
+        );
+        let mut y = self.anchor.y;
+        if y + total_h > bounds.bottom() - 4.0 {
+            y = (self.anchor.y - total_h).max(DEFAULT_CAPTION_HEIGHT_DIP + 2.0);
+        }
+        if y + total_h > bounds.bottom() - 4.0 {
+            y = (bounds.bottom() - total_h - 4.0).max(DEFAULT_CAPTION_HEIGHT_DIP + 2.0);
+        }
+        self.main_rect = RectF::new(x, y, menu_w, total_h);
+
+        self.item_rects.resize(self.entries.len(), None);
+        let mut cur_y = y + 4.0;
+        for (i, entry) in self.entries.iter().enumerate() {
+            match entry {
+                PopupEntry::Separator => {
+                    self.item_rects[i] = None;
+                    cur_y += POPUP_SEP_HEIGHT_DIP;
+                }
+                PopupEntry::Action { .. } | PopupEntry::Submenu { .. } => {
+                    self.item_rects[i] = Some(RectF::new(
+                        x + 2.0,
+                        cur_y,
+                        (menu_w - 4.0).max(20.0),
+                        POPUP_ROW_HEIGHT_DIP,
+                    ));
+                    cur_y += POPUP_ROW_HEIGHT_DIP;
+                }
+            }
+        }
+
+        self.sub_rect = None;
+        self.sub_item_rects.clear();
+        if let Some(sub_idx) = self.open_sub_idx
+            && let Some(PopupEntry::Submenu { children, .. }) = self.entries.get(sub_idx)
+            && let Some(Some(parent_row)) = self.item_rects.get(sub_idx)
+            && !children.is_empty()
+        {
+            let (sw, sh) = measure_menu_box(children);
+            let mut sx = self.main_rect.right() - 2.0;
+            if sx + sw > bounds.right() - 4.0 {
+                sx = (self.main_rect.x - sw + 2.0).max(bounds.x + 4.0);
+            }
+            let sy = (parent_row.y - 4.0).clamp(
+                DEFAULT_CAPTION_HEIGHT_DIP + 2.0,
+                (bounds.bottom() - sh - 4.0).max(DEFAULT_CAPTION_HEIGHT_DIP + 2.0),
+            );
+            let s_rect = RectF::new(sx, sy, sw, sh);
+            self.sub_rect = Some(s_rect);
+            self.sub_item_rects.resize(children.len(), None);
+            let mut cy = sy + 4.0;
+            for (ci, child) in children.iter().enumerate() {
+                match child {
+                    PopupEntry::Separator => {
+                        self.sub_item_rects[ci] = None;
+                        cy += POPUP_SEP_HEIGHT_DIP;
+                    }
+                    PopupEntry::Action { .. } | PopupEntry::Submenu { .. } => {
+                        self.sub_item_rects[ci] = Some(RectF::new(
+                            sx + 2.0,
+                            cy,
+                            (sw - 4.0).max(20.0),
+                            POPUP_ROW_HEIGHT_DIP,
+                        ));
+                        cy += POPUP_ROW_HEIGHT_DIP;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn measure_menu_box(entries: &[PopupEntry]) -> (f32, f32) {
+    let mut max_w = 180.0f32;
+    let mut total_h = 8.0f32;
+    for entry in entries {
+        match entry {
+            PopupEntry::Separator => total_h += POPUP_SEP_HEIGHT_DIP,
+            PopupEntry::Action {
+                label, shortcut, ..
+            } => {
+                total_h += POPUP_ROW_HEIGHT_DIP;
+                let lw = measure_approx_segoe_ui_dip(label, 11.8, false);
+                let sw = shortcut
+                    .map(|s| measure_approx_segoe_ui_dip(s, 10.8, false) + 18.0)
+                    .unwrap_or(0.0);
+                max_w = max_w.max(lw + sw + 54.0);
+            }
+            PopupEntry::Submenu { label, .. } => {
+                total_h += POPUP_ROW_HEIGHT_DIP;
+                let lw = measure_approx_segoe_ui_dip(label, 11.8, false);
+                max_w = max_w.max(lw + 64.0);
+            }
+        }
+    }
+    (max_w.min(410.0), total_h)
+}
+
+fn draw_floating_popup(popup: &FloatingPopup, draw_list: &mut DrawList) {
+    draw_menu_pane(
+        popup.main_rect,
+        &popup.entries,
+        &popup.item_rects,
+        popup.hovered_idx.or(popup.open_sub_idx),
+        draw_list,
+    );
+    if let (Some(sub_rect), Some(sub_idx)) = (popup.sub_rect, popup.open_sub_idx)
+        && let Some(PopupEntry::Submenu { children, .. }) = popup.entries.get(sub_idx)
+    {
+        draw_menu_pane(
+            sub_rect,
+            children,
+            &popup.sub_item_rects,
+            popup.sub_hovered_idx,
+            draw_list,
+        );
+    }
+}
+
+fn draw_menu_pane(
+    rect: RectF,
+    entries: &[PopupEntry],
+    item_rects: &[Option<RectF>],
+    hovered_idx: Option<usize>,
+    draw_list: &mut DrawList,
+) {
+    draw_list.fill_rounded_rect(rect, 6.0, ColorToken::DropdownSurface);
+    draw_list.stroke_rounded_rect(rect, 6.0, 1.0, ColorToken::DropdownBorder);
+
+    let label_style = TextDrawStyle::default()
+        .with_size(11.8)
+        .with_weight(400)
+        .with_alignment(TextAlignment::Leading);
+    let shortcut_style = TextDrawStyle::default()
+        .with_size(10.8)
+        .with_weight(400)
+        .with_alignment(TextAlignment::Trailing);
+
+    let mut cur_y = rect.y + 4.0;
+    for (idx, entry) in entries.iter().enumerate() {
+        match entry {
+            PopupEntry::Separator => {
+                let sy = cur_y + POPUP_SEP_HEIGHT_DIP * 0.5;
+                draw_list.draw_line(
+                    PointF::new(rect.x + 8.0, sy),
+                    PointF::new(rect.right() - 8.0, sy),
+                    1.0,
+                    ColorToken::DropdownSeparator,
+                );
+                cur_y += POPUP_SEP_HEIGHT_DIP;
+            }
+            PopupEntry::Action {
+                label,
+                shortcut,
+                checked,
+                enabled,
+                ..
+            } => {
+                let r = item_rects.get(idx).and_then(|o| *o).unwrap_or_else(|| {
+                    RectF::new(rect.x + 2.0, cur_y, rect.width - 4.0, POPUP_ROW_HEIGHT_DIP)
+                });
+                let hot = hovered_idx == Some(idx) && *enabled;
+                if hot {
+                    draw_list.fill_rounded_rect(r, 4.0, ColorToken::DropdownItemHover);
+                    draw_list.stroke_rounded_rect(r, 4.0, 1.0, ColorToken::DropdownItemHoverBorder);
+                }
+                let fg = if *enabled {
+                    ColorToken::DropdownText
+                } else {
+                    ColorToken::DropdownDisabledText
+                };
+                if *checked {
+                    let cy = r.y + r.height * 0.5;
+                    draw_list.draw_polyline(
+                        &[
+                            PointF::new(r.x + 8.0, cy),
+                            PointF::new(r.x + 11.5, cy + 3.5),
+                            PointF::new(r.x + 17.0, cy - 3.5),
+                        ],
+                        1.7,
+                        if *enabled {
+                            ColorToken::AccentPrimary
+                        } else {
+                            ColorToken::DropdownDisabledText
+                        },
+                    );
+                }
+                let short_w = shortcut
+                    .map(|s| measure_approx_segoe_ui_dip(s, 10.8, false) + 12.0)
+                    .unwrap_or(0.0);
+                let text_rect = RectF::from_ltrb(
+                    r.x + 26.0,
+                    r.y,
+                    (r.right() - 10.0 - short_w).max(r.x + 36.0),
+                    r.bottom(),
+                );
+                draw_list.draw_text(text_rect, label, label_style, fg);
+                if let Some(sc) = shortcut {
+                    let sc_rect = RectF::from_ltrb(
+                        text_rect.right() + 2.0,
+                        r.y,
+                        r.right() - 10.0,
+                        r.bottom(),
+                    );
+                    draw_list.draw_text(
+                        sc_rect,
+                        sc,
+                        shortcut_style,
+                        ColorToken::DropdownDisabledText,
+                    );
+                }
+                cur_y += POPUP_ROW_HEIGHT_DIP;
+            }
+            PopupEntry::Submenu { label, enabled, .. } => {
+                let r = item_rects.get(idx).and_then(|o| *o).unwrap_or_else(|| {
+                    RectF::new(rect.x + 2.0, cur_y, rect.width - 4.0, POPUP_ROW_HEIGHT_DIP)
+                });
+                let hot = hovered_idx == Some(idx) && *enabled;
+                if hot {
+                    draw_list.fill_rounded_rect(r, 4.0, ColorToken::DropdownItemHover);
+                    draw_list.stroke_rounded_rect(r, 4.0, 1.0, ColorToken::DropdownItemHoverBorder);
+                }
+                let fg = if *enabled {
+                    ColorToken::DropdownText
+                } else {
+                    ColorToken::DropdownDisabledText
+                };
+                let text_rect = RectF::from_ltrb(
+                    r.x + 26.0,
+                    r.y,
+                    (r.right() - 22.0).max(r.x + 36.0),
+                    r.bottom(),
+                );
+                draw_list.draw_text(text_rect, label, label_style, fg);
+                let chev_y = r.y + r.height * 0.5;
+                let chev_x = r.right() - 13.0;
+                draw_list.draw_polyline(
+                    &[
+                        PointF::new(chev_x - 2.5, chev_y - 4.0),
+                        PointF::new(chev_x + 2.0, chev_y),
+                        PointF::new(chev_x - 2.5, chev_y + 4.0),
+                    ],
+                    1.5,
+                    fg,
+                );
+                cur_y += POPUP_ROW_HEIGHT_DIP;
+            }
+        }
+    }
+}
+
+fn act(
+    label: &str,
+    shortcut: Option<&'static str>,
+    checked: bool,
+    enabled: bool,
+    action: MenuAction,
+) -> PopupEntry {
+    PopupEntry::Action {
+        label: label.to_string(),
+        shortcut,
+        checked,
+        enabled,
+        action,
+    }
+}
+
+fn build_tasks_menu(_cfg: &AppConfig, drop_target_visible: bool) -> Vec<PopupEntry> {
+    vec![
+        act(
+            "Add new download...",
+            Some("Ctrl+N"),
+            false,
+            true,
+            MenuAction::OpenAddUrlEmpty,
+        ),
+        act(
+            "Add batch download...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::BatchDownload),
+        ),
+        act(
+            "Add batch download from clipboard",
+            None,
+            false,
+            true,
+            MenuAction::AddBatchFromClipboard,
+        ),
+        act(
+            "Add BitTorrent / Magnet (.torrent)...",
+            None,
+            false,
+            true,
+            MenuAction::OpenTorrent,
+        ),
+        act(
+            "Video / Playlist, Subtitles & Gallery Downloader...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::MediaHelpers),
+        ),
+        act(
+            "RSS / Atom Feed Reader & Auto-Downloader...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::RssFeedManager),
+        ),
+        act(
+            "Run site grabber...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::SiteGrabber),
+        ),
+        PopupEntry::Separator,
+        act(
+            "Show drop target",
+            None,
+            drop_target_visible,
+            true,
+            MenuAction::ToggleDropTarget,
+        ),
+        act(
+            "LAN Remote Web UI & Mobile Pairing (QR)...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::LanRemotePairing),
+        ),
+        act(
+            "Checksum Verifier & Safe Archive Extractor...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::ChecksumTool),
+        ),
+        PopupEntry::Separator,
+        PopupEntry::Submenu {
+            label: "Export".to_string(),
+            enabled: true,
+            children: vec![
+                act(
+                    "To MHS / IDM export file (.ef2)...",
+                    None,
+                    false,
+                    true,
+                    MenuAction::OpenImportExport,
+                ),
+                act(
+                    "To text file (.txt)...",
+                    None,
+                    false,
+                    true,
+                    MenuAction::OpenImportExport,
+                ),
+            ],
+        },
+        PopupEntry::Submenu {
+            label: "Import".to_string(),
+            enabled: true,
+            children: vec![act(
+                "From MHS / IDM export or text file (.ef2 / .txt)...",
+                None,
+                false,
+                true,
+                MenuAction::OpenImportExport,
+            )],
+        },
+        PopupEntry::Separator,
+        act("Exit", None, false, true, MenuAction::ExitApp),
+    ]
+}
+
+fn build_help_menu() -> Vec<PopupEntry> {
+    vec![
+        act(
+            "Browser Extension Setup Guide...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::About),
+        ),
+        act(
+            "Open Browser Extension Folder...",
+            None,
+            false,
+            true,
+            MenuAction::OpenExtensionFolder,
+        ),
+        act(
+            "Command-Line & MCP Help...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::About),
+        ),
+        PopupEntry::Separator,
+        act(
+            "Tell a Friend...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::TellAFriend),
+        ),
+        act(
+            "Check for Updates...",
+            Some("Ctrl+U"),
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::AutoUpdater),
+        ),
+        act(
+            "GitHub Releases Page...",
+            None,
+            false,
+            true,
+            MenuAction::OpenGitHubSuffix("/releases"),
+        ),
+        PopupEntry::Separator,
+        act(
+            "About MHS Download Manager...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::About),
+        ),
+    ]
+}
+
+fn build_registration_menu() -> Vec<PopupEntry> {
+    vec![
+        act(
+            "Registration & License Status...",
+            None,
+            false,
+            true,
+            MenuAction::OpenDialog(DialogId::Registration),
+        ),
+        act(
+            "View Open-Source MIT License...",
+            None,
+            false,
+            true,
+            MenuAction::OpenGitHubSuffix("/blob/main/LICENSE"),
+        ),
+        act(
+            "Star & Support on GitHub...",
+            None,
+            false,
+            true,
+            MenuAction::OpenGitHubSuffix(""),
+        ),
+    ]
+}
+
+fn build_start_queue_entries(
+    all_items: &[DownloadRowView],
+    queues: &[crate::widgets::QueueDropdownItem],
+) -> Vec<PopupEntry> {
+    let mut out = Vec::new();
+    for q in queues {
+        let count = count_queue_items(all_items, &q.queue_name);
+        let unit = if count == 1 { "file" } else { "files" };
+        let run_suffix = if q.is_running {
+            " \u{2014} Running"
+        } else {
+            ""
+        };
+        out.push(act(
+            &format!("Start {} ({count} {unit}){run_suffix}", q.queue_name),
+            None,
+            q.is_running,
+            true,
+            MenuAction::StartQueue(q.queue_name.clone()),
+        ));
+    }
+    if !queues.is_empty() {
+        out.push(PopupEntry::Separator);
+    }
+    out.push(act(
+        "Edit Queues in Scheduler...",
+        None,
+        false,
+        true,
+        MenuAction::OpenDialog(DialogId::Scheduler),
+    ));
+    out
+}
+
+fn build_stop_queue_entries(queues: &[crate::widgets::QueueDropdownItem]) -> Vec<PopupEntry> {
+    let mut out = Vec::new();
+    for q in queues {
+        let suffix = if q.is_running { " (Running)" } else { "" };
+        out.push(act(
+            &format!("Stop {}{}", q.queue_name, suffix),
+            None,
+            false,
+            true,
+            MenuAction::StopQueue(q.queue_name.clone()),
+        ));
+    }
+    if !queues.is_empty() {
+        out.push(PopupEntry::Separator);
+    }
+    out.push(act(
+        "Stop All Queues",
+        None,
+        false,
+        true,
+        MenuAction::StopAllQueues,
+    ));
+    out.push(act(
+        "Edit Queues in Scheduler...",
+        None,
+        false,
+        true,
+        MenuAction::OpenDialog(DialogId::Scheduler),
+    ));
+    out
+}
+
+fn count_queue_items(all_items: &[DownloadRowView], queue_name: &str) -> usize {
+    all_items
+        .iter()
+        .filter(|it| {
+            (!it.queue_name.trim().is_empty() && it.queue_name.eq_ignore_ascii_case(queue_name))
+                || (it.queue_name.trim().is_empty()
+                    && it.status == DownloadStatus::Queued
+                    && queue_name.eq_ignore_ascii_case("Main Download Queue"))
+        })
+        .count()
+}
+
+fn draw_footer_pill(
+    draw_list: &mut DrawList,
+    rect: RectF,
+    text: &str,
+    style: TextDrawStyle,
+    fill: ColorToken,
+    border: ColorToken,
+    fg: ColorToken,
+) {
+    draw_list.fill_rounded_rect(rect, 9.0, fill);
+    draw_list.stroke_rounded_rect(rect, 9.0, 1.0, border);
+    draw_list.draw_text(rect, text, style, fg);
+}
+
+#[inline]
+fn is_row_active(row: &DownloadRowView) -> bool {
+    row.is_active
+        || matches!(
+            row.status,
+            DownloadStatus::Downloading | DownloadStatus::Connecting | DownloadStatus::Rebuilding
+        )
+}
+
+fn find_main_queue_mut(cfg: &mut AppConfig) -> Option<&mut mhs_core::models::QueueConfig> {
+    if let Some(pos) = cfg
+        .queues
+        .iter()
+        .position(|q| q.queue_name.eq_ignore_ascii_case("Main Download Queue"))
+    {
+        return cfg.queues.get_mut(pos);
+    }
+    cfg.queues.first_mut()
+}
+
+fn measure_approx_segoe_ui_dip(text: &str, font_size: f32, bold: bool) -> f32 {
+    let scale = font_size / 12.0;
+    let weight_mul = if bold { 1.07 } else { 1.0 };
+    let mut sum = 0.0f32;
+    for ch in text.chars() {
+        let w = match ch {
+            ' ' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | 'i' | 'l' | 'I' => 3.5,
+            'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' => 4.5,
+            'm' | 'w' | 'M' | 'W' => 9.5,
+            'A'..='Z' => 7.6,
+            '0'..='9' => 6.6,
+            _ => 6.4,
+        };
+        sum += w;
+    }
+    (sum * scale * weight_mul).ceil()
+}
+
+fn extract_batch_urls_from_text(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for token in raw.split_whitespace() {
+        let cleaned = token.trim().trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '<' | '>' | '.' | ',' | ';' | '!' | '?' | ')' | ']' | '}'
+            )
+        });
+        if cleaned.is_empty() || cleaned.chars().any(char::is_control) {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        let supported = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("ftps://")
+            || lower.starts_with("magnet:?");
+        if !supported {
+            continue;
+        }
+        if validate_external_uri(cleaned, true).is_ok() && seen.insert(cleaned.to_ascii_lowercase())
+        {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+fn resolve_extension_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("extension");
+        if beside.is_dir() {
+            return Some(beside);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join("extension");
+            if up.is_dir() {
+                return Some(up);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local = cwd.join("extension");
+        if local.is_dir() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+fn normalize_repo_slug(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return DEFAULT_UPDATE_REPO_SLUG;
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if valid_part(owner) && valid_part(repo) {
+        trimmed
+    } else {
+        DEFAULT_UPDATE_REPO_SLUG
     }
 }
 
@@ -1201,9 +4248,12 @@ pub struct MainWindowConfig {
 impl Default for MainWindowConfig {
     fn default() -> Self {
         Self {
-            title: format!("MHS Download Manager v{}", env!("CARGO_PKG_VERSION")),
+            title: format!(
+                "MHS Download Manager {} (Mehedi Hasan Shihab)",
+                env!("CARGO_PKG_VERSION")
+            ),
             width_dip: 1180.0,
-            height_dip: 760.0,
+            height_dip: 690.0,
             visible: true,
             start_minimized: false,
             prefer_warp: false,
@@ -1232,7 +4282,8 @@ enum DeferredWin32Op {
         is_error: bool,
     },
     TrayContextMenu(TrayIconSnapshot),
-    ShellOpenPath(PathBuf),
+    ShellAction(ShellActionRequest),
+    SetClipboard(String),
     PostQuit,
     Invalidate(HWND),
 }
@@ -1315,8 +4366,8 @@ impl MainWindow {
             title: config.title,
             width_dip: config.width_dip,
             height_dip: config.height_dip,
-            min_width_dip: 720.0,
-            min_height_dip: 460.0,
+            min_width_dip: 930.0,
+            min_height_dip: 540.0,
             visible: actually_visible,
             intercept_close: true,
             intercept_minimize: true,
@@ -1343,7 +4394,7 @@ impl MainWindow {
         } else {
             None
         };
-        let mut drop_target = if config.enable_drop_target {
+        let drop_target = if config.enable_drop_target {
             let mut dt = FloatingDropTarget::new(
                 app_cfg.drop_target_x,
                 app_cfg.drop_target_y,
@@ -1355,7 +4406,6 @@ impl MainWindow {
         } else {
             None
         };
-        let _ = &mut drop_target;
 
         let clipboard_registered = unsafe { AddClipboardFormatListener(hwnd).is_ok() };
         rollback.clipboard_registered = clipboard_registered;
@@ -1561,7 +4611,7 @@ impl MainWindow {
     /// Syncs controller, tray tooltip, floating drop target, and timer policy from `snapshot` + `cfg`
     /// without automatically presenting Direct2D frames while hidden or minimized.
     pub fn sync_snapshot_state(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
-        let (tray_tip, shell_open) = {
+        let (tray_tip, shell_open, shell_action) = {
             let mut st_guard = self.inner.borrow_mut();
             let st = &mut *st_guard;
             st.latest_snapshot = Arc::new(snapshot.clone());
@@ -1582,12 +4632,18 @@ impl MainWindow {
             }
             st.apply_timer_directive(dir);
             st.needs_render = true;
-            (tip, st.controller.take_pending_shell_open())
+            (
+                tip,
+                st.controller.take_pending_shell_open(),
+                st.controller.take_pending_shell_action(),
+            )
         };
         if let Some(tip_snap) = tray_tip {
             apply_tray_tooltip_unlocked(&tip_snap);
         }
-        if let Some(path) = shell_open {
+        if let Some(action) = shell_action {
+            execute_shell_action_unlocked(&action);
+        } else if let Some(path) = shell_open {
             open_shell_path_unlocked(&path);
         }
     }
@@ -1867,6 +4923,49 @@ impl MainWindowInner {
         }
     }
 
+    fn flush_controller_side_effects(&mut self, hwnd: HWND, ops: &mut Vec<DeferredWin32Op>) {
+        if let Some(txt) = self.controller.take_pending_clipboard_text() {
+            ops.push(DeferredWin32Op::SetClipboard(txt));
+        }
+        if let Some(vis) = self.controller.take_pending_toggle_drop_target()
+            && let Some(ref mut dt) = self.drop_target
+        {
+            let (dt_hwnd, dt_vis) = dt.prepare_visible(vis);
+            ops.push(DeferredWin32Op::DropTargetVisible {
+                hwnd: dt_hwnd,
+                visible: dt_vis,
+            });
+        }
+        if let Some(action) = self.controller.take_pending_shell_action() {
+            ops.push(DeferredWin32Op::ShellAction(action));
+        } else if let Some(path) = self.controller.take_pending_shell_open() {
+            ops.push(DeferredWin32Op::ShellAction(ShellActionRequest::OpenPath(
+                path,
+            )));
+        }
+        if self.controller.take_pending_minimize_to_tray() {
+            let dir = self.controller.set_window_visibility(false, false);
+            self.apply_timer_directive(dir);
+            ops.push(DeferredWin32Op::ShowWindow {
+                hwnd,
+                cmd: SW_HIDE,
+                foreground: false,
+            });
+            let show_dt = self.latest_config.show_floating_drop_target;
+            if let Some(ref mut dt) = self.drop_target {
+                let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
+                ops.push(DeferredWin32Op::DropTargetVisible {
+                    hwnd: dt_hwnd,
+                    visible: dt_vis,
+                });
+            }
+        }
+        if self.controller.take_pending_exit() {
+            self.exit_requested = true;
+            ops.push(DeferredWin32Op::PostQuit);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_snapshot(
         &mut self,
@@ -2099,8 +5198,26 @@ impl MainWindowInner {
                     self.needs_render = true;
                     ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
-                if let Some(path) = self.controller.take_pending_shell_open() {
-                    ops.push(DeferredWin32Op::ShellOpenPath(path));
+                self.flush_controller_side_effects(hwnd, ops);
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONUP => {
+                let (dx, dy) = self.lparam_to_dip(lparam);
+                let cfg = Arc::clone(&self.latest_config);
+                if self.controller.handle_right_click(dx, dy, &cfg) {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
+                }
+                Some(LRESULT(0))
+            }
+            WM_CONTEXTMENU => {
+                if lparam.0 == -1 {
+                    let cfg = Arc::clone(&self.latest_config);
+                    if self.controller.handle_context_menu_key(&cfg) {
+                        self.needs_render = true;
+                        ops.push(DeferredWin32Op::Invalidate(hwnd));
+                        return Some(LRESULT(0));
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -2119,6 +5236,7 @@ impl MainWindowInner {
                     self.needs_render = true;
                     ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
+                self.flush_controller_side_effects(hwnd, ops);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -2140,9 +5258,7 @@ impl MainWindowInner {
                     self.needs_render = true;
                     ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
-                if let Some(path) = self.controller.take_pending_shell_open() {
-                    ops.push(DeferredWin32Op::ShellOpenPath(path));
-                }
+                self.flush_controller_side_effects(hwnd, ops);
                 if dirty || was_open {
                     Some(LRESULT(0))
                 } else {
@@ -2227,22 +5343,20 @@ impl MainWindowInner {
                         queue_name: "Main Download Queue".to_string(),
                     });
             }
-            TrayMenuCommand::PauseAll => {
+            TrayMenuCommand::StopAll => {
                 self.controller.pending_commands.push(EngineCommand::Pause {
                     target: "all".to_string(),
                 });
-            }
-            TrayMenuCommand::ResumeAll => {
                 self.controller
                     .pending_commands
-                    .push(EngineCommand::Resume {
-                        target: "all".to_string(),
+                    .push(EngineCommand::StopQueue {
+                        queue_name: "all".to_string(),
                     });
             }
-            TrayMenuCommand::SpeedLimiter => {
+            TrayMenuCommand::TellAFriend => {
                 self.controller
                     .router
-                    .open(DialogId::SpeedLimiter, &cfg, None);
+                    .open(DialogId::TellAFriend, &cfg, None);
                 let dir = self.controller.set_window_visibility(true, false);
                 self.apply_timer_directive(dir);
                 self.needs_render = true;
@@ -2252,8 +5366,24 @@ impl MainWindowInner {
                     foreground: true,
                 });
             }
-            TrayMenuCommand::Options => {
-                self.controller.router.open(DialogId::Options, &cfg, None);
+            TrayMenuCommand::CheckUpdates => {
+                self.controller
+                    .pending_commands
+                    .push(EngineCommand::CheckForUpdates { force: true });
+                self.controller
+                    .router
+                    .open(DialogId::AutoUpdater, &cfg, None);
+                let dir = self.controller.set_window_visibility(true, false);
+                self.apply_timer_directive(dir);
+                self.needs_render = true;
+                ops.push(DeferredWin32Op::ShowWindow {
+                    hwnd,
+                    cmd: SW_RESTORE,
+                    foreground: true,
+                });
+            }
+            TrayMenuCommand::About => {
+                self.controller.router.open(DialogId::About, &cfg, None);
                 let dir = self.controller.set_window_visibility(true, false);
                 self.apply_timer_directive(dir);
                 self.needs_render = true;
@@ -2338,8 +5468,12 @@ fn execute_deferred_win32_ops(inner: &Rc<RefCell<MainWindowInner>>, ops: Vec<Def
                     pending.extend(followups);
                 }
             }
-            DeferredWin32Op::ShellOpenPath(path) => {
-                open_shell_path_unlocked(&path);
+            DeferredWin32Op::ShellAction(action) => {
+                execute_shell_action_unlocked(&action);
+            }
+            DeferredWin32Op::SetClipboard(txt) => {
+                let mut clip = Win32Clipboard;
+                let _ = clip.set_text(&txt);
             }
             DeferredWin32Op::PostQuit => unsafe {
                 PostQuitMessage(0);
@@ -2356,11 +5490,59 @@ fn execute_deferred_win32_ops(inner: &Rc<RefCell<MainWindowInner>>, ops: Vec<Def
     }
 }
 
+fn execute_shell_action_unlocked(action: &ShellActionRequest) {
+    match action {
+        ShellActionRequest::OpenPath(p) | ShellActionRequest::OpenFolder(p) => {
+            open_shell_path_unlocked(p);
+        }
+        ShellActionRequest::OpenWith(p) => {
+            let Some(s) = p.to_str() else {
+                return;
+            };
+            if s.trim().is_empty()
+                || s.chars().any(char::is_control)
+                || s.contains('"')
+                || is_unc_or_device_path(s)
+            {
+                return;
+            }
+            let args = format!("shell32.dll,OpenAs_RunDLL {s}");
+            let wide_args = crate::font_cache::to_wide_null(&args);
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("rundll32.exe"),
+                    PCWSTR(wide_args.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+        ShellActionRequest::OpenExternalUrl(url) => {
+            if validate_external_uri(url, false).is_err() {
+                return;
+            }
+            let wide = crate::font_cache::to_wide_null(url);
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+    }
+}
+
 fn open_shell_path_unlocked(path: &Path) {
     let Some(s) = path.to_str() else {
         return;
     };
-    if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
+    if s.trim().is_empty() || s.chars().any(char::is_control) || is_unc_or_device_path(s) {
         return;
     }
     let wide = crate::font_cache::to_wide_null(s);
@@ -2391,7 +5573,7 @@ fn is_shift_down() -> bool {
 }
 
 fn parse_speed_unit(raw: &str) -> SpeedUnit {
-    if raw.trim().eq_ignore_ascii_case("Mbps") {
+    if normalize_speed_unit(raw) == SPEED_UNIT_BITS_PER_SEC {
         SpeedUnit::MegaBitsPerSec
     } else {
         SpeedUnit::MegaBytesPerSec

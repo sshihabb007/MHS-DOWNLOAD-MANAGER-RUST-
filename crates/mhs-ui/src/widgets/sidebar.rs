@@ -1,4 +1,4 @@
-//! Left transfers sidebar (`TransfersSidebar`) with 11 filter pills & `LocalStorageCard`.
+//! Left transfers sidebar (`TransfersSidebar`) with 11 v1.2.4 filter pills & `LocalStorageCard`.
 
 use mhs_app::{DownloadRowView, UiSnapshot};
 use mhs_core::error::MhsResult;
@@ -7,15 +7,15 @@ use taffy::{Dimension, FlexDirection, LengthPercentage, NodeId, Style};
 
 use super::layout::{Hitbox, TaffyLayoutEngine, hit_test};
 use super::uia::{UiaControlType, UiaNodeInfo};
-use super::{DrawList, PointF, RectF, TextDrawStyle, ThemeColor};
+use super::{DrawList, PointF, RectF, TextDrawStyle};
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 
 const PILL_HEIGHT: f32 = 30.0;
 const PILL_GAP: f32 = 4.0;
-const STORAGE_CARD_HEIGHT: f32 = 90.0;
+const STORAGE_CARD_OUTER_HEIGHT: f32 = 92.0;
 
-/// All 11 filter/category pills in [`TransfersSidebar`].
+/// All 11 filter/category pills in [`TransfersSidebar`] matching v1.2.4 `ShihabTransfersNavControl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum SidebarFilterId {
@@ -23,13 +23,13 @@ pub enum SidebarFilterId {
     Downloading = 1,
     Completed = 2,
     Paused = 3,
-    Queued = 4,
-    Errors = 5,
-    Compressed = 6,
+    Scheduled = 4,
+    Video = 5,
+    Audio = 6,
     Documents = 7,
-    Music = 8,
-    Video = 9,
-    ProgramsTorrents = 10,
+    Compressed = 8,
+    Programs = 9,
+    Torrents = 10,
 }
 
 impl SidebarFilterId {
@@ -38,13 +38,13 @@ impl SidebarFilterId {
         Self::Downloading,
         Self::Completed,
         Self::Paused,
-        Self::Queued,
-        Self::Errors,
-        Self::Compressed,
-        Self::Documents,
-        Self::Music,
+        Self::Scheduled,
         Self::Video,
-        Self::ProgramsTorrents,
+        Self::Audio,
+        Self::Documents,
+        Self::Compressed,
+        Self::Programs,
+        Self::Torrents,
     ];
 
     #[inline]
@@ -54,13 +54,13 @@ impl SidebarFilterId {
             Self::Downloading => "Downloading",
             Self::Completed => "Completed",
             Self::Paused => "Paused",
-            Self::Queued => "Queued",
-            Self::Errors => "Errors",
-            Self::Compressed => "Compressed",
-            Self::Documents => "Documents",
-            Self::Music => "Music",
+            Self::Scheduled => "Scheduled",
             Self::Video => "Video",
-            Self::ProgramsTorrents => "Programs / Torrents",
+            Self::Audio => "Audio",
+            Self::Documents => "Documents",
+            Self::Compressed => "Compressed",
+            Self::Programs => "Programs",
+            Self::Torrents => "Torrents",
         }
     }
 
@@ -71,57 +71,55 @@ impl SidebarFilterId {
             Self::Downloading => "sidebar_downloading",
             Self::Completed => "sidebar_completed",
             Self::Paused => "sidebar_paused",
-            Self::Queued => "sidebar_queued",
-            Self::Errors => "sidebar_errors",
-            Self::Compressed => "sidebar_compressed",
-            Self::Documents => "sidebar_documents",
-            Self::Music => "sidebar_music",
+            Self::Scheduled => "sidebar_scheduled",
             Self::Video => "sidebar_video",
-            Self::ProgramsTorrents => "sidebar_programs_torrents",
+            Self::Audio => "sidebar_audio",
+            Self::Documents => "sidebar_documents",
+            Self::Compressed => "sidebar_compressed",
+            Self::Programs => "sidebar_programs",
+            Self::Torrents => "sidebar_torrents",
         }
     }
 
-    /// Returns `true` when `row` matches this sidebar filter pill.
+    /// Returns `true` when `row` matches this sidebar filter pill (v1.2.4 `MatchesShihabTreeAndSearch`).
     pub fn matches_row(self, row: &DownloadRowView) -> bool {
+        let is_done = row.status == DownloadStatus::Completed;
+        let is_live = row.is_active
+            || matches!(
+                row.status,
+                DownloadStatus::Downloading
+                    | DownloadStatus::Connecting
+                    | DownloadStatus::Rebuilding
+            );
         match self {
             Self::AllDownloads => true,
-            Self::Downloading => {
-                row.is_active
-                    || matches!(
+            Self::Downloading => is_live,
+            Self::Completed => is_done,
+            Self::Paused => {
+                !is_done
+                    && !is_live
+                    && matches!(
                         row.status,
-                        DownloadStatus::Downloading
-                            | DownloadStatus::Connecting
-                            | DownloadStatus::Rebuilding
+                        DownloadStatus::Paused | DownloadStatus::WaitingRefresh
                     )
             }
-            Self::Completed => row.status == DownloadStatus::Completed,
-            Self::Paused => {
-                matches!(
-                    row.status,
-                    DownloadStatus::Paused | DownloadStatus::WaitingRefresh
-                )
+            Self::Scheduled => {
+                !is_done
+                    && (!row.queue_name.trim().is_empty() || row.status == DownloadStatus::Queued)
             }
-            Self::Queued => row.status == DownloadStatus::Queued,
-            Self::Errors => row.status == DownloadStatus::Error,
+            Self::Video => row.category_name.eq_ignore_ascii_case("Video"),
+            Self::Audio => {
+                row.category_name.eq_ignore_ascii_case("Audio")
+                    || row.category_name.eq_ignore_ascii_case("Music")
+            }
+            Self::Documents => row.category_name.eq_ignore_ascii_case("Documents"),
             Self::Compressed => {
                 row.category_name.eq_ignore_ascii_case("Compressed")
                     || row.category_name.eq_ignore_ascii_case("Archive")
                     || row.category_name.eq_ignore_ascii_case("Archives")
             }
-            Self::Documents => row.category_name.eq_ignore_ascii_case("Documents"),
-            Self::Music => {
-                row.category_name.eq_ignore_ascii_case("Music")
-                    || row.category_name.eq_ignore_ascii_case("Audio")
-            }
-            Self::Video => row.category_name.eq_ignore_ascii_case("Video"),
-            Self::ProgramsTorrents => {
-                row.is_torrent
-                    || row.category_name.eq_ignore_ascii_case("Programs")
-                    || row.category_name.eq_ignore_ascii_case("Torrents")
-                    || row
-                        .category_name
-                        .eq_ignore_ascii_case("Programs / Torrents")
-            }
+            Self::Programs => row.category_name.eq_ignore_ascii_case("Programs"),
+            Self::Torrents => row.is_torrent || row.category_name.eq_ignore_ascii_case("Torrents"),
         }
     }
 }
@@ -133,13 +131,14 @@ pub enum SidebarHit {
     StorageSpeedToggle,
 }
 
-/// Bottom-docked local disk usage & speed-limit quick-toggle card.
+/// Bottom-docked local disk usage & speed-limit quick-toggle card (`92` DIP tall).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalStorageCard {
     pub used_bytes: u64,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub speed_label: String,
+    pub outer_rect: RectF,
     pub card_rect: RectF,
     pub progress_rect: RectF,
     pub speed_toggle_rect: RectF,
@@ -152,6 +151,7 @@ impl Default for LocalStorageCard {
             total_bytes: 0,
             free_bytes: 0,
             speed_label: "Speed: Unlimited".to_string(),
+            outer_rect: RectF::default(),
             card_rect: RectF::default(),
             progress_rect: RectF::default(),
             speed_toggle_rect: RectF::default(),
@@ -170,7 +170,7 @@ impl LocalStorageCard {
     }
 }
 
-/// Left navigation sidebar laid out via `taffy` with 11 filter pills and [`LocalStorageCard`].
+/// Left navigation sidebar (`224` DIP) laid out via `taffy` with 11 filter pills and [`LocalStorageCard`].
 #[derive(Debug)]
 pub struct TransfersSidebar {
     active_filter: SidebarFilterId,
@@ -244,24 +244,29 @@ impl TransfersSidebar {
     }
 
     pub fn update_from_snapshot(&mut self, snapshot: &UiSnapshot) {
+        self.update_from_snapshot_with_unit(snapshot, false);
+    }
+
+    pub fn update_from_snapshot_with_unit(&mut self, snapshot: &UiSnapshot, use_bits: bool) {
         self.update_counts_from_rows(&snapshot.items);
         if snapshot.items.is_empty() && snapshot.total_count > 0 {
             self.counts[SidebarFilterId::AllDownloads as usize] = snapshot.total_count;
             self.counts[SidebarFilterId::Downloading as usize] = snapshot.active_count;
             self.counts[SidebarFilterId::Completed as usize] = snapshot.completed_count;
             self.counts[SidebarFilterId::Paused as usize] = snapshot.paused_count;
-            self.counts[SidebarFilterId::Queued as usize] = snapshot.queued_count;
-            self.counts[SidebarFilterId::Errors as usize] = snapshot.error_count;
+            self.counts[SidebarFilterId::Scheduled as usize] = snapshot.queued_count;
         }
         if snapshot.free_disk_bytes >= 0 {
             self.storage.free_bytes = snapshot.free_disk_bytes as u64;
+            if self.storage.total_bytes >= self.storage.free_bytes && self.storage.total_bytes > 0 {
+                self.storage.used_bytes = self.storage.total_bytes - self.storage.free_bytes;
+            }
         }
-        self.storage.speed_label = if snapshot.speed_limit_enabled && snapshot.speed_limit_kbps > 0
-        {
-            format!("Limit: {} KB/s", snapshot.speed_limit_kbps)
-        } else {
-            "Speed: Unlimited".to_string()
-        };
+        self.storage.speed_label = format_sidebar_speed_cap(
+            snapshot.speed_limit_enabled,
+            snapshot.speed_limit_kbps,
+            use_bits,
+        );
     }
 
     pub fn set_storage_stats(
@@ -275,6 +280,12 @@ impl TransfersSidebar {
         self.storage.total_bytes = total_bytes;
         self.storage.free_bytes = free_bytes;
         self.storage.speed_label = speed_label.into();
+    }
+
+    pub fn update_storage_totals(&mut self, used_bytes: u64, total_bytes: u64, free_bytes: u64) {
+        self.storage.used_bytes = used_bytes;
+        self.storage.total_bytes = total_bytes;
+        self.storage.free_bytes = free_bytes;
     }
 
     #[inline]
@@ -307,10 +318,21 @@ impl TransfersSidebar {
         self.pill_rects.clear();
         self.hitboxes.clear();
 
+        if bounds.width < 16.0 || bounds.height < 40.0 {
+            self.header_rect = RectF::default();
+            self.storage.outer_rect = RectF::default();
+            self.storage.card_rect = RectF::default();
+            self.storage.progress_rect = RectF::default();
+            self.storage.speed_toggle_rect = RectF::default();
+            self.last_layout_key = Some((bounds, scale_key));
+            return Ok(());
+        }
+
+        // Heading sits in the top 36 DIP (34 + 4 gap puts first nav pill at y + 38, matching C# 36 + 2).
         let header_node = self.engine.new_leaf(Style {
             size: taffy::Size {
                 width: Dimension::Percent(1.0),
-                height: Dimension::Length(28.0),
+                height: Dimension::Length(34.0),
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -322,6 +344,12 @@ impl TransfersSidebar {
                 size: taffy::Size {
                     width: Dimension::Percent(1.0),
                     height: Dimension::Length(PILL_HEIGHT),
+                },
+                margin: taffy::Rect {
+                    left: taffy::LengthPercentageAuto::Length(10.0),
+                    right: taffy::LengthPercentageAuto::Length(11.0),
+                    top: taffy::LengthPercentageAuto::Length(0.0),
+                    bottom: taffy::LengthPercentageAuto::Length(0.0),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
@@ -337,7 +365,7 @@ impl TransfersSidebar {
         let card_node = self.engine.new_leaf(Style {
             size: taffy::Size {
                 width: Dimension::Percent(1.0),
-                height: Dimension::Length(STORAGE_CARD_HEIGHT),
+                height: Dimension::Length(STORAGE_CARD_OUTER_HEIGHT),
             },
             flex_shrink: 0.0,
             ..Default::default()
@@ -356,12 +384,6 @@ impl TransfersSidebar {
                     width: LengthPercentage::Length(0.0),
                     height: LengthPercentage::Length(PILL_GAP),
                 },
-                padding: taffy::Rect {
-                    left: LengthPercentage::Length(10.0),
-                    right: LengthPercentage::Length(11.0),
-                    top: LengthPercentage::Length(8.0),
-                    bottom: LengthPercentage::Length(10.0),
-                },
                 size: taffy::Size {
                     width: Dimension::Length(bounds.width),
                     height: Dimension::Length(bounds.height),
@@ -377,33 +399,51 @@ impl TransfersSidebar {
             .engine
             .node_rect_at(header_node, bounds.x, bounds.y, scale)?;
 
+        let outer_card_rect = self
+            .engine
+            .node_rect_at(card_node, bounds.x, bounds.y, scale)?;
+        let storage_outer = RectF::new(
+            outer_card_rect.x,
+            outer_card_rect.y,
+            (outer_card_rect.width - 1.0).max(0.0),
+            outer_card_rect.height,
+        );
+        self.storage.outer_rect = storage_outer;
+
         for (idx, filter) in SidebarFilterId::ALL.into_iter().enumerate() {
             let rect = self
                 .engine
                 .node_rect_at(pill_nodes[idx], bounds.x, bounds.y, scale)?;
-            self.pill_rects.push((filter, rect));
-            self.hitboxes
-                .push(Hitbox::new(rect, SidebarHit::Filter(filter)));
+            let clamped_w = (bounds.width - 21.0).max(24.0);
+            let pill_rect = RectF::new(bounds.x + 10.0, rect.y, clamped_w, PILL_HEIGHT);
+            self.pill_rects.push((filter, pill_rect));
+            if pill_rect.bottom() <= storage_outer.y {
+                self.hitboxes
+                    .push(Hitbox::new(pill_rect, SidebarHit::Filter(filter)));
+            }
         }
 
-        let card_rect = self
-            .engine
-            .node_rect_at(card_node, bounds.x, bounds.y, scale)?;
-        self.storage.card_rect = card_rect;
-        self.storage.progress_rect = RectF::new(
-            card_rect.x + 10.0,
-            card_rect.y + 36.0,
-            (card_rect.width - 20.0).max(16.0),
-            6.0,
+        let inner_card = RectF::new(
+            storage_outer.x + 10.0,
+            storage_outer.y + 4.0,
+            (bounds.width - 21.0).max(20.0),
+            (storage_outer.height - 14.0).max(20.0),
         );
-        let speed_w = (card_rect.width * 0.54)
+        self.storage.card_rect = inner_card;
+        self.storage.progress_rect = RectF::new(
+            inner_card.x + 10.0,
+            inner_card.y + 34.0,
+            (inner_card.width - 20.0).max(16.0),
+            5.0,
+        );
+        let speed_w = (inner_card.width * 0.54)
             .max(76.0)
-            .min((card_rect.width - 20.0).max(0.0));
+            .min((inner_card.width - 20.0).max(0.0));
         self.storage.speed_toggle_rect = RectF::new(
-            (card_rect.right() - speed_w - 8.0).max(card_rect.x + 8.0),
-            (card_rect.bottom() - 24.0).max(card_rect.y + 44.0),
+            (inner_card.right() - speed_w - 8.0).max(inner_card.x + 8.0),
+            (inner_card.bottom() - 23.0).max(inner_card.y + 44.0),
             speed_w,
-            18.0,
+            17.0,
         );
         self.hitboxes.push(Hitbox::new(
             self.storage.speed_toggle_rect,
@@ -421,32 +461,35 @@ impl TransfersSidebar {
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
         self.layout(bounds, palette.scale_factor())?;
+        if bounds.width < 16.0 || bounds.height < 40.0 {
+            return Ok(());
+        }
 
         draw_list.fill_rect(bounds, ColorToken::BackgroundSidebar);
         draw_list.draw_line(
             PointF::new(bounds.right() - 0.5, bounds.y),
             PointF::new(bounds.right() - 0.5, bounds.bottom()),
             1.0,
-            ColorToken::Border,
+            ColorToken::SidebarDivider,
         );
 
         draw_list.draw_text(
             RectF::new(
-                self.header_rect.x + 6.0,
-                self.header_rect.y,
-                (self.header_rect.width - 8.0).max(16.0),
-                self.header_rect.height,
+                bounds.x + 16.0,
+                bounds.y + 11.0,
+                (bounds.width - 25.0).max(16.0),
+                20.0,
             ),
             "TRANSFERS",
             TextDrawStyle::default()
-                .with_size(10.5)
+                .with_size(10.4)
                 .with_weight(700)
                 .with_alignment(TextAlignment::Leading),
-            ColorToken::TextSecondary,
+            ColorToken::SidebarHeadingText,
         );
 
         for (filter, rect) in &self.pill_rects {
-            if rect.bottom() > self.storage.card_rect.y - 2.0 {
+            if rect.bottom() > self.storage.outer_rect.y {
                 continue;
             }
             let active = *filter == self.active_filter;
@@ -455,7 +498,7 @@ impl TransfersSidebar {
             if active {
                 draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::AccentPrimary);
             } else if hovered {
-                draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::CaptionButtonHover);
+                draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::BackgroundCard);
             }
 
             let fg = if active {
@@ -466,63 +509,42 @@ impl TransfersSidebar {
                 ColorToken::TextSecondary
             };
 
-            let badge_w = 40.0f32.min((rect.width * 0.35).max(20.0));
             let title_rect = RectF::from_ltrb(
-                rect.x + 10.0,
+                rect.x + 12.0,
                 rect.y,
-                (rect.right() - badge_w - 8.0).max(rect.x + 16.0),
+                (rect.right() - 8.0).max(rect.x + 14.0),
                 rect.bottom(),
             );
-            let badge_rect = RectF::new(
-                (rect.right() - badge_w - 6.0).max(title_rect.right() + 2.0),
-                rect.y + 5.0,
-                badge_w,
-                (rect.height - 10.0).max(12.0),
-            );
 
-            draw_list.draw_text(
+            draw_list.draw_text_fmt(
                 title_rect,
-                filter.label(),
                 TextDrawStyle::default()
-                    .with_size(12.0)
-                    .with_weight(if active { 600 } else { 400 })
+                    .with_size(12.1)
+                    .with_weight(if active { 700 } else { 400 })
                     .with_alignment(TextAlignment::Leading),
                 fg,
-            );
-
-            let badge_bg = if active {
-                ThemeColor::with_alpha(ColorToken::CloseTextHot, 0.22)
-            } else {
-                ThemeColor::solid(ColorToken::BackgroundCard)
-            };
-            draw_list.fill_rounded_rect(badge_rect, 5.0, badge_bg);
-            draw_list.draw_text_fmt(
-                badge_rect,
-                TextDrawStyle::default()
-                    .with_size(10.5)
-                    .with_weight(600)
-                    .with_alignment(TextAlignment::Center),
-                fg,
-                format_args!("{}", self.count(*filter)),
+                format_args!("{} ({})", filter.label(), self.count(*filter)),
             );
         }
 
-        // LocalStorageCard
+        // LocalStorageCard (92 DIP outer card at bottom of sidebar)
         let card = &self.storage;
         if card.card_rect.height >= 40.0 {
-            draw_list.fill_rounded_rect(card.card_rect, 9.0, ColorToken::BackgroundCard);
-            draw_list.stroke_rounded_rect(card.card_rect, 9.0, 1.0, ColorToken::Border);
+            draw_list.fill_rect(card.outer_rect, ColorToken::StorageCardOuterBg);
+            draw_list.fill_rounded_rect(card.card_rect, 9.0, ColorToken::StorageCardFill);
+            draw_list.stroke_rounded_rect(card.card_rect, 9.0, 1.0, ColorToken::StorageCardBorder);
 
+            let badge_w = 82.0f32.min((card.card_rect.width - 82.0).max(30.0));
             let cap_badge_rect = RectF::new(
-                (card.card_rect.right() - 88.0).max(card.card_rect.x + 8.0),
+                (card.card_rect.right() - badge_w - 8.0).max(card.card_rect.x + 8.0),
                 card.card_rect.y + 8.0,
-                80.0_f32.min((card.card_rect.width - 16.0).max(0.0)),
+                badge_w,
                 18.0,
             );
             let title_rect = RectF::from_ltrb(
                 card.card_rect.x + 10.0,
                 card.card_rect.y + 8.0,
-                (cap_badge_rect.x - 6.0).max(card.card_rect.x + 20.0),
+                (cap_badge_rect.x - 4.0).max(card.card_rect.x + 20.0),
                 card.card_rect.y + 26.0,
             );
 
@@ -530,12 +552,12 @@ impl TransfersSidebar {
                 title_rect,
                 "Local Storage",
                 TextDrawStyle::default()
-                    .with_size(11.5)
+                    .with_size(10.8)
                     .with_weight(700)
                     .with_alignment(TextAlignment::Leading),
                 ColorToken::TextPrimary,
             );
-            draw_list.fill_rounded_rect(cap_badge_rect, 5.0, ColorToken::BackgroundMain);
+            draw_list.fill_rounded_rect(cap_badge_rect, 5.0, ColorToken::StorageCapBadgeFill);
             if card.total_bytes > 0 {
                 let used_gb = card.used_bytes as f64 / 1_073_741_824.0;
                 let total_gb = card.total_bytes as f64 / 1_073_741_824.0;
@@ -543,9 +565,9 @@ impl TransfersSidebar {
                     cap_badge_rect,
                     TextDrawStyle::default()
                         .with_size(10.0)
-                        .with_weight(500)
+                        .with_weight(400)
                         .with_alignment(TextAlignment::Center),
-                    ColorToken::TextSecondary,
+                    ColorToken::StorageCapBadgeText,
                     format_args!("{used_gb:.1} / {total_gb:.0} GB"),
                 );
             } else {
@@ -554,30 +576,19 @@ impl TransfersSidebar {
                     "-- / -- GB",
                     TextDrawStyle::default()
                         .with_size(10.0)
-                        .with_weight(500)
+                        .with_weight(400)
                         .with_alignment(TextAlignment::Center),
-                    ColorToken::TextSecondary,
+                    ColorToken::StorageCapBadgeText,
                 );
             }
 
-            // Disk usage progress track + fill
-            draw_list.fill_rounded_rect(
-                card.progress_rect,
-                3.0,
-                ThemeColor::with_alpha(ColorToken::Border, 0.75),
-            );
+            // Disk usage progress track + fill (5 DIP tall, 2 DIP radius)
+            draw_list.fill_rounded_rect(card.progress_rect, 2.0, ColorToken::StorageTrackBg);
             let ratio = card.usage_ratio();
-            if ratio > 0.005 {
+            if ratio > 0.01 {
                 let fill_w = (card.progress_rect.width * ratio)
-                    .max(4.0)
+                    .max(6.0)
                     .min(card.progress_rect.width);
-                let fill_color = if ratio > 0.92 {
-                    ColorToken::AccentRed
-                } else if ratio > 0.80 {
-                    ColorToken::AccentAmber
-                } else {
-                    ColorToken::AccentPrimary
-                };
                 draw_list.fill_rounded_rect(
                     RectF::new(
                         card.progress_rect.x,
@@ -585,8 +596,8 @@ impl TransfersSidebar {
                         fill_w,
                         card.progress_rect.height,
                     ),
-                    3.0,
-                    fill_color,
+                    2.0,
+                    ColorToken::StorageBarFill,
                 );
             }
 
@@ -603,7 +614,7 @@ impl TransfersSidebar {
                     .with_size(10.0)
                     .with_weight(400)
                     .with_alignment(TextAlignment::Leading),
-                ColorToken::TextSecondary,
+                ColorToken::StorageFreeText,
                 format_args!("Free: {free_gb:.1} GB"),
             );
 
@@ -622,7 +633,7 @@ impl TransfersSidebar {
                     .with_size(10.0)
                     .with_weight(600)
                     .with_alignment(TextAlignment::Trailing),
-                ColorToken::AccentCyan,
+                ColorToken::StorageSpeedLink,
             );
         }
 
@@ -660,5 +671,21 @@ impl TransfersSidebar {
             children: Vec::new(),
         });
         nodes
+    }
+}
+
+pub(crate) fn format_sidebar_speed_cap(enabled: bool, limit_kbps: i32, use_bits: bool) -> String {
+    if !enabled || limit_kbps <= 0 {
+        return "Speed: Unlimited".to_string();
+    }
+    if use_bits {
+        let kbps_bits = f64::from(limit_kbps) * 8.0;
+        if kbps_bits >= 1000.0 {
+            format!("Speed: {:.1} Mbps", kbps_bits / 1000.0)
+        } else {
+            format!("Speed: {:.0} Kbps", kbps_bits)
+        }
+    } else {
+        format!("Speed: {} KB/s", limit_kbps)
     }
 }

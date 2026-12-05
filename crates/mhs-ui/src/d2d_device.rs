@@ -1,19 +1,25 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use mhs_core::error::{MhsError, MhsResult};
 use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, RPC_E_CHANGED_MODE, S_OK,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Brush,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -83,15 +89,148 @@ pub fn color_from_rgba_u32(rgba: u32) -> D2D1_COLOR_F {
     }
 }
 
-/// Device-epoch-aware cache of Direct2D solid color brushes (`(device_epoch, rgba_u32)`).
+/// Converts a normalized `[r, g, b, a]` slice to packed `0xRRGGBBAA`.
+#[inline]
+pub fn f32_rgba_to_u32(rgba: [f32; 4]) -> u32 {
+    color_to_rgba_u32(D2D1_COLOR_F {
+        r: rgba[0],
+        g: rgba[1],
+        b: rgba[2],
+        a: rgba[3],
+    })
+}
+
+static APP_LOGO_PREMULTIPLIED_BGRA: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../../assets/mdm.ico");
+
+fn decoded_app_logo_bgra() -> MhsResult<&'static (u32, u32, Vec<u8>)> {
+    if let Some(cached) = APP_LOGO_PREMULTIPLIED_BGRA.get() {
+        return Ok(cached);
+    }
+    let decoded = decode_ico_best_dib_bgra(EMBEDDED_APP_ICO)?;
+    Ok(APP_LOGO_PREMULTIPLIED_BGRA.get_or_init(|| decoded))
+}
+
+/// Decodes the highest-resolution uncompressed 32bpp BGRA DIB image (`<= 64x64`, preferring
+/// `64x64` or `32x32` for clean bicubic downscaling) from an `.ico` container and converts rows
+/// from bottom-up straight BGRA to top-down premultiplied BGRA accepted by Direct2D 1.1.
+pub fn decode_ico_best_dib_bgra(ico: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
+    if ico.len() < 6 {
+        return Err(MhsError::Internal("ICO header truncated".into()));
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return Err(MhsError::Internal("invalid ICO directory header".into()));
+    }
+
+    let mut best: Option<(u32, u32, usize, usize)> = None;
+    for idx in 0..count {
+        let dir_off = 6 + idx * 16;
+        if dir_off + 16 > ico.len() {
+            break;
+        }
+        let img_sz = u32::from_le_bytes([
+            ico[dir_off + 8],
+            ico[dir_off + 9],
+            ico[dir_off + 10],
+            ico[dir_off + 11],
+        ]) as usize;
+        let img_off = u32::from_le_bytes([
+            ico[dir_off + 12],
+            ico[dir_off + 13],
+            ico[dir_off + 14],
+            ico[dir_off + 15],
+        ]) as usize;
+        if img_off.checked_add(40).is_none_or(|end| end > ico.len())
+            || img_off
+                .checked_add(img_sz)
+                .is_none_or(|end| end > ico.len())
+            || img_sz < 40
+        {
+            continue;
+        }
+        let dib = &ico[img_off..img_off + img_sz];
+        let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+        if bi_size != 40 {
+            // Skip PNG-compressed entries (`0x474E5089`) and extended headers.
+            continue;
+        }
+        let w_i32 = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+        let h_i32 = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+        let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        if w_i32 <= 0 || h_i32 == 0 || bpp != 32 || compression != 0 {
+            continue;
+        }
+        let w = w_i32 as u32;
+        // ICO BITMAPINFOHEADER stores `2 * height` (XOR color rows + 1bpp AND mask rows).
+        let h = (h_i32.unsigned_abs() / 2).max(1);
+        let pixel_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4));
+        if pixel_bytes.is_none_or(|pb| 40 + pb > dib.len()) {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some((bw, _, _, _)) => w > bw && w <= 64,
+        };
+        if is_better {
+            best = Some((w, h, img_off, img_sz));
+        }
+    }
+
+    let (w, h, img_off, img_sz) =
+        best.ok_or_else(|| MhsError::Internal("no uncompressed 32bpp DIB frame in ICO".into()))?;
+    let pixels = &ico[img_off + 40..img_off + img_sz];
+    let row_bytes = (w as usize) * 4;
+    let mut bgra_pm = vec![0u8; (w as usize) * (h as usize) * 4];
+    let top_down = i32::from_le_bytes([
+        ico[img_off + 8],
+        ico[img_off + 9],
+        ico[img_off + 10],
+        ico[img_off + 11],
+    ]) < 0;
+
+    for dst_row in 0..(h as usize) {
+        let src_row = if top_down {
+            dst_row
+        } else {
+            (h as usize) - 1 - dst_row
+        };
+        let src = &pixels[src_row * row_bytes..(src_row + 1) * row_bytes];
+        let dst = &mut bgra_pm[dst_row * row_bytes..(dst_row + 1) * row_bytes];
+        for (sp, dp) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = u16::from(sp[3]);
+            dp[0] = ((u16::from(sp[0]) * a + 127) / 255) as u8;
+            dp[1] = ((u16::from(sp[1]) * a + 127) / 255) as u8;
+            dp[2] = ((u16::from(sp[2]) * a + 127) / 255) as u8;
+            dp[3] = sp[3];
+        }
+    }
+    Ok((w, h, bgra_pm))
+}
+
+/// Device-epoch-aware cache of Direct2D solid brushes, vertical gradient brushes,
+/// factory round stroke style, and the embedded app logo bitmap.
 ///
-/// Reusing cached brushes avoids per-frame COM allocations, and automatically purges stale
-/// brushes tied to a lost device as soon as [`D2dDeviceManager::device_epoch`] advances.
+/// Reusing cached COM resources avoids per-frame allocations, and automatically purges stale
+/// resources tied to a lost device as soon as [`D2dDeviceManager::device_epoch`] advances.
 #[derive(Default)]
 pub struct BrushCache {
     current_epoch: u64,
     last_dc_raw: usize,
     brushes: HashMap<(u64, u32), ID2D1SolidColorBrush>,
+    linear_gradients: HashMap<(u64, u32, u32, u32), ID2D1LinearGradientBrush>,
+    app_logo_bitmap: Option<(u64, ID2D1Bitmap1)>,
+    round_stroke_style: Option<(usize, ID2D1StrokeStyle)>,
     cache_hits: u64,
 }
 
@@ -106,12 +245,12 @@ impl BrushCache {
         self.current_epoch
     }
 
-    /// Returns the number of cached brushes for the active epoch.
+    /// Returns the number of cached solid brushes for the active epoch.
     pub fn len(&self) -> usize {
         self.brushes.len()
     }
 
-    /// Returns `true` when no brushes are cached.
+    /// Returns `true` when no solid brushes are cached.
     pub fn is_empty(&self) -> bool {
         self.brushes.is_empty()
     }
@@ -121,10 +260,183 @@ impl BrushCache {
         self.cache_hits
     }
 
-    /// Releases all cached brushes immediately.
+    /// Releases all cached device-dependent brushes, gradient brushes, and bitmaps immediately.
     pub fn clear(&mut self) {
         self.brushes.clear();
+        self.linear_gradients.clear();
+        self.app_logo_bitmap = None;
         self.last_dc_raw = 0;
+    }
+
+    fn sync_epoch(&mut self, epoch: u64, dc_raw: usize) {
+        if self.current_epoch != epoch {
+            self.brushes.clear();
+            self.linear_gradients.clear();
+            self.app_logo_bitmap = None;
+            self.current_epoch = epoch;
+        }
+        self.last_dc_raw = dc_raw;
+    }
+
+    fn sync_context(&mut self, dc: &ID2D1DeviceContext) {
+        let dc_raw = dc.as_raw() as usize;
+        if self.last_dc_raw != 0 && self.last_dc_raw != dc_raw {
+            self.brushes.clear();
+            self.linear_gradients.clear();
+            self.app_logo_bitmap = None;
+            self.current_epoch = self.current_epoch.wrapping_add(1);
+        }
+        self.last_dc_raw = dc_raw;
+    }
+
+    /// Returns a cached factory-owned `ID2D1StrokeStyle` with round caps and round joins.
+    pub fn get_or_create_round_stroke_style(
+        &mut self,
+        factory: &ID2D1Factory,
+    ) -> MhsResult<ID2D1StrokeStyle> {
+        let factory_raw = factory.as_raw() as usize;
+        if let Some((cached_raw, ref style)) = self.round_stroke_style
+            && cached_raw == factory_raw
+        {
+            return Ok(style.clone());
+        }
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+        };
+        let style = unsafe { factory.CreateStrokeStyle(&props, None) }
+            .map_err(|e| MhsError::Internal(format!("CreateStrokeStyle(round) failed: {e}")))?;
+        self.round_stroke_style = Some((factory_raw, style.clone()));
+        Ok(style)
+    }
+
+    /// Returns a cached premultiplied `ID2D1Bitmap1` decoded from `assets/mdm.ico` on `dc`.
+    pub fn get_or_create_app_logo_on_context(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+    ) -> MhsResult<&ID2D1Bitmap1> {
+        self.sync_context(dc);
+        self.ensure_app_logo_inner(self.current_epoch, dc)
+    }
+
+    /// Returns a cached premultiplied `ID2D1Bitmap1` decoded from `assets/mdm.ico` on `manager`.
+    pub fn get_or_create_app_logo(
+        &mut self,
+        manager: &D2dDeviceManager,
+    ) -> MhsResult<&ID2D1Bitmap1> {
+        let epoch = manager.device_epoch();
+        let dc = manager.device_context();
+        self.sync_epoch(epoch, dc.as_raw() as usize);
+        self.ensure_app_logo_inner(epoch, dc)
+    }
+
+    fn ensure_app_logo_inner(
+        &mut self,
+        epoch: u64,
+        dc: &ID2D1DeviceContext,
+    ) -> MhsResult<&ID2D1Bitmap1> {
+        if let Some((bmp_epoch, _)) = self.app_logo_bitmap
+            && bmp_epoch == epoch
+        {
+            return Ok(&self.app_logo_bitmap.as_ref().expect("logo bitmap").1);
+        }
+
+        let (w, h, bgra_pm) = decoded_app_logo_bgra()?;
+        let size = D2D_SIZE_U {
+            width: *w,
+            height: *h,
+        };
+        let pitch = w * 4;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: DEFAULT_DPI,
+            dpiY: DEFAULT_DPI,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let bmp = unsafe { dc.CreateBitmap(size, Some(bgra_pm.as_ptr().cast()), pitch, &props) }
+            .map_err(|e| MhsError::Internal(format!("CreateBitmap(app logo) failed: {e}")))?;
+        self.app_logo_bitmap = Some((epoch, bmp));
+        Ok(&self.app_logo_bitmap.as_ref().expect("inserted logo").1)
+    }
+
+    /// Returns a cached 3-stop vertical [`ID2D1LinearGradientBrush`] (`0.0`, `0.52`, `1.0`)
+    /// configured with `bounds` top-to-bottom start/end points.
+    pub fn get_or_create_vertical_gradient_on_context(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        top: [f32; 4],
+        mid: [f32; 4],
+        bot: [f32; 4],
+        bounds: D2D_RECT_F,
+    ) -> MhsResult<&ID2D1LinearGradientBrush> {
+        self.sync_context(dc);
+        let key = (
+            self.current_epoch,
+            f32_rgba_to_u32(top),
+            f32_rgba_to_u32(mid),
+            f32_rgba_to_u32(bot),
+        );
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.linear_gradients.entry(key) {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: top[0],
+                        g: top[1],
+                        b: top[2],
+                        a: top[3],
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.52,
+                    color: D2D1_COLOR_F {
+                        r: mid[0],
+                        g: mid[1],
+                        b: mid[2],
+                        a: mid[3],
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: bot[0],
+                        g: bot[1],
+                        b: bot[2],
+                        a: bot[3],
+                    },
+                },
+            ];
+            let rt: &ID2D1RenderTarget = dc;
+            let collection = unsafe {
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            }
+            .map_err(|e| MhsError::Internal(format!("CreateGradientStopCollection failed: {e}")))?;
+            let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: to_d2d_vec2(bounds.left, bounds.top),
+                endPoint: to_d2d_vec2(bounds.left, bounds.bottom),
+            };
+            let brush = unsafe { rt.CreateLinearGradientBrush(&grad_props, None, &collection) }
+                .map_err(|e| {
+                    MhsError::Internal(format!("CreateLinearGradientBrush failed: {e}"))
+                })?;
+            entry.insert(brush);
+        }
+
+        let brush = self.linear_gradients.get(&key).expect("inserted gradient");
+        unsafe {
+            brush.SetStartPoint(to_d2d_vec2(bounds.left, bounds.top));
+            brush.SetEndPoint(to_d2d_vec2(bounds.left, bounds.bottom));
+        }
+        Ok(brush)
     }
 
     /// Returns a cached [`ID2D1SolidColorBrush`] for `color` on `manager`'s current device epoch.
@@ -163,12 +475,7 @@ impl BrushCache {
         dc: &ID2D1DeviceContext,
         color: D2D1_COLOR_F,
     ) -> MhsResult<&ID2D1SolidColorBrush> {
-        let dc_raw = dc.as_raw() as usize;
-        if self.last_dc_raw != 0 && self.last_dc_raw != dc_raw {
-            self.brushes.clear();
-            self.current_epoch = self.current_epoch.wrapping_add(1);
-        }
-        self.last_dc_raw = dc_raw;
+        self.sync_context(dc);
 
         let rgba_u32 = color_to_rgba_u32(color);
         let key = (self.current_epoch, rgba_u32);
@@ -190,12 +497,7 @@ impl BrushCache {
         color: D2D1_COLOR_F,
     ) -> MhsResult<&ID2D1SolidColorBrush> {
         let epoch = manager.device_epoch();
-        if self.current_epoch != epoch {
-            // Drop COM brushes created against the previous device immediately on recovery.
-            self.brushes.clear();
-            self.current_epoch = epoch;
-        }
-        self.last_dc_raw = manager.device_context().as_raw() as usize;
+        self.sync_epoch(epoch, manager.device_context().as_raw() as usize);
 
         let key = (epoch, rgba_u32);
         if self.brushes.contains_key(&key) {
@@ -647,6 +949,47 @@ impl D2dDeviceManager {
         unsafe {
             self.device_context.FillRoundedRectangle(&rect, base_brush);
         }
+    }
+
+    /// Draws the embedded MHS application logo bitmap scaled cleanly into `rect`.
+    pub fn draw_app_logo(&self, brushes: &mut BrushCache, rect: D2D_RECT_F) -> MhsResult<()> {
+        let bmp1 = brushes.get_or_create_app_logo(self)?;
+        let base_bmp: &ID2D1Bitmap = bmp1;
+        unsafe {
+            self.device_context.DrawBitmap(
+                base_bmp,
+                Some(&rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws a straight line with round end-caps between `p0` and `p1` in DIP coordinates.
+    pub fn draw_line_round(
+        &self,
+        brushes: &mut BrushCache,
+        p0: [f32; 2],
+        p1: [f32; 2],
+        brush: &ID2D1SolidColorBrush,
+        stroke_width: f32,
+    ) -> MhsResult<()> {
+        let factory_base: &ID2D1Factory = &self.d2d_factory;
+        let round_style = brushes.get_or_create_round_stroke_style(factory_base)?;
+        let base_brush: &ID2D1Brush = brush.into();
+        unsafe {
+            self.device_context.DrawLine(
+                to_d2d_vec2(p0[0], p0[1]),
+                to_d2d_vec2(p1[0], p1[1]),
+                base_brush,
+                stroke_width,
+                &round_style,
+            );
+        }
+        Ok(())
     }
 }
 

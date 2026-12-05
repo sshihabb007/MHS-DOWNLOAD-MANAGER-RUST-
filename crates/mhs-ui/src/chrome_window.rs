@@ -357,11 +357,11 @@ pub struct ChromeWindowConfig {
 impl Default for ChromeWindowConfig {
     fn default() -> Self {
         Self {
-            title: "MHS Download Manager".to_string(),
+            title: "MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)".to_string(),
             width_dip: 1180.0,
-            height_dip: 760.0,
-            min_width_dip: 640.0,
-            min_height_dip: 420.0,
+            height_dip: 690.0,
+            min_width_dip: 930.0,
+            min_height_dip: 540.0,
             caption_height_dip: DEFAULT_CAPTION_HEIGHT_DIP,
             resize_border_dip: DEFAULT_RESIZE_BORDER_DIP,
             resizable: true,
@@ -418,8 +418,8 @@ impl DwmPaletteColors {
         Self {
             is_dark: palette.is_dark(),
             border_bgr: palette.colorref(ColorToken::Border),
-            caption_bgr: palette.colorref(ColorToken::CaptionBackground),
-            text_bgr: palette.colorref(ColorToken::CaptionText),
+            caption_bgr: palette.colorref(ColorToken::TitleBarBackground),
+            text_bgr: palette.colorref(ColorToken::TitleBarText),
         }
     }
 }
@@ -717,11 +717,11 @@ impl ChromeWindow {
             bottom: cap_h_dip,
         };
         let cap_bg_brush =
-            brushes.get_or_create_token(device, &palette, ColorToken::CaptionBackground)?;
+            brushes.get_or_create_token(device, &palette, ColorToken::TitleBarBackground)?;
         device.fill_rect(title_bar_rect, cap_bg_brush);
 
         let div_brush =
-            brushes.get_or_create_token(device, &palette, ColorToken::CaptionDivider)?;
+            brushes.get_or_create_token(device, &palette, ColorToken::TitleBarDivider)?;
         device.draw_line(
             0.0,
             cap_h_dip - 0.5,
@@ -737,7 +737,7 @@ impl ChromeWindow {
         let min_x = (max_x - btn_w_dip).max(0.0);
         let bg_x = (min_x - btn_w_dip).max(0.0);
 
-        // Slot 0: Background Minimize
+        // Slot 0: Background Minimize (round-cap tray cradle + minimize arrow)
         let bg_rect = D2D_RECT_F {
             left: bg_x,
             top: 0.0,
@@ -764,19 +764,53 @@ impl ChromeWindow {
         {
             let cx = (bg_rect.left + bg_rect.right) * 0.5;
             let cy = cap_h_dip * 0.5;
-            let arrow_brush = brushes.get_or_create_token(
-                device,
-                &palette,
-                ColorToken::CaptionBgMinimizeArrow,
+            let arrow_token = if bg_hot || bg_down {
+                ColorToken::CaptionBgMinimizeArrowHot
+            } else {
+                ColorToken::CaptionBgMinimizeArrow
+            };
+            let arrow_brush = brushes
+                .get_or_create_token(device, &palette, arrow_token)?
+                .clone();
+            let tray_brush = brushes
+                .get_or_create_token(device, &palette, ColorToken::TitleBarText)?
+                .clone();
+            device.draw_line_round(brushes, [cx, cy - 5.2], [cx, cy + 1.4], &arrow_brush, 1.45)?;
+            device.draw_line_round(
+                brushes,
+                [cx - 2.6, cy - 1.2],
+                [cx, cy + 1.6],
+                &arrow_brush,
+                1.45,
             )?;
-            device.draw_line(cx, cy - 5.0, cx, cy + 1.5, arrow_brush, 1.5);
-            device.draw_line(cx - 2.6, cy - 1.2, cx, cy + 1.6, arrow_brush, 1.5);
-            device.draw_line(cx + 2.6, cy - 1.2, cx, cy + 1.6, arrow_brush, 1.5);
-            let tray_brush =
-                brushes.get_or_create_token(device, &palette, ColorToken::CaptionText)?;
-            device.draw_line(cx - 5.0, cy + 2.0, cx - 5.0, cy + 4.8, tray_brush, 1.3);
-            device.draw_line(cx - 5.0, cy + 4.8, cx + 5.0, cy + 4.8, tray_brush, 1.3);
-            device.draw_line(cx + 5.0, cy + 4.8, cx + 5.0, cy + 2.0, tray_brush, 1.3);
+            device.draw_line_round(
+                brushes,
+                [cx + 2.6, cy - 1.2],
+                [cx, cy + 1.6],
+                &arrow_brush,
+                1.45,
+            )?;
+            device.draw_line_round(
+                brushes,
+                [cx - 5.2, cy + 2.0],
+                [cx - 5.2, cy + 4.8],
+                &tray_brush,
+                1.35,
+            )?;
+            device.draw_line_round(
+                brushes,
+                [cx - 5.2, cy + 4.8],
+                [cx + 5.2, cy + 4.8],
+                &tray_brush,
+                1.35,
+            )?;
+            device.draw_line_round(
+                brushes,
+                [cx + 5.2, cy + 4.8],
+                [cx + 5.2, cy + 2.0],
+                &tray_brush,
+                1.35,
+            )?;
         }
 
         // Slot 1: Minimize
@@ -797,7 +831,7 @@ impl ChromeWindow {
         {
             let cx = (min_rect.left + min_rect.right) * 0.5;
             let cy = cap_h_dip * 0.5;
-            let fg = brushes.get_or_create_token(device, &palette, ColorToken::CaptionText)?;
+            let fg = brushes.get_or_create_token(device, &palette, ColorToken::TitleBarText)?;
             device.draw_line(cx - 5.0, cy, cx + 5.0, cy, fg, 1.2);
         }
 
@@ -824,9 +858,9 @@ impl ChromeWindow {
             let cx = (max_rect.left + max_rect.right) * 0.5;
             let cy = cap_h_dip * 0.5;
             let max_token = if resizable {
-                ColorToken::CaptionText
+                ColorToken::TitleBarText
             } else {
-                ColorToken::CaptionMutedText
+                ColorToken::TitleBarMuted
             };
             let fg = brushes.get_or_create_token(device, &palette, max_token)?;
             if is_max && resizable {
@@ -843,8 +877,11 @@ impl ChromeWindow {
                     right: cx + 2.0,
                     bottom: cy + 4.0,
                 };
-                let bg_fill =
-                    brushes.get_or_create_token(device, &palette, ColorToken::CaptionBackground)?;
+                let bg_fill = brushes.get_or_create_token(
+                    device,
+                    &palette,
+                    ColorToken::TitleBarBackground,
+                )?;
                 device.fill_rect(front_rect, bg_fill);
                 let fg_front = brushes.get_or_create_token(device, &palette, max_token)?;
                 device.draw_rect(front_rect, fg_front, 1.1);
@@ -881,30 +918,53 @@ impl ChromeWindow {
             let fg_token = if close_hot || close_down {
                 ColorToken::CloseTextHot
             } else {
-                ColorToken::CaptionText
+                ColorToken::TitleBarText
             };
-            let fg = brushes.get_or_create_token(device, &palette, fg_token)?;
-            device.draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, fg, 1.25);
-            device.draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, fg, 1.25);
+            let fg = brushes
+                .get_or_create_token(device, &palette, fg_token)?
+                .clone();
+            device.draw_line_round(
+                brushes,
+                [cx - 4.0, cy - 4.0],
+                [cx + 4.0, cy + 4.0],
+                &fg,
+                1.25,
+            )?;
+            device.draw_line_round(
+                brushes,
+                [cx + 4.0, cy - 4.0],
+                [cx - 4.0, cy + 4.0],
+                &fg,
+                1.25,
+            )?;
         }
 
-        // Title text
-        let text_w = (bg_x - 18.0).max(20.0);
+        // App Logo (16x16 at (10, (cap_h - 16)/2)) + Title text (x = 32, Segoe UI 12.0 Regular)
+        let logo_top = ((cap_h_dip - 16.0) * 0.5).max(0.0);
+        device.draw_app_logo(
+            brushes,
+            D2D_RECT_F {
+                left: 10.0,
+                top: logo_top,
+                right: 26.0,
+                bottom: logo_top + 16.0,
+            },
+        )?;
+
+        let text_w = (bg_x - 40.0).max(20.0);
+        let font_sz = 12.0 * palette.scale_factor();
         let title_style = TextStyle {
-            font_size: 12.0 * palette.scale_factor(),
-            weight: 600,
+            font_size: font_sz,
+            weight: 400,
             alignment: TextAlignment::Leading,
             trim_ellipsis: true,
             ..Default::default()
         };
         let layout = fonts.create_text_layout(&title, &title_style, text_w, cap_h_dip)?;
-        let title_brush = brushes.get_or_create_token(device, &palette, ColorToken::CaptionText)?;
-        device.draw_text_layout(
-            10.0,
-            (cap_h_dip - 16.0).max(0.0) * 0.5,
-            &layout,
-            title_brush,
-        );
+        let title_brush =
+            brushes.get_or_create_token(device, &palette, ColorToken::TitleBarText)?;
+        let title_y = ((cap_h_dip - font_sz * 1.35) * 0.5).max(0.0);
+        device.draw_text_layout(32.0, title_y, &layout, title_brush);
 
         // 1 px border when not maximized
         if !is_max && win_w_dip > 2.0 && win_h_dip > 2.0 {

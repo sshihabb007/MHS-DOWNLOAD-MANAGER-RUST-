@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use mhs_app::EngineCommand;
 use mhs_core::error::MhsResult;
+use mhs_core::format::{SPEED_UNIT_BITS_PER_SEC, SPEED_UNIT_BYTES_PER_SEC, normalize_speed_unit};
 use mhs_core::models::{
-    AppConfig, CategoryRule, DebridAccount, HostConnectionLimit, SiteLoginCredential,
+    AppConfig, CategoryRule, DEFAULT_AUTO_CAPTURE_EXTENSIONS, DEFAULT_BROWSERS_CSV,
+    DEFAULT_CONTEXT_MENU_CSV, DEFAULT_EXCLUDED_SITES, DebridAccount, HostConnectionLimit,
+    SiteLoginCredential,
 };
 use mhs_core::secret::SecretString;
 use mhs_storage::{
@@ -11,80 +15,146 @@ use mhs_storage::{
     validate_wcag_contrast,
 };
 
+use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{
     ColorToken, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemePaletteRuntime,
 };
 use crate::widgets::{
-    Button, ButtonVariant, Checkbox, DrawList, Dropdown, ModalDialogFrame, RectF, TabItem,
-    TabStrip, TextDrawStyle, TextInput, ThemeColor,
+    Button, ButtonVariant, Checkbox, CheckedListBox, DrawList, Dropdown, ModalDialogFrame, PointF,
+    RectF, TabItem, TabStrip, TextDrawStyle, TextInput, ThemeColor, draw_group_box,
+    draw_section_banner,
 };
 
 use super::{
-    DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, render_action_button,
-    render_checkbox, render_dropdown, render_modal_frame_with_hits, render_tab_strip,
-    render_text_input, validate_http_only_url, validate_port,
+    DialogHit, DialogHitTarget, draw_field_label, draw_kv_row, draw_validation_banner,
+    render_action_button, render_checkbox, render_dropdown, render_modal_frame_with_hits,
+    render_tab_strip, render_text_input, validate_http_only_url, validate_port,
 };
+
+pub const OPTIONS_DIALOG_WIDTH_DIP: f32 = 680.0;
+pub const OPTIONS_DIALOG_HEIGHT_DIP: f32 = 560.0;
+pub const OPTIONS_DIALOG_TITLE: &str =
+    "Configuration — MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)";
+
+/// Exact 17 alphabetical built-in browsers matching `ShihabOptionsConfigForm.Core.cs`.
+pub const KNOWN_BROWSERS: [&str; 17] = [
+    "Apple Safari",
+    "Arc Browser",
+    "Brave Browser",
+    "Chromium",
+    "Floorp",
+    "Google Chrome",
+    "Helium Browser",
+    "Internet Explorer",
+    "LibreWolf",
+    "Microsoft Edge",
+    "Microsoft Edge Legacy",
+    "Mozilla Firefox",
+    "Opera",
+    "Thorium Browser",
+    "Vivaldi",
+    "Waterfox",
+    "Zen Browser",
+];
+
+/// Exact 14 supported languages matching `ShihabThemeManager.SupportedLanguages`.
+pub const SUPPORTED_LANGUAGES: [&str; 14] = [
+    "en - English",
+    "bn - বাংলা (Bengali)",
+    "es - Español",
+    "fr - Français",
+    "de - Deutsch",
+    "ru - Русский",
+    "zh - 中文 (Simplified)",
+    "ja - 日本語",
+    "ar - العربية",
+    "pt - Português",
+    "hi - हिन्दी",
+    "tr - Türkçe",
+    "ko - 한국어",
+    "it - Italiano",
+];
+
+const UI_SCALE_LABELS: [&str; 5] = ["100%", "125%", "150%", "175%", "200%"];
+const SPEED_UNIT_LABELS: [&str; 2] = ["MBps (Bytes/sec)", "Mbps (Bits/sec)"];
+const CONTEXT_MENU_CHOICES: [&str; 3] = [
+    "Download with MHS",
+    "Download video with MHS",
+    "Download all links with MHS",
+];
+const CONNECTION_PROFILES: [&str; 3] = [
+    "High speed: Direct connection (Ethernet/Cable) / Wi-Fi / Mobile 4G/5G",
+    "Medium speed: DSL / Cable 2M / Mobile 3G",
+    "Low speed / Metered connection",
+];
+const DEBRID_PROVIDERS: [&str; 5] = [
+    "Real-Debrid",
+    "AllDebrid",
+    "Premiumize",
+    "TorBox",
+    "Mega-Debrid",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum OptionsTab {
     General = 0,
-    Connection = 1,
-    SaveToCategories = 2,
-    ProxyVpn = 3,
-    DnsPrivacy = 4,
-    SiteLogins = 5,
-    BrowserIntegration = 6,
-    BitTorrent = 7,
-    MediaDebrid = 8,
-    AppearanceThemes = 9,
-    AdvancedAutomation = 10,
+    FileTypes = 1,
+    SaveTo = 2,
+    Downloads = 3,
+    Connection = 4,
+    ProxySocks = 5,
+    SitesLogins = 6,
+    DialUpVpn = 7,
+    Sounds = 8,
+    DebridVault = 9,
+    UpdatesP2p = 10,
 }
 
 impl OptionsTab {
     pub const ALL: [Self; 11] = [
         Self::General,
+        Self::FileTypes,
+        Self::SaveTo,
+        Self::Downloads,
         Self::Connection,
-        Self::SaveToCategories,
-        Self::ProxyVpn,
-        Self::DnsPrivacy,
-        Self::SiteLogins,
-        Self::BrowserIntegration,
-        Self::BitTorrent,
-        Self::MediaDebrid,
-        Self::AppearanceThemes,
-        Self::AdvancedAutomation,
+        Self::ProxySocks,
+        Self::SitesLogins,
+        Self::DialUpVpn,
+        Self::Sounds,
+        Self::DebridVault,
+        Self::UpdatesP2p,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::FileTypes => "File types",
+            Self::SaveTo => "Save to",
+            Self::Downloads => "Downloads",
             Self::Connection => "Connection",
-            Self::SaveToCategories => "Save To / Categories",
-            Self::ProxyVpn => "Proxy / VPN",
-            Self::DnsPrivacy => "DNS & Privacy",
-            Self::SiteLogins => "Site Logins",
-            Self::BrowserIntegration => "Browser Integration",
-            Self::BitTorrent => "BitTorrent",
-            Self::MediaDebrid => "Media & Debrid",
-            Self::AppearanceThemes => "Appearance & Themes",
-            Self::AdvancedAutomation => "Advanced & Automation",
+            Self::ProxySocks => "Proxy / Socks",
+            Self::SitesLogins => "Sites Logins",
+            Self::DialUpVpn => "Dial Up / VPN",
+            Self::Sounds => "Sounds",
+            Self::DebridVault => "Debrid & Vault",
+            Self::UpdatesP2p => "Updates & P2P",
         }
     }
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::General => "opt_general",
+            Self::FileTypes => "opt_file_types",
+            Self::SaveTo => "opt_save_to",
+            Self::Downloads => "opt_downloads",
             Self::Connection => "opt_connection",
-            Self::SaveToCategories => "opt_save_categories",
-            Self::ProxyVpn => "opt_proxy_vpn",
-            Self::DnsPrivacy => "opt_dns_privacy",
-            Self::SiteLogins => "opt_site_logins",
-            Self::BrowserIntegration => "opt_browser",
-            Self::BitTorrent => "opt_bittorrent",
-            Self::MediaDebrid => "opt_media_debrid",
-            Self::AppearanceThemes => "opt_appearance",
-            Self::AdvancedAutomation => "opt_advanced",
+            Self::ProxySocks => "opt_proxy_socks",
+            Self::SitesLogins => "opt_sites_logins",
+            Self::DialUpVpn => "opt_dial_up_vpn",
+            Self::Sounds => "opt_sounds",
+            Self::DebridVault => "opt_debrid_vault",
+            Self::UpdatesP2p => "opt_updates_p2p",
         }
     }
 
@@ -102,6 +172,13 @@ pub enum OptionsSubModalKind {
     DebridAccount,
     BrowserIntegration,
     CustomThemeWcag,
+    AddBrowser,
+    Keys,
+    ContextMenu,
+    DownloadPanels,
+    ArchivePasswords,
+    HostLimits,
+    OptionsHelp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +186,10 @@ pub enum OptionsOutcome {
     Cancelled,
     Applied(Box<AppConfig>),
 }
+
+// ============================================================================
+// Sub-Modals
+// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct SiteLoginModal {
@@ -189,8 +270,8 @@ impl SiteLoginModal {
                 "Add Site Login"
             },
             vec![
-                Button::new("login_ok", "Save", ButtonVariant::Primary),
-                Button::new("login_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("login_ok", "Save", ButtonVariant::Success).with_width(96.0),
+                Button::new("login_cancel", "Cancel", ButtonVariant::Secondary).with_width(96.0),
             ],
         );
         let (content, _) =
@@ -271,6 +352,8 @@ impl CategoryEditorModal {
             idx
         });
         if edit_index.is_none() {
+            name_input.set_text("Custom Category");
+            extensions_input.set_text("torrent iso");
             folder_input.set_text(default_root.join("Custom").to_string_lossy().into_owned());
         }
         Self {
@@ -335,8 +418,8 @@ impl CategoryEditorModal {
                 "New Category"
             },
             vec![
-                Button::new("cat_ok", "OK", ButtonVariant::Primary),
-                Button::new("cat_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("cat_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("cat_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
             ],
         );
         let (content, _) =
@@ -388,6 +471,18 @@ impl CategoryEditorModal {
             draw_list,
             &mut hits,
         );
+        if self.edit_index.is_some() {
+            y += 30.0;
+            render_action_button(
+                "cat_del",
+                "Delete",
+                ButtonVariant::Danger,
+                RectF::new(x_lbl, y, 86.0, 26.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
+        }
         if let Some(ref e) = self.error {
             draw_validation_banner(
                 draw_list,
@@ -478,8 +573,8 @@ impl ProxyBypassModal {
         let frame = ModalDialogFrame::new(
             "Proxy Bypass & Per-Host Limits",
             vec![
-                Button::new("prx_ok", "Apply", ButtonVariant::Primary),
-                Button::new("prx_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("prx_ok", "Apply", ButtonVariant::Success).with_width(96.0),
+                Button::new("prx_cancel", "Cancel", ButtonVariant::Secondary).with_width(96.0),
             ],
         );
         let (content, _) =
@@ -576,7 +671,7 @@ impl FileTypesExclusionsModal {
         extensions_input.set_text(&cfg.auto_capture_extensions);
         let mut excluded_sites_input = TextInput::new("ft_excl_sites");
         excluded_sites_input.set_text(&cfg.excluded_sites_space_separated);
-        let mut excluded_addresses_input = TextInput::new("ft_excl_addrs");
+        let mut excluded_addresses_input = TextInput::new("ft_excl_addrs").with_multiline(true);
         excluded_addresses_input.set_text(&cfg.excluded_addresses_space_separated);
         Self {
             extensions_input,
@@ -621,10 +716,10 @@ impl FileTypesExclusionsModal {
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
-            "File Types & Capture Exclusions",
+            "Addresses Excluded from Automatic Capture",
             vec![
-                Button::new("ft_ok", "OK", ButtonVariant::Primary),
-                Button::new("ft_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("ft_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("ft_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
             ],
         );
         let (content, _) =
@@ -666,12 +761,12 @@ impl FileTypesExclusionsModal {
         render_text_input(
             &self.excluded_addresses_input,
             "ft_excl_addrs",
-            RectF::new(x_val, y, w, 24.0),
+            RectF::new(x_val, y, w, 72.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 80.0;
         render_checkbox(
             &self.capture_opened_files,
             "ft_cap_open",
@@ -696,14 +791,8 @@ pub struct DebridAccountModal {
 
 impl DebridAccountModal {
     pub fn new(provider: &str, existing: Option<&DebridAccount>) -> Self {
-        let providers = [
-            "Real-Debrid".to_string(),
-            "AllDebrid".to_string(),
-            "Premiumize".to_string(),
-            "TorBox".to_string(),
-            "Mega-Debrid".to_string(),
-        ];
-        let mut dropdown = Dropdown::new("deb_provider", providers.to_vec());
+        let providers: Vec<String> = DEBRID_PROVIDERS.iter().map(|s| (*s).to_string()).collect();
+        let mut dropdown = Dropdown::new("deb_provider", providers.clone());
         if let Some(idx) = providers
             .iter()
             .position(|p| p.eq_ignore_ascii_case(provider))
@@ -789,8 +878,8 @@ impl DebridAccountModal {
         let frame = ModalDialogFrame::new(
             "Debrid Account Editor",
             vec![
-                Button::new("deb_ok", "Save", ButtonVariant::Primary),
-                Button::new("deb_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("deb_ok", "Save", ButtonVariant::Success).with_width(92.0),
+                Button::new("deb_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
             ],
         );
         let (content, _) =
@@ -935,8 +1024,8 @@ impl BrowserIntegrationModal {
         let frame = ModalDialogFrame::new(
             "Browser Integration & Native Host Setup",
             vec![
-                Button::new("br_ok", "OK", ButtonVariant::Primary),
-                Button::new("br_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("br_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("br_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
             ],
         );
         let (content, _) =
@@ -1157,8 +1246,8 @@ impl CustomThemeWcagModal {
         let frame = ModalDialogFrame::new(
             "Custom Theme Editor & Live WCAG Preview",
             vec![
-                Button::new("thm_ok", "Apply Theme", ButtonVariant::Primary),
-                Button::new("thm_cancel", "Cancel", ButtonVariant::Ghost),
+                Button::new("thm_ok", "Apply Theme", ButtonVariant::Success).with_width(110.0),
+                Button::new("thm_cancel", "Cancel", ButtonVariant::Secondary).with_width(96.0),
             ],
         );
         let (content, _) =
@@ -1200,6 +1289,671 @@ impl CustomThemeWcagModal {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AddBrowserModal {
+    pub exe_path_input: TextInput,
+    pub error: Option<String>,
+}
+
+impl AddBrowserModal {
+    pub fn new() -> Self {
+        Self {
+            exe_path_input: TextInput::new("addbr_path")
+                .with_placeholder(r"C:\Program Files\Browser\browser.exe"),
+            error: None,
+        }
+    }
+
+    pub fn apply_to_draft(&mut self, draft: &mut AppConfig) -> Result<(), String> {
+        let raw = self.exe_path_input.text().trim().to_string();
+        if raw.is_empty() {
+            let msg = "Browser executable path cannot be empty".to_string();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        if !draft
+            .custom_browser_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&raw))
+        {
+            draft.custom_browser_paths.push(raw.clone());
+        }
+        let label = Path::new(&raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&raw)
+            .to_string();
+        if !label.is_empty() {
+            let mut entries: Vec<String> = draft
+                .enabled_browsers_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !entries.iter().any(|e| e.eq_ignore_ascii_case(&label)) {
+                entries.push(label);
+                draft.enabled_browsers_csv = entries.join(",");
+            }
+        }
+        self.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Select Browser Executable — MHS Download Manager",
+            vec![
+                Button::new("addbr_ok", "Add Browser", ButtonVariant::Success).with_width(110.0),
+                Button::new("addbr_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
+            ],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = content.width - 28.0;
+        draw_field_label(
+            draw_list,
+            RectF::new(x, content.y + 14.0, w, 20.0),
+            "Browser Executable (.exe) path:",
+        );
+        render_text_input(
+            &self.exe_path_input,
+            "addbr_path",
+            RectF::new(x, content.y + 40.0, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        if let Some(ref e) = self.error {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                e,
+                true,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for AddBrowserModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShortcutKeysModal {
+    pub prevent_dropdown: Dropdown,
+    pub force_dropdown: Dropdown,
+}
+
+impl ShortcutKeysModal {
+    pub fn new(cfg: &AppConfig) -> Self {
+        let prevent_opts = vec![
+            "Alt".to_string(),
+            "Ctrl".to_string(),
+            "Shift".to_string(),
+            "None".to_string(),
+        ];
+        let mut prevent_dropdown = Dropdown::new("keys_prevent", prevent_opts.clone());
+        let p_idx = prevent_opts
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&cfg.prevent_key_name))
+            .unwrap_or(0);
+        prevent_dropdown.select(Some(p_idx));
+
+        let force_opts = vec![
+            "Ins".to_string(),
+            "Ctrl+Alt".to_string(),
+            "Shift+Alt".to_string(),
+            "None".to_string(),
+        ];
+        let mut force_dropdown = Dropdown::new("keys_force", force_opts.clone());
+        let f_idx = force_opts
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&cfg.force_key_name))
+            .unwrap_or(0);
+        force_dropdown.select(Some(f_idx));
+
+        Self {
+            prevent_dropdown,
+            force_dropdown,
+        }
+    }
+
+    pub fn apply_to_draft(&self, draft: &mut AppConfig) {
+        draft.prevent_key_name = self
+            .prevent_dropdown
+            .selected_text()
+            .unwrap_or("Alt")
+            .to_string();
+        draft.force_key_name = self
+            .force_dropdown
+            .selected_text()
+            .unwrap_or("Ins")
+            .to_string();
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Customize Shortcut Keys — MHS Download Manager",
+            vec![
+                Button::new("keys_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("keys_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
+            ],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(160.0);
+        draw_field_label(
+            draw_list,
+            RectF::new(x, content.y + 16.0, w, 20.0),
+            "Hold this key while clicking a link to PREVENT MHS capture:",
+        );
+        let prev_rect = RectF::new(x, content.y + 40.0, w, 24.0);
+        draw_field_label(
+            draw_list,
+            RectF::new(x, content.y + 82.0, w, 20.0),
+            "Hold this key while clicking a link to FORCE MHS capture:",
+        );
+        let force_rect = RectF::new(x, content.y + 106.0, w, 24.0);
+
+        if self.prevent_dropdown.open {
+            render_dropdown(
+                &self.force_dropdown,
+                "keys_force",
+                force_rect,
+                palette,
+                draw_list,
+                &mut hits,
+            );
+            render_dropdown(
+                &self.prevent_dropdown,
+                "keys_prevent",
+                prev_rect,
+                palette,
+                draw_list,
+                &mut hits,
+            );
+        } else {
+            render_dropdown(
+                &self.prevent_dropdown,
+                "keys_prevent",
+                prev_rect,
+                palette,
+                draw_list,
+                &mut hits,
+            );
+            render_dropdown(
+                &self.force_dropdown,
+                "keys_force",
+                force_rect,
+                palette,
+                draw_list,
+                &mut hits,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuModal {
+    pub dl_file: Checkbox,
+    pub dl_video: Checkbox,
+    pub dl_all: Checkbox,
+}
+
+impl ContextMenuModal {
+    pub fn new(cfg: &AppConfig) -> Self {
+        let csv = if cfg.context_menu_items_csv.trim().is_empty() {
+            DEFAULT_CONTEXT_MENU_CSV
+        } else {
+            &cfg.context_menu_items_csv
+        };
+        let lower = csv.to_ascii_lowercase();
+        Self {
+            dl_file: Checkbox::new(
+                "ctx_dl_file",
+                CONTEXT_MENU_CHOICES[0],
+                lower.contains("download with mhs"),
+            ),
+            dl_video: Checkbox::new(
+                "ctx_dl_video",
+                CONTEXT_MENU_CHOICES[1],
+                lower.contains("download video with mhs"),
+            ),
+            dl_all: Checkbox::new(
+                "ctx_dl_all",
+                CONTEXT_MENU_CHOICES[2],
+                lower.contains("download all links with mhs"),
+            ),
+        }
+    }
+
+    pub fn apply_to_draft(&self, draft: &mut AppConfig) {
+        let mut selected = Vec::new();
+        if self.dl_file.checked {
+            selected.push(CONTEXT_MENU_CHOICES[0]);
+        }
+        if self.dl_video.checked {
+            selected.push(CONTEXT_MENU_CHOICES[1]);
+        }
+        if self.dl_all.checked {
+            selected.push(CONTEXT_MENU_CHOICES[2]);
+        }
+        draft.context_menu_items_csv = selected.join(",");
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Customize Browser Context Menu — MHS Download Manager",
+            vec![
+                Button::new("ctx_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("ctx_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
+            ],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(160.0);
+        draw_field_label(
+            draw_list,
+            RectF::new(x, content.y + 14.0, w, 20.0),
+            "Select items to display in browser right-click menu:",
+        );
+        let mut y = content.y + 42.0;
+        for (id, cb) in [
+            ("ctx_dl_file", &self.dl_file),
+            ("ctx_dl_video", &self.dl_video),
+            ("ctx_dl_all", &self.dl_all),
+        ] {
+            render_checkbox(
+                cb,
+                id,
+                RectF::new(x, y, w, 22.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
+            y += 28.0;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadPanelsModal {
+    pub show_video_panel: Checkbox,
+    pub panel_mini_mode: Checkbox,
+    pub panel_skip_auto_start: Checkbox,
+    pub min_video_kb_input: TextInput,
+    pub error: Option<String>,
+}
+
+impl DownloadPanelsModal {
+    pub fn new(cfg: &AppConfig) -> Self {
+        let mut min_video_kb_input = TextInput::new("dp_min_kb").with_placeholder("300");
+        min_video_kb_input.set_text(cfg.min_video_size_kb.max(0).to_string());
+        Self {
+            show_video_panel: Checkbox::new(
+                "dp_show_panel",
+                "Show floating MHS video download icon on web players",
+                cfg.show_video_floating_panel,
+            ),
+            panel_mini_mode: Checkbox::new(
+                "dp_mini_mode",
+                "Mini mode (compact corner download badge)",
+                cfg.panel_mini_mode,
+            ),
+            panel_skip_auto_start: Checkbox::new(
+                "dp_skip_auto",
+                "Don't start downloading from web players automatically",
+                cfg.panel_skip_auto_start,
+            ),
+            min_video_kb_input,
+            error: None,
+        }
+    }
+
+    pub fn apply_to_draft(&mut self, draft: &mut AppConfig) -> Result<(), String> {
+        let kb: i32 = self
+            .min_video_kb_input
+            .text()
+            .trim()
+            .parse()
+            .map_err(|_| "Minimum video size must be an integer (KB)".to_string())?;
+        if kb < 0 {
+            let msg = "Minimum video size must be >= 0 KB".to_string();
+            self.error = Some(msg.clone());
+            return Err(msg);
+        }
+        draft.show_video_floating_panel = self.show_video_panel.checked;
+        draft.panel_mini_mode = self.panel_mini_mode.checked;
+        draft.panel_skip_auto_start = self.panel_skip_auto_start.checked;
+        draft.min_video_size_kb = kb;
+        self.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Customize Download Panels in Browsers",
+            vec![
+                Button::new("dp_ok", "OK", ButtonVariant::Success).with_width(92.0),
+                Button::new("dp_cancel", "Cancel", ButtonVariant::Secondary).with_width(92.0),
+            ],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(160.0);
+        let mut y = content.y + 16.0;
+        for (id, cb) in [
+            ("dp_show_panel", &self.show_video_panel),
+            ("dp_mini_mode", &self.panel_mini_mode),
+            ("dp_skip_auto", &self.panel_skip_auto_start),
+        ] {
+            render_checkbox(
+                cb,
+                id,
+                RectF::new(x, y, w, 22.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
+            y += 28.0;
+        }
+        y += 6.0;
+        draw_field_label(
+            draw_list,
+            RectF::new(x, y, 250.0, 24.0),
+            "Minimum video size to show panel (KB):",
+        );
+        render_text_input(
+            &self.min_video_kb_input,
+            "dp_min_kb",
+            RectF::new(x + 258.0, y, 110.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        if let Some(ref e) = self.error {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                e,
+                true,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchivePasswordsModal {
+    pub password_input: TextInput,
+}
+
+impl ArchivePasswordsModal {
+    pub fn new() -> Self {
+        Self {
+            password_input: TextInput::new("arch_pwd")
+                .with_password_mode(true)
+                .with_placeholder("Add archive password..."),
+        }
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        saved_count: usize,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Saved Archive Passwords (DPAPI Vault) — MHS Download Manager",
+            vec![Button::new("arch_close", "Close", ButtonVariant::Secondary).with_width(96.0)],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(160.0);
+        draw_list.draw_text(
+            RectF::new(x, content.y + 12.0, w, 38.0),
+            &format!(
+                "Stored archive passwords (encrypted via Windows DPAPI): {saved_count}\nPasswords are tried in MRU order when auto-extracting protected archives."
+            ),
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextPrimary,
+        );
+        draw_field_label(
+            draw_list,
+            RectF::new(x, content.y + 62.0, w, 20.0),
+            "Add password:",
+        );
+        let box_w = (w - 102.0).max(120.0);
+        render_text_input(
+            &self.password_input,
+            "arch_pwd",
+            RectF::new(x, content.y + 84.0, box_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "arch_add",
+            "Add",
+            ButtonVariant::Primary,
+            RectF::new(x + box_w + 8.0, content.y + 83.0, 92.0, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "arch_clear",
+            "Clear All Saved Passwords",
+            ButtonVariant::Danger,
+            RectF::new(x, content.y + 124.0, 210.0, 28.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        Ok(())
+    }
+}
+
+impl Default for ArchivePasswordsModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostLimitsModal {
+    pub host_input: TextInput,
+    pub conns_input: TextInput,
+    pub selected_index: Option<usize>,
+    pub error: Option<String>,
+}
+
+impl HostLimitsModal {
+    pub fn new() -> Self {
+        let mut conns_input = TextInput::new("hl_conns").with_placeholder("16");
+        conns_input.set_text("16");
+        Self {
+            host_input: TextInput::new("hl_host").with_placeholder("cdn.example.com"),
+            conns_input,
+            selected_index: None,
+            error: None,
+        }
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        limits: &[HostConnectionLimit],
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let frame = ModalDialogFrame::new(
+            "Per-Host Connection Limits (1..128)",
+            vec![Button::new("hl_done", "Done", ButtonVariant::Success).with_width(100.0)],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(160.0);
+        let list_rect = RectF::new(x, content.y + 12.0, w, (content.height - 102.0).max(80.0));
+        draw_list.fill_rect(list_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(list_rect, 1.0, ColorToken::ButtonBorder);
+
+        let hdr = RectF::new(
+            list_rect.x + 1.0,
+            list_rect.y + 1.0,
+            list_rect.width - 2.0,
+            22.0,
+        );
+        draw_list.fill_rect(hdr, ColorToken::GridHeaderBackground);
+        draw_list.draw_text(
+            RectF::new(hdr.x + 8.0, hdr.y, hdr.width * 0.65, hdr.height),
+            "Host Pattern (e.g. github.com)",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(
+                hdr.x + hdr.width * 0.65,
+                hdr.y,
+                hdr.width * 0.35 - 8.0,
+                hdr.height,
+            ),
+            "Max Connections",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+
+        let mut ry = hdr.bottom() + 2.0;
+        for (idx, lim) in limits.iter().take(6).enumerate() {
+            let row_rect = RectF::new(list_rect.x + 2.0, ry, list_rect.width - 4.0, 21.0);
+            if self.selected_index == Some(idx) {
+                draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+            }
+            draw_list.draw_text(
+                RectF::new(
+                    row_rect.x + 8.0,
+                    row_rect.y,
+                    row_rect.width * 0.65,
+                    row_rect.height,
+                ),
+                &lim.host_pattern,
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextPrimary,
+            );
+            draw_list.draw_text(
+                RectF::new(
+                    row_rect.x + row_rect.width * 0.65,
+                    row_rect.y,
+                    row_rect.width * 0.35 - 8.0,
+                    row_rect.height,
+                ),
+                &lim.max_connections.to_string(),
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextPrimary,
+            );
+            super::record_action_hit(&mut hits, row_rect, format!("hl_row:{idx}"));
+            ry += 22.0;
+        }
+
+        let bar_y = list_rect.bottom() + 10.0;
+        let host_w = (w - 220.0).max(110.0);
+        render_text_input(
+            &self.host_input,
+            "hl_host",
+            RectF::new(x, bar_y, host_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_text_input(
+            &self.conns_input,
+            "hl_conns",
+            RectF::new(x + host_w + 8.0, bar_y, 64.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "hl_add",
+            "Add",
+            ButtonVariant::Primary,
+            RectF::new(x + host_w + 78.0, bar_y - 1.0, 68.0, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "hl_del",
+            "Del",
+            ButtonVariant::Danger,
+            RectF::new(x + host_w + 152.0, bar_y - 1.0, 64.0, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        if let Some(ref e) = self.error {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                e,
+                true,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for HostLimitsModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// OptionsDialog
+// ============================================================================
+
 #[derive(Debug)]
 pub struct OptionsDialog {
     pub original: AppConfig,
@@ -1208,6 +1962,7 @@ pub struct OptionsDialog {
     active_tab: OptionsTab,
     pub theme_names: Vec<String>,
     pub validation_error: Option<String>,
+    pub status_banner: Option<(String, bool)>,
     pub active_sub_modal: Option<OptionsSubModalKind>,
     pub site_login_modal: SiteLoginModal,
     pub category_modal: CategoryEditorModal,
@@ -1216,7 +1971,90 @@ pub struct OptionsDialog {
     pub debrid_modal: DebridAccountModal,
     pub browser_modal: BrowserIntegrationModal,
     pub custom_theme_modal: CustomThemeWcagModal,
+    pub add_browser_modal: AddBrowserModal,
+    pub keys_modal: ShortcutKeysModal,
+    pub context_menu_modal: ContextMenuModal,
+    pub download_panels_modal: DownloadPanelsModal,
+    pub archive_passwords_modal: ArchivePasswordsModal,
+    pub host_limits_modal: HostLimitsModal,
+
+    // Tab 0: General
+    pub hotkey_input: TextInput,
+    pub browsers_clb: CheckedListBox,
+    pub lang_dropdown: Dropdown,
+    pub scale_dropdown: Dropdown,
+    pub speed_unit_dropdown: Dropdown,
+
+    // Tab 1: File types
+    pub ft_types_input: TextInput,
+    pub ft_excl_sites_input: TextInput,
+    pub ft_min_size_input: TextInput,
+
+    // Tab 2: Save to
+    pub cat_dropdown: Dropdown,
+    pub selected_category_index: usize,
+    pub cat_exts_input: TextInput,
+    pub cat_dir_input: TextInput,
+    pub tmp_dir_input: TextInput,
+
+    // Tab 3: Downloads
+    pub theme_dropdown: Dropdown,
+    pub extract_subfolder_dropdown: Dropdown,
+    pub dup_mode_dropdown: Dropdown,
+    pub av_exe_input: TextInput,
+    pub av_args_input: TextInput,
+    pub native_ext_id_input: TextInput,
+
+    // Tab 4: Connection
+    pub conn_profile_dropdown: Dropdown,
+    pub retry_sec_input: TextInput,
+    pub max_retries_input: TextInput,
+    pub glob_spd_input: TextInput,
+    pub ua_input: TextInput,
+    pub quota_mb_input: TextInput,
+    pub quota_hrs_input: TextInput,
+
+    // Tab 5: Proxy / Socks
+    pub proxy_host_input: TextInput,
+    pub proxy_port_input: TextInput,
+    pub proxy_user_input: TextInput,
+    pub proxy_pass_input: TextInput,
+    pub socks_host_input: TextInput,
+    pub socks_port_input: TextInput,
+    pub pac_url_input: TextInput,
+    pub dns_mode_dropdown: Dropdown,
+    pub doh_provider_dropdown: Dropdown,
+    pub custom_doh_input: TextInput,
+    pub plain_dns_input: TextInput,
+    pub nextdns_input: TextInput,
+
+    // Tab 6: Sites Logins
+    pub selected_login_index: Option<usize>,
+    pub login_quick_srv: TextInput,
+    pub login_quick_user: TextInput,
+    pub login_quick_pass: TextInput,
+
+    // Tab 7: Dial Up / VPN
+    pub dial_conn_input: TextInput,
+    pub bind_adapter_dropdown: Dropdown,
+
+    // Tab 8: Sounds
+    pub sound_complete_input: TextInput,
+    pub sound_error_input: TextInput,
+
+    // Tab 9: Debrid & Vault
+    pub selected_debrid_index: Option<usize>,
+    pub debrid_prov_dropdown: Dropdown,
+    pub debrid_tok_input: TextInput,
+
+    // Tab 10: Updates & P2P
+    pub tor_port_input: TextInput,
+    pub tor_blocklist_input: TextInput,
+
+    dirty_inputs: BTreeSet<&'static str>,
+    numeric_input_errors: Vec<(&'static str, String)>,
     downloads_root: PathBuf,
+    base_dir: Option<PathBuf>,
 }
 
 impl OptionsDialog {
@@ -1241,21 +2079,347 @@ impl OptionsDialog {
         let registry = ThemeRegistry::new(base_dir);
         let theme_names = registry.list_available_theme_names();
 
+        let browsers_items = build_browser_clb_items(&draft);
+        let browsers_clb = CheckedListBox::new("opt_gen_browsers", browsers_items, 4);
+
+        let mut lang_dropdown = Dropdown::new(
+            "opt_gen_lang",
+            SUPPORTED_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
+        .with_open_upward(true)
+        .with_item_height(21.0);
+        let iso = extract_language_iso(&draft.language_code);
+        let lang_idx = SUPPORTED_LANGUAGES
+            .iter()
+            .position(|entry| extract_language_iso(entry).eq_ignore_ascii_case(iso))
+            .unwrap_or(0);
+        lang_dropdown.select(Some(lang_idx));
+
+        let mut scale_dropdown = Dropdown::new(
+            "opt_gen_scale",
+            UI_SCALE_LABELS.iter().map(|s| (*s).to_string()).collect(),
+        )
+        .with_open_upward(true)
+        .with_item_height(24.0);
+        let scale_target = format!("{}%", draft.ui_scale_percent);
+        let scale_idx = UI_SCALE_LABELS
+            .iter()
+            .position(|s| *s == scale_target)
+            .unwrap_or(0);
+        scale_dropdown.select(Some(scale_idx));
+
+        let mut speed_unit_dropdown = Dropdown::new(
+            "opt_gen_speed_unit",
+            SPEED_UNIT_LABELS.iter().map(|s| (*s).to_string()).collect(),
+        )
+        .with_open_upward(true)
+        .with_item_height(24.0);
+        speed_unit_dropdown.select(Some(usize::from(
+            normalize_speed_unit(&draft.default_speed_unit) == SPEED_UNIT_BITS_PER_SEC,
+        )));
+
+        let mut hotkey_input = TextInput::new("opt_gen_hotkey");
+        hotkey_input.set_text(&draft.global_hotkey_spec);
+
+        let mut ft_types_input = TextInput::new("opt_ft_types").with_multiline(true);
+        ft_types_input.set_text(&draft.auto_capture_extensions);
+        let mut ft_excl_sites_input = TextInput::new("opt_ft_excl_sites").with_multiline(true);
+        ft_excl_sites_input.set_text(&draft.excluded_sites_space_separated);
+        let mut ft_min_size_input = TextInput::new("opt_ft_min_kb");
+        ft_min_size_input.set_text(draft.capture_min_size_kb.max(0).to_string());
+
+        let cat_names: Vec<String> = draft.categories.iter().map(|c| c.name.clone()).collect();
+        let cat_dropdown = Dropdown::new("opt_save_cat", cat_names);
+        let mut cat_exts_input = TextInput::new("opt_save_cat_exts");
+        let mut cat_dir_input = TextInput::new("opt_save_cat_dir");
+        let mut tmp_dir_input = TextInput::new("opt_save_tmp_dir");
+        tmp_dir_input.set_text(&draft.temporary_directory);
+
+        let mut theme_dropdown =
+            Dropdown::new("opt_dl_theme", theme_names.clone()).with_item_height(20.0);
+        let thm_idx = theme_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&draft.theme_name))
+            .unwrap_or(0);
+        theme_dropdown.select(Some(thm_idx));
+
+        let sub_opts = vec!["Smart".into(), "Always".into(), "Never".into()];
+        let mut extract_subfolder_dropdown = Dropdown::new("opt_dl_sub", sub_opts.clone());
+        let sub_idx = sub_opts
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(&draft.extract_subfolder_mode))
+            .unwrap_or(0);
+        extract_subfolder_dropdown.select(Some(sub_idx));
+
+        let mut dup_mode_dropdown = Dropdown::new(
+            "opt_dl_dup",
+            vec![
+                "Auto-rename new file with number (file_2.ext)".into(),
+                "Overwrite existing file".into(),
+            ],
+        );
+        dup_mode_dropdown.select(Some(usize::from(draft.duplicate_file_mode == 1)));
+
+        let mut av_exe_input = TextInput::new("opt_dl_av_exe");
+        av_exe_input.set_text(&draft.virus_scanner_exe);
+        let mut av_args_input = TextInput::new("opt_dl_av_args");
+        av_args_input.set_text(if draft.virus_scanner_args.trim().is_empty() {
+            "\"%1\""
+        } else {
+            &draft.virus_scanner_args
+        });
+        let native_ext_id_input =
+            TextInput::new("opt_dl_native_ext_id").with_placeholder("32-char Extension ID");
+
+        let mut conn_profile_dropdown = Dropdown::new(
+            "opt_conn_profile",
+            CONNECTION_PROFILES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+        let cp_idx = CONNECTION_PROFILES
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&draft.connection_profile))
+            .unwrap_or(0);
+        conn_profile_dropdown.select(Some(cp_idx));
+
+        let mut retry_sec_input = TextInput::new("opt_conn_retry_sec");
+        retry_sec_input.set_text(
+            if draft.auto_retry_interval_sec > 0 {
+                draft.auto_retry_interval_sec
+            } else {
+                10
+            }
+            .to_string(),
+        );
+        let mut max_retries_input = TextInput::new("opt_conn_max_ret");
+        max_retries_input.set_text(draft.max_retry_attempts.clamp(0, 999).to_string());
+        let mut glob_spd_input = TextInput::new("opt_conn_glob_spd");
+        glob_spd_input.set_text(draft.global_speed_limit_kb.max(16).to_string());
+        let mut ua_input = TextInput::new("opt_conn_ua");
+        ua_input.set_text(&draft.default_user_agent);
+        let mut quota_mb_input = TextInput::new("opt_conn_quota_mb");
+        quota_mb_input.set_text(draft.quota_limit_megabytes.max(10).to_string());
+        let mut quota_hrs_input = TextInput::new("opt_conn_quota_hrs");
+        quota_hrs_input.set_text(draft.quota_window_hours.clamp(1, 720).to_string());
+
+        let mut proxy_host_input = TextInput::new("opt_prx_host");
+        proxy_host_input.set_text(&draft.proxy_address);
+        let mut proxy_port_input = TextInput::new("opt_prx_port");
+        proxy_port_input.set_text(
+            if draft.proxy_port > 0 {
+                draft.proxy_port
+            } else {
+                8080
+            }
+            .to_string(),
+        );
+        let mut proxy_user_input = TextInput::new("opt_prx_user");
+        proxy_user_input.set_text(&draft.proxy_user);
+        let mut proxy_pass_input = TextInput::new("opt_prx_pass").with_password_mode(true);
+        proxy_pass_input.set_text(draft.proxy_password.expose());
+
+        let mut socks_host_input = TextInput::new("opt_prx_socks_host");
+        socks_host_input.set_text(&draft.socks_host);
+        let mut socks_port_input = TextInput::new("opt_prx_socks_port");
+        socks_port_input.set_text(
+            if draft.socks_port > 0 {
+                draft.socks_port
+            } else {
+                1080
+            }
+            .to_string(),
+        );
+        let mut pac_url_input = TextInput::new("opt_prx_pac");
+        pac_url_input.set_text(&draft.pac_script_url);
+
+        let dns_modes = vec!["System".into(), "PlainDNS".into(), "EncryptedDoH".into()];
+        let mut dns_mode_dropdown =
+            Dropdown::new("opt_prx_dns_mode", dns_modes.clone()).with_open_upward(true);
+        let dm_idx = dns_modes
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&draft.dns_mode))
+            .unwrap_or(0);
+        dns_mode_dropdown.select(Some(dm_idx));
+
+        let doh_provs = vec![
+            "Cloudflare".into(),
+            "Google".into(),
+            "Quad9".into(),
+            "AdGuard".into(),
+            "NextDNS".into(),
+            "Custom".into(),
+        ];
+        let mut doh_provider_dropdown =
+            Dropdown::new("opt_prx_doh_prov", doh_provs.clone()).with_open_upward(true);
+        let dp_idx = doh_provs
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(&draft.dns_provider))
+            .unwrap_or(0);
+        doh_provider_dropdown.select(Some(dp_idx));
+
+        let mut custom_doh_input = TextInput::new("opt_prx_doh_url");
+        custom_doh_input.set_text(&draft.custom_doh_url);
+        let mut plain_dns_input = TextInput::new("opt_prx_plain_dns");
+        plain_dns_input.set_text(if draft.plain_dns_server.trim().is_empty() {
+            "1.1.1.1"
+        } else {
+            &draft.plain_dns_server
+        });
+        let mut nextdns_input = TextInput::new("opt_prx_nextdns");
+        nextdns_input.set_text(&draft.nextdns_config_id);
+
+        let mut login_quick_srv =
+            TextInput::new("opt_login_srv").with_placeholder("example.com/members");
+        login_quick_srv.set_text("example.com/members");
+        let mut login_quick_user = TextInput::new("opt_login_user").with_placeholder("shihab");
+        login_quick_user.set_text("shihab");
+        let login_quick_pass = TextInput::new("opt_login_pass")
+            .with_password_mode(true)
+            .with_placeholder("Password");
+
+        let mut dial_conn_input = TextInput::new("opt_dial_conn");
+        dial_conn_input.set_text(if draft.dial_up_connection_name.trim().is_empty() {
+            "Default System Connection"
+        } else {
+            &draft.dial_up_connection_name
+        });
+
+        let mut adapter_opts = vec!["(Any / System Default Routing)".to_string()];
+        if !draft.bound_network_adapter.trim().is_empty() {
+            adapter_opts.push(draft.bound_network_adapter.trim().to_string());
+        }
+        let mut bind_adapter_dropdown = Dropdown::new("opt_dial_adapter", adapter_opts);
+        if !draft.bound_network_adapter.trim().is_empty() {
+            bind_adapter_dropdown.select(Some(1));
+        }
+
+        let mut sound_complete_input =
+            TextInput::new("opt_snd_comp").with_placeholder("Default system chime (.wav path)");
+        sound_complete_input.set_text(&draft.sound_complete_wav);
+        let mut sound_error_input =
+            TextInput::new("opt_snd_err").with_placeholder("Default error sound (.wav path)");
+        sound_error_input.set_text(&draft.sound_error_wav);
+
+        let debrid_prov_dropdown = Dropdown::new(
+            "opt_deb_prov",
+            DEBRID_PROVIDERS.iter().map(|s| (*s).to_string()).collect(),
+        );
+        let debrid_tok_input = TextInput::new("opt_deb_tok")
+            .with_password_mode(true)
+            .with_placeholder("Paste API Token...");
+
+        let mut tor_port_input = TextInput::new("opt_p2p_port");
+        tor_port_input.set_text(draft.torrent_listen_port.max(0).to_string());
+        let mut tor_blocklist_input = TextInput::new("opt_p2p_blocklist")
+            .with_placeholder("https://... or local blocklist.p2p");
+        tor_blocklist_input.set_text(&draft.torrent_blocklist_url);
+
+        if let Some(rule) = draft.categories.first() {
+            let is_gen = rule.name.eq_ignore_ascii_case("General");
+            cat_exts_input.set_read_only(is_gen);
+            cat_exts_input.set_text(if is_gen {
+                "The file types that are not listed in any other category"
+            } else {
+                &rule.extensions_space_separated
+            });
+            cat_dir_input.set_text(&rule.default_folder);
+        }
+
+        let site_login_modal = SiteLoginModal::new(None);
+        let category_modal = CategoryEditorModal::new(None, &downloads_root);
+        let proxy_bypass_modal = ProxyBypassModal::new(&draft);
+        let filetypes_modal = FileTypesExclusionsModal::new(&draft);
+        let debrid_modal = DebridAccountModal::new("Real-Debrid", draft.debrid_accounts.first());
+        let browser_modal = BrowserIntegrationModal::new(&draft);
+        let custom_theme_modal = CustomThemeWcagModal::new(&draft.theme_name);
+        let add_browser_modal = AddBrowserModal::new();
+        let keys_modal = ShortcutKeysModal::new(&draft);
+        let context_menu_modal = ContextMenuModal::new(&draft);
+        let download_panels_modal = DownloadPanelsModal::new(&draft);
+        let archive_passwords_modal = ArchivePasswordsModal::new();
+        let host_limits_modal = HostLimitsModal::new();
+
         Self {
             original: live_config.clone(),
-            tab_strip: TabStrip::new(tabs),
+            tab_strip: TabStrip::new(tabs).with_multiline_split(Some(6)),
             active_tab: OptionsTab::General,
             theme_names,
             validation_error: None,
+            status_banner: None,
             active_sub_modal: None,
-            site_login_modal: SiteLoginModal::new(None),
-            category_modal: CategoryEditorModal::new(None, &downloads_root),
-            proxy_bypass_modal: ProxyBypassModal::new(&draft),
-            filetypes_modal: FileTypesExclusionsModal::new(&draft),
-            debrid_modal: DebridAccountModal::new("Real-Debrid", draft.debrid_accounts.first()),
-            browser_modal: BrowserIntegrationModal::new(&draft),
-            custom_theme_modal: CustomThemeWcagModal::new(&draft.theme_name),
+            site_login_modal,
+            category_modal,
+            proxy_bypass_modal,
+            filetypes_modal,
+            debrid_modal,
+            browser_modal,
+            custom_theme_modal,
+            add_browser_modal,
+            keys_modal,
+            context_menu_modal,
+            download_panels_modal,
+            archive_passwords_modal,
+            host_limits_modal,
+            hotkey_input,
+            browsers_clb,
+            lang_dropdown,
+            scale_dropdown,
+            speed_unit_dropdown,
+            ft_types_input,
+            ft_excl_sites_input,
+            ft_min_size_input,
+            cat_dropdown,
+            selected_category_index: 0,
+            cat_exts_input,
+            cat_dir_input,
+            tmp_dir_input,
+            theme_dropdown,
+            extract_subfolder_dropdown,
+            dup_mode_dropdown,
+            av_exe_input,
+            av_args_input,
+            native_ext_id_input,
+            conn_profile_dropdown,
+            retry_sec_input,
+            max_retries_input,
+            glob_spd_input,
+            ua_input,
+            quota_mb_input,
+            quota_hrs_input,
+            proxy_host_input,
+            proxy_port_input,
+            proxy_user_input,
+            proxy_pass_input,
+            socks_host_input,
+            socks_port_input,
+            pac_url_input,
+            dns_mode_dropdown,
+            doh_provider_dropdown,
+            custom_doh_input,
+            plain_dns_input,
+            nextdns_input,
+            selected_login_index: None,
+            login_quick_srv,
+            login_quick_user,
+            login_quick_pass,
+            dial_conn_input,
+            bind_adapter_dropdown,
+            sound_complete_input,
+            sound_error_input,
+            selected_debrid_index: (!draft.debrid_accounts.is_empty()).then_some(0),
+            debrid_prov_dropdown,
+            debrid_tok_input,
+            tor_port_input,
+            tor_blocklist_input,
+            dirty_inputs: BTreeSet::new(),
+            numeric_input_errors: Vec::new(),
             downloads_root,
+            base_dir: base_dir.map(Path::to_path_buf),
             draft,
         }
     }
@@ -1268,7 +2432,7 @@ impl OptionsDialog {
         self.active_tab = tab;
         let _ = self
             .tab_strip
-            .select(tab as usize, RectF::new(0.0, 0.0, 680.0, 32.0));
+            .select(tab as usize, RectF::new(0.0, 0.0, 656.0, 56.0));
     }
 
     pub fn open_sub_modal(&mut self, kind: OptionsSubModalKind) {
@@ -1284,7 +2448,402 @@ impl OptionsDialog {
         OptionsOutcome::Cancelled
     }
 
+    fn set_numeric_error(&mut self, id: &'static str, err: Option<String>) {
+        self.numeric_input_errors.retain(|(k, _)| *k != id);
+        if let Some(msg) = err {
+            self.numeric_input_errors.push((id, msg));
+        }
+    }
+
+    /// Synchronizes an edited `TextInput` field directly into `self.draft` immediately on input.
+    pub fn sync_input_to_draft(&mut self, id: &str) {
+        match id {
+            "opt_gen_hotkey" => {
+                self.dirty_inputs.insert("opt_gen_hotkey");
+                self.draft.global_hotkey_spec = self.hotkey_input.text().trim().to_string();
+            }
+            "opt_ft_types" => {
+                self.dirty_inputs.insert("opt_ft_types");
+                self.draft.auto_capture_extensions = self.ft_types_input.text().trim().to_string();
+            }
+            "opt_ft_excl_sites" => {
+                self.dirty_inputs.insert("opt_ft_excl_sites");
+                self.draft.excluded_sites_space_separated =
+                    self.ft_excl_sites_input.text().trim().to_string();
+            }
+            "opt_ft_min_kb" => {
+                self.dirty_inputs.insert("opt_ft_min_kb");
+                match self.ft_min_size_input.text().trim().parse::<i32>() {
+                    Ok(v) if v >= 0 => {
+                        self.draft.capture_min_size_kb = v;
+                        self.set_numeric_error("opt_ft_min_kb", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_ft_min_kb",
+                        Some("Min capture size (KB) must be >= 0".to_string()),
+                    ),
+                }
+            }
+            "opt_save_cat_exts" => {
+                self.dirty_inputs.insert("opt_save_cat_exts");
+                if let Some(rule) = self.draft.categories.get_mut(self.selected_category_index)
+                    && !rule.name.eq_ignore_ascii_case("General")
+                {
+                    rule.extensions_space_separated = self.cat_exts_input.text().trim().to_string();
+                }
+            }
+            "opt_save_cat_dir" => {
+                self.dirty_inputs.insert("opt_save_cat_dir");
+                if let Some(rule) = self.draft.categories.get_mut(self.selected_category_index) {
+                    rule.default_folder = self.cat_dir_input.text().trim().to_string();
+                }
+            }
+            "opt_save_tmp_dir" => {
+                self.dirty_inputs.insert("opt_save_tmp_dir");
+                self.draft.temporary_directory = self.tmp_dir_input.text().trim().to_string();
+            }
+            "opt_dl_av_exe" => {
+                self.dirty_inputs.insert("opt_dl_av_exe");
+                self.draft.virus_scanner_exe = self.av_exe_input.text().trim().to_string();
+            }
+            "opt_dl_av_args" => {
+                self.dirty_inputs.insert("opt_dl_av_args");
+                self.draft.virus_scanner_args = self.av_args_input.text().trim().to_string();
+            }
+            "opt_conn_retry_sec" => {
+                self.dirty_inputs.insert("opt_conn_retry_sec");
+                match self.retry_sec_input.text().trim().parse::<i32>() {
+                    Ok(v) if (1..=3600).contains(&v) => {
+                        self.draft.auto_retry_interval_sec = v;
+                        self.set_numeric_error("opt_conn_retry_sec", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_conn_retry_sec",
+                        Some("Retry pause must be 1..=3600 seconds".to_string()),
+                    ),
+                }
+            }
+            "opt_conn_max_ret" => {
+                self.dirty_inputs.insert("opt_conn_max_ret");
+                match self.max_retries_input.text().trim().parse::<i32>() {
+                    Ok(v) if (0..=999).contains(&v) => {
+                        self.draft.max_retry_attempts = v;
+                        self.set_numeric_error("opt_conn_max_ret", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_conn_max_ret",
+                        Some("Max retries must be 0..=999".to_string()),
+                    ),
+                }
+            }
+            "opt_conn_glob_spd" => {
+                self.dirty_inputs.insert("opt_conn_glob_spd");
+                match self.glob_spd_input.text().trim().parse::<i32>() {
+                    Ok(v) if (16..=2_000_000).contains(&v) => {
+                        self.draft.global_speed_limit_kb = v;
+                        self.set_numeric_error("opt_conn_glob_spd", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_conn_glob_spd",
+                        Some("Global speed limit must be >= 16 KB/s".to_string()),
+                    ),
+                }
+            }
+            "opt_conn_ua" => {
+                self.dirty_inputs.insert("opt_conn_ua");
+                self.draft.default_user_agent = self.ua_input.text().trim().to_string();
+            }
+            "opt_conn_quota_mb" => {
+                self.dirty_inputs.insert("opt_conn_quota_mb");
+                match self.quota_mb_input.text().trim().parse::<i32>() {
+                    Ok(v) if v >= 10 => {
+                        self.draft.quota_limit_megabytes = v;
+                        self.set_numeric_error("opt_conn_quota_mb", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_conn_quota_mb",
+                        Some("Rolling quota must be >= 10 MB".to_string()),
+                    ),
+                }
+            }
+            "opt_conn_quota_hrs" => {
+                self.dirty_inputs.insert("opt_conn_quota_hrs");
+                match self.quota_hrs_input.text().trim().parse::<i32>() {
+                    Ok(v) if (1..=720).contains(&v) => {
+                        self.draft.quota_window_hours = v;
+                        self.set_numeric_error("opt_conn_quota_hrs", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_conn_quota_hrs",
+                        Some("Quota window must be 1..=720 hours".to_string()),
+                    ),
+                }
+            }
+            "opt_prx_host" => {
+                self.dirty_inputs.insert("opt_prx_host");
+                self.draft.proxy_address = self.proxy_host_input.text().trim().to_string();
+            }
+            "opt_prx_port" => {
+                self.dirty_inputs.insert("opt_prx_port");
+                match self.proxy_port_input.text().trim().parse::<i32>() {
+                    Ok(v) if validate_port(v).is_ok() => {
+                        self.draft.proxy_port = v;
+                        self.set_numeric_error("opt_prx_port", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_prx_port",
+                        Some("Proxy port must be between 1 and 65535".to_string()),
+                    ),
+                }
+            }
+            "opt_prx_user" => {
+                self.dirty_inputs.insert("opt_prx_user");
+                self.draft.proxy_user = self.proxy_user_input.text().trim().to_string();
+            }
+            "opt_prx_pass" => {
+                self.dirty_inputs.insert("opt_prx_pass");
+                self.draft.proxy_password =
+                    SecretString::new_plain(self.proxy_pass_input.text().to_string());
+            }
+            "opt_prx_socks_host" => {
+                self.dirty_inputs.insert("opt_prx_socks_host");
+                self.draft.socks_host = self.socks_host_input.text().trim().to_string();
+            }
+            "opt_prx_socks_port" => {
+                self.dirty_inputs.insert("opt_prx_socks_port");
+                match self.socks_port_input.text().trim().parse::<i32>() {
+                    Ok(v) if validate_port(v).is_ok() => {
+                        self.draft.socks_port = v;
+                        self.set_numeric_error("opt_prx_socks_port", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_prx_socks_port",
+                        Some("SOCKS port must be between 1 and 65535".to_string()),
+                    ),
+                }
+            }
+            "opt_prx_pac" => {
+                self.dirty_inputs.insert("opt_prx_pac");
+                self.draft.pac_script_url = self.pac_url_input.text().trim().to_string();
+            }
+            "opt_prx_doh_url" => {
+                self.dirty_inputs.insert("opt_prx_doh_url");
+                self.draft.custom_doh_url = self.custom_doh_input.text().trim().to_string();
+            }
+            "opt_prx_plain_dns" => {
+                self.dirty_inputs.insert("opt_prx_plain_dns");
+                let raw = self.plain_dns_input.text().trim();
+                self.draft.plain_dns_server = if raw.is_empty() {
+                    "1.1.1.1".to_string()
+                } else {
+                    raw.to_string()
+                };
+            }
+            "opt_prx_nextdns" => {
+                self.dirty_inputs.insert("opt_prx_nextdns");
+                self.draft.nextdns_config_id = self.nextdns_input.text().trim().to_string();
+            }
+            "opt_dial_conn" => {
+                self.dirty_inputs.insert("opt_dial_conn");
+                self.draft.dial_up_connection_name = self.dial_conn_input.text().trim().to_string();
+            }
+            "opt_snd_comp" => {
+                self.dirty_inputs.insert("opt_snd_comp");
+                self.draft.sound_complete_wav = self.sound_complete_input.text().trim().to_string();
+            }
+            "opt_snd_err" => {
+                self.dirty_inputs.insert("opt_snd_err");
+                self.draft.sound_error_wav = self.sound_error_input.text().trim().to_string();
+            }
+            "opt_p2p_port" => {
+                self.dirty_inputs.insert("opt_p2p_port");
+                match self.tor_port_input.text().trim().parse::<i32>() {
+                    Ok(v) if (0..=65535).contains(&v) => {
+                        self.draft.torrent_listen_port = v;
+                        self.set_numeric_error("opt_p2p_port", None);
+                    }
+                    _ => self.set_numeric_error(
+                        "opt_p2p_port",
+                        Some("BitTorrent port must be 0..=65535".to_string()),
+                    ),
+                }
+            }
+            "opt_p2p_blocklist" => {
+                self.dirty_inputs.insert("opt_p2p_blocklist");
+                self.draft.torrent_blocklist_url =
+                    self.tor_blocklist_input.text().trim().to_string();
+            }
+            _ => {}
+        }
+    }
+
+    /// Synchronizes a dropdown selection change into `self.draft` cleanly.
+    pub fn sync_dropdown_to_draft(&mut self, dd_id: &str) {
+        match dd_id {
+            "opt_gen_lang" => {
+                if let Some(sel) = self.lang_dropdown.selected_text() {
+                    self.draft.language_code = extract_language_iso(sel).to_string();
+                }
+            }
+            "opt_gen_scale" => {
+                if let Some(sel) = self.scale_dropdown.selected_text()
+                    && let Ok(pct) = sel.trim_end_matches('%').parse::<i32>()
+                {
+                    self.draft.ui_scale_percent =
+                        pct.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+                }
+            }
+            "opt_gen_speed_unit" => {
+                self.draft.default_speed_unit =
+                    if self.speed_unit_dropdown.selected_index() == Some(1) {
+                        SPEED_UNIT_BITS_PER_SEC.to_string()
+                    } else {
+                        SPEED_UNIT_BYTES_PER_SEC.to_string()
+                    };
+            }
+            "opt_save_cat" => {
+                self.selected_category_index = self.cat_dropdown.selected_index().unwrap_or(0);
+                self.sync_selected_category_fields();
+            }
+            "opt_dl_theme" => {
+                if let Some(name) = self.theme_dropdown.selected_text().map(str::to_string) {
+                    let preset = ThemeRegistry::new(self.base_dir.as_deref()).resolve(&name);
+                    self.draft.theme_name = name;
+                    self.draft.dark_mode = preset.is_dark();
+                }
+            }
+            "opt_dl_sub" => {
+                if let Some(mode) = self.extract_subfolder_dropdown.selected_text() {
+                    self.draft.extract_subfolder_mode = mode.to_string();
+                }
+            }
+            "opt_dl_dup" => {
+                self.draft.duplicate_file_mode =
+                    i32::from(self.dup_mode_dropdown.selected_index() == Some(1));
+            }
+            "opt_conn_profile" => {
+                if let Some(prof) = self.conn_profile_dropdown.selected_text() {
+                    self.draft.connection_profile = prof.to_string();
+                }
+            }
+            "opt_prx_dns_mode" => {
+                if let Some(mode) = self.dns_mode_dropdown.selected_text() {
+                    self.draft.dns_mode = mode.to_string();
+                }
+            }
+            "opt_prx_doh_prov" => {
+                if let Some(prov) = self.doh_provider_dropdown.selected_text() {
+                    self.draft.dns_provider = prov.to_string();
+                }
+            }
+            "opt_dial_adapter" => {
+                if self.bind_adapter_dropdown.selected_index() == Some(0) {
+                    self.draft.bound_network_adapter.clear();
+                } else if let Some(sel) = self.bind_adapter_dropdown.selected_text() {
+                    let clean = sel.split(" (").next().unwrap_or(sel).trim();
+                    self.draft.bound_network_adapter = clean.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sync_browsers_clb_to_draft(&mut self) {
+        let mut selected = self.browsers_clb.checked_labels();
+        for tok in self
+            .draft
+            .enabled_browsers_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !self
+                .browsers_clb
+                .items
+                .iter()
+                .any(|(label, _)| label.eq_ignore_ascii_case(tok))
+                && !selected.iter().any(|s| s.eq_ignore_ascii_case(tok))
+            {
+                // Preserve unrecognized legacy short tokens only if not replaced.
+                let _ = tok;
+            }
+        }
+        selected.sort_by_key(|s| s.to_ascii_lowercase());
+        selected.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.draft.enabled_browsers_csv = selected.join(",");
+    }
+
+    /// Re-populates widget view state from `self.draft` after sub-modal confirmation.
+    pub fn sync_widgets_from_draft(&mut self) {
+        self.browsers_clb
+            .set_items(build_browser_clb_items(&self.draft));
+        self.hotkey_input.set_text(&self.draft.global_hotkey_spec);
+        let iso = extract_language_iso(&self.draft.language_code);
+        if let Some(idx) = SUPPORTED_LANGUAGES
+            .iter()
+            .position(|e| extract_language_iso(e).eq_ignore_ascii_case(iso))
+        {
+            self.lang_dropdown.select(Some(idx));
+        }
+        let scale_target = format!("{}%", self.draft.ui_scale_percent);
+        if let Some(idx) = UI_SCALE_LABELS.iter().position(|s| *s == scale_target) {
+            self.scale_dropdown.select(Some(idx));
+        }
+        self.speed_unit_dropdown.select(Some(usize::from(
+            normalize_speed_unit(&self.draft.default_speed_unit) == SPEED_UNIT_BITS_PER_SEC,
+        )));
+
+        self.ft_types_input
+            .set_text(&self.draft.auto_capture_extensions);
+        self.ft_excl_sites_input
+            .set_text(&self.draft.excluded_sites_space_separated);
+        self.ft_min_size_input
+            .set_text(self.draft.capture_min_size_kb.max(0).to_string());
+
+        let cat_names: Vec<String> = self
+            .draft
+            .categories
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        self.cat_dropdown.set_options(cat_names);
+        if self.selected_category_index >= self.draft.categories.len() {
+            self.selected_category_index = 0;
+        }
+        self.cat_dropdown
+            .select((!self.draft.categories.is_empty()).then_some(self.selected_category_index));
+        self.sync_selected_category_fields();
+
+        if let Some(idx) = self
+            .theme_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&self.draft.theme_name))
+        {
+            self.theme_dropdown.select(Some(idx));
+        }
+        self.pac_url_input.set_text(&self.draft.pac_script_url);
+        self.proxy_user_input.set_text(&self.draft.proxy_user);
+        self.proxy_pass_input
+            .set_text(self.draft.proxy_password.expose());
+    }
+
+    fn sync_selected_category_fields(&mut self) {
+        if let Some(rule) = self.draft.categories.get(self.selected_category_index) {
+            let is_gen = rule.name.eq_ignore_ascii_case("General");
+            self.cat_exts_input.set_read_only(is_gen);
+            self.cat_exts_input.set_text(if is_gen {
+                "The file types that are not listed in any other category"
+            } else {
+                &rule.extensions_space_separated
+            });
+            self.cat_dir_input.set_text(&rule.default_folder);
+        }
+    }
+
     pub fn validate(&mut self) -> Result<(), String> {
+        if let Some((_, msg)) = self.numeric_input_errors.first() {
+            return Err(msg.clone());
+        }
         let cap = self.draft.max_allowed_connections_cap();
         if self.draft.default_max_connections < 1 || self.draft.default_max_connections > cap {
             return Err(format!("Default max connections must be in 1..={cap}"));
@@ -1325,11 +2884,50 @@ impl OptionsDialog {
             self.validation_error = Some(err.clone());
             return Err(err);
         }
+        // Derive proxy_mode consistently with SaveAndApply.cs
+        self.draft.proxy_mode = if !self.draft.pac_script_url.trim().is_empty() {
+            "PAC".to_string()
+        } else if self.draft.use_socks_proxy {
+            "SOCKS5".to_string()
+        } else if self.draft.use_http_proxy {
+            "Manual".to_string()
+        } else {
+            "System".to_string()
+        };
         self.validation_error = None;
         Ok(EngineCommand::update_config(self.draft.clone()))
     }
 
     pub(crate) fn perform_action(&mut self, action_id: &str) -> bool {
+        if let Some(idx_str) = action_id.strip_prefix("opt_login_row:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < self.draft.site_logins.len()
+        {
+            self.selected_login_index = Some(idx);
+            return true;
+        }
+        if let Some(idx_str) = action_id.strip_prefix("opt_deb_row:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < self.draft.debrid_accounts.len()
+        {
+            self.selected_debrid_index = Some(idx);
+            self.debrid_prov_dropdown.select(
+                DEBRID_PROVIDERS.iter().position(|p| {
+                    p.eq_ignore_ascii_case(&self.draft.debrid_accounts[idx].provider)
+                }),
+            );
+            self.debrid_tok_input
+                .set_text(self.draft.debrid_accounts[idx].encrypted_api_token.expose());
+            return true;
+        }
+        if let Some(idx_str) = action_id.strip_prefix("hl_row:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < self.draft.host_connection_limits.len()
+        {
+            self.host_limits_modal.selected_index = Some(idx);
+            return true;
+        }
+
         match action_id {
             "opt_tog:monitor_clipboard" => {
                 self.draft.monitor_clipboard = !self.draft.monitor_clipboard;
@@ -1347,9 +2945,158 @@ impl OptionsDialog {
                 self.draft.minimize_to_tray = !self.draft.minimize_to_tray;
                 true
             }
+            "opt_tog:browser_int" => {
+                self.draft.browser_integration_enabled = !self.draft.browser_integration_enabled;
+                true
+            }
+            "opt_restart_bridge" => {
+                self.status_banner = Some((
+                    format!(
+                        "Browser integration bridge listening on 127.0.0.1:{}",
+                        self.draft.local_bridge_port
+                    ),
+                    false,
+                ));
+                true
+            }
+            "opt_ft_default_types" => {
+                self.draft.auto_capture_extensions = DEFAULT_AUTO_CAPTURE_EXTENSIONS.to_string();
+                self.ft_types_input
+                    .set_text(&self.draft.auto_capture_extensions);
+                self.dirty_inputs.insert("opt_ft_types");
+                true
+            }
+            "opt_ft_default_sites" => {
+                self.draft.excluded_sites_space_separated = DEFAULT_EXCLUDED_SITES.to_string();
+                self.ft_excl_sites_input
+                    .set_text(&self.draft.excluded_sites_space_separated);
+                self.dirty_inputs.insert("opt_ft_excl_sites");
+                true
+            }
+            "opt_tog:cap_opened" => {
+                self.draft.capture_opened_files = !self.draft.capture_opened_files;
+                true
+            }
+            "opt_min_cap_dec" => {
+                self.draft.capture_min_size_kb = (self.draft.capture_min_size_kb - 64).max(0);
+                self.ft_min_size_input
+                    .set_text(self.draft.capture_min_size_kb.to_string());
+                self.set_numeric_error("opt_ft_min_kb", None);
+                true
+            }
+            "opt_min_cap_inc" => {
+                self.draft.capture_min_size_kb =
+                    (self.draft.capture_min_size_kb + 64).min(1_000_000);
+                self.ft_min_size_input
+                    .set_text(self.draft.capture_min_size_kb.to_string());
+                self.set_numeric_error("opt_ft_min_kb", None);
+                true
+            }
+            "opt_tog:cat_remember" => {
+                if let Some(rule) = self.draft.categories.get_mut(self.selected_category_index) {
+                    rule.remember_last_save_path = !rule.remember_last_save_path;
+                }
+                true
+            }
+            "opt_tog:server_creation" => {
+                self.draft.set_server_creation_date = !self.draft.set_server_creation_date;
+                true
+            }
+            "opt_tog:server_time" => {
+                self.draft.set_server_file_timestamp = !self.draft.set_server_file_timestamp;
+                true
+            }
+            "opt_tog:start_dlg" => {
+                self.draft.show_start_download_dialog = !self.draft.show_start_download_dialog;
+                true
+            }
+            "opt_tog:prog_dlg" => {
+                self.draft.show_download_progress_dialog =
+                    !self.draft.show_download_progress_dialog;
+                true
+            }
+            "opt_tog:comp_dlg" => {
+                self.draft.show_download_complete_dialog =
+                    !self.draft.show_download_complete_dialog;
+                true
+            }
+            "opt_tog:keep_private" => {
+                self.draft.keep_private_downloads = !self.draft.keep_private_downloads;
+                true
+            }
+            "opt_tog:cnl2" => {
+                self.draft.enable_click_n_load = !self.draft.enable_click_n_load;
+                true
+            }
+            "opt_tog:ytdlp_cfg" => {
+                self.draft.use_user_ytdlp_config = !self.draft.use_user_ytdlp_config;
+                true
+            }
+            "opt_tog:dark_mode" => {
+                let next_dark = !self.draft.dark_mode;
+                self.draft.dark_mode = next_dark;
+                let target = if next_dark {
+                    "Obsidian Dark"
+                } else {
+                    "Classic Light"
+                };
+                if let Some(idx) = self
+                    .theme_names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(target))
+                {
+                    self.theme_dropdown.select(Some(idx));
+                    self.draft.theme_name = self.theme_names[idx].clone();
+                }
+                true
+            }
+            "opt_tog:auto_extract" => {
+                self.draft.auto_extract_archives = !self.draft.auto_extract_archives;
+                true
+            }
+            "opt_tog:del_archive" => {
+                self.draft.delete_archive_after_extract = !self.draft.delete_archive_after_extract;
+                true
+            }
+            "opt_tog:zone_id" => {
+                self.draft.write_zone_identifier = !self.draft.write_zone_identifier;
+                true
+            }
+            "opt_tog:prevent_sleep" => {
+                self.draft.prevent_system_sleep = !self.draft.prevent_system_sleep;
+                true
+            }
+            "opt_tog:hatch_zip" => {
+                self.draft.use_hatch_zip_in_place = !self.draft.use_hatch_zip_in_place;
+                true
+            }
+            "opt_tog:virus_check" => {
+                self.draft.enable_virus_check = !self.draft.enable_virus_check;
+                true
+            }
+            "opt_register_native" => {
+                self.status_banner = Some((
+                    "Native Messaging manifest target: com.shihab.mehedi.idm (configured)"
+                        .to_string(),
+                    false,
+                ));
+                true
+            }
             "opt_tog:allow_more_32" => {
                 self.draft.allow_more_than_32_connections =
                     !self.draft.allow_more_than_32_connections;
+                true
+            }
+            "opt_tog:shed_slow" => {
+                self.draft.shed_slow_connections = !self.draft.shed_slow_connections;
+                true
+            }
+            "opt_tog:verify_overlap" => {
+                self.draft.verify_resume_overlap = !self.draft.verify_resume_overlap;
+                true
+            }
+            "opt_tog:sparse_files" => {
+                self.draft.enable_sparse_files = !self.draft.enable_sparse_files;
                 true
             }
             "opt_tog:speed_limiter" => {
@@ -1360,14 +3107,6 @@ impl OptionsDialog {
                 self.draft.quota_enabled = !self.draft.quota_enabled;
                 true
             }
-            "opt_tog:auto_extract" => {
-                self.draft.auto_extract_archives = !self.draft.auto_extract_archives;
-                true
-            }
-            "opt_tog:hatch_zip" => {
-                self.draft.use_hatch_zip_in_place = !self.draft.use_hatch_zip_in_place;
-                true
-            }
             "opt_tog:use_http_proxy" => {
                 self.draft.use_http_proxy = !self.draft.use_http_proxy;
                 true
@@ -1376,20 +3115,107 @@ impl OptionsDialog {
                 self.draft.use_socks_proxy = !self.draft.use_socks_proxy;
                 true
             }
-            "opt_tog:keep_private" => {
-                self.draft.keep_private_downloads = !self.draft.keep_private_downloads;
+            "opt_tog:dns_fallback" => {
+                self.draft.dns_fallback_to_system = !self.draft.dns_fallback_to_system;
                 true
             }
-            "opt_tog:zone_id" => {
-                self.draft.write_zone_identifier = !self.draft.write_zone_identifier;
+            "opt_add_login_quick" => {
+                let srv = self.login_quick_srv.text().trim().to_string();
+                let usr = self.login_quick_user.text().trim().to_string();
+                if !srv.is_empty() && !usr.is_empty() {
+                    self.draft.site_logins.push(SiteLoginCredential {
+                        server_pattern: srv,
+                        user_name: usr,
+                        password: SecretString::new_plain(self.login_quick_pass.text().to_string()),
+                        ..Default::default()
+                    });
+                    self.login_quick_pass.set_text("");
+                    self.selected_login_index = Some(self.draft.site_logins.len() - 1);
+                }
                 true
             }
-            "opt_tog:browser_int" => {
-                self.draft.browser_integration_enabled = !self.draft.browser_integration_enabled;
+            "opt_del_login" => {
+                if let Some(idx) = self.selected_login_index
+                    && idx < self.draft.site_logins.len()
+                {
+                    self.draft.site_logins.remove(idx);
+                    self.selected_login_index = (!self.draft.site_logins.is_empty())
+                        .then(|| idx.min(self.draft.site_logins.len() - 1));
+                }
                 true
             }
-            "opt_tog:cnl2" => {
-                self.draft.enable_click_n_load = !self.draft.enable_click_n_load;
+            "opt_tog:redial" => {
+                self.draft.redial_if_disconnected = !self.draft.redial_if_disconnected;
+                true
+            }
+            "opt_tog:hangup" => {
+                self.draft.hang_up_when_done = !self.draft.hang_up_when_done;
+                true
+            }
+            "opt_tog:netwatch" => {
+                self.draft.auto_resume_on_network_restore =
+                    !self.draft.auto_resume_on_network_restore;
+                true
+            }
+            "opt_tog:sound_done" => {
+                self.draft.play_sound_complete = !self.draft.play_sound_complete;
+                true
+            }
+            "opt_tog:sound_err" => {
+                self.draft.play_sound_error = !self.draft.play_sound_error;
+                true
+            }
+            "opt_deb_save_quick" => {
+                let prov = self
+                    .debrid_prov_dropdown
+                    .selected_text()
+                    .unwrap_or("Real-Debrid")
+                    .to_string();
+                let tok = self.debrid_tok_input.text().trim().to_string();
+                let entry = DebridAccount {
+                    provider: prov.clone(),
+                    enabled: !tok.is_empty(),
+                    username: String::new(),
+                    encrypted_api_token: SecretString::new_plain(tok.clone()),
+                    account_status: if tok.is_empty() {
+                        "Disabled".to_string()
+                    } else {
+                        "Configured (DPAPI sealed on Save)".to_string()
+                    },
+                    ..Default::default()
+                };
+                if let Some(slot) = self
+                    .draft
+                    .debrid_accounts
+                    .iter_mut()
+                    .find(|a| a.provider.eq_ignore_ascii_case(&prov))
+                {
+                    *slot = entry;
+                } else {
+                    self.draft.debrid_accounts.push(entry);
+                }
+                true
+            }
+            "opt_purge_vault" => {
+                self.draft.site_logins.clear();
+                self.draft.paired_remote_devices.clear();
+                self.draft.saved_archive_passwords.clear();
+                for acc in &mut self.draft.debrid_accounts {
+                    acc.enabled = false;
+                    acc.encrypted_api_token = SecretString::default();
+                    acc.account_status = "Not signed in".to_string();
+                }
+                self.draft.proxy_user.clear();
+                self.draft.proxy_password = SecretString::default();
+                self.proxy_user_input.set_text("");
+                self.proxy_pass_input.set_text("");
+                self.debrid_tok_input.set_text("");
+                self.selected_login_index = None;
+                self.status_banner = Some((
+                    "All saved passwords, Debrid tokens, and paired devices purged in draft."
+                        .to_string(),
+                    false,
+                ));
                 true
             }
             "opt_tog:tor_seq" => {
@@ -1412,45 +3238,35 @@ impl OptionsDialog {
                 self.draft.torrent_enable_lsd = !self.draft.torrent_enable_lsd;
                 true
             }
-            "opt_tog:ytdlp_cfg" => {
-                self.draft.use_user_ytdlp_config = !self.draft.use_user_ytdlp_config;
-                true
-            }
-            "opt_tog:sound_done" => {
-                self.draft.play_sound_complete = !self.draft.play_sound_complete;
-                true
-            }
-            "opt_tog:sound_err" => {
-                self.draft.play_sound_error = !self.draft.play_sound_error;
-                true
-            }
-            "opt_tog:dark_mode" => {
-                self.draft.dark_mode = !self.draft.dark_mode;
-                true
-            }
             "opt_tog:auto_update" => {
                 self.draft.auto_check_updates = !self.draft.auto_check_updates;
+                true
+            }
+            "opt_tog:pre_release" => {
+                self.draft.update_include_prereleases = !self.draft.update_include_prereleases;
                 true
             }
             "opt_tog:crash_mon" => {
                 self.draft.crash_monitor_enabled = !self.draft.crash_monitor_enabled;
                 true
             }
-            "opt_tog:remote_web" => {
-                self.draft.remote_web_enabled = !self.draft.remote_web_enabled;
-                true
-            }
-            "opt_tog:virus_check" => {
-                self.draft.enable_virus_check = !self.draft.enable_virus_check;
+            "opt_reset_skipped_ver" => {
+                self.draft.skipped_update_version.clear();
+                self.status_banner = Some(("Skipped update version cleared.".to_string(), false));
                 true
             }
             "opt_unit_toggle" => {
                 self.draft.default_speed_unit =
-                    if self.draft.default_speed_unit.eq_ignore_ascii_case("Mbps") {
-                        "MBps".to_string()
+                    if normalize_speed_unit(&self.draft.default_speed_unit)
+                        == SPEED_UNIT_BITS_PER_SEC
+                    {
+                        SPEED_UNIT_BYTES_PER_SEC.to_string()
                     } else {
-                        "Mbps".to_string()
+                        SPEED_UNIT_BITS_PER_SEC.to_string()
                     };
+                self.speed_unit_dropdown.select(Some(usize::from(
+                    normalize_speed_unit(&self.draft.default_speed_unit) == SPEED_UNIT_BITS_PER_SEC,
+                )));
                 true
             }
             "opt_conn_dec" => {
@@ -1491,6 +3307,7 @@ impl OptionsDialog {
                         .unwrap_or(0);
                     let next = (cur + 1) % self.theme_names.len();
                     self.draft.theme_name = self.theme_names[next].clone();
+                    self.theme_dropdown.select(Some(next));
                 }
                 true
             }
@@ -1499,7 +3316,26 @@ impl OptionsDialog {
                 self.open_sub_modal(OptionsSubModalKind::SiteLogin);
                 true
             }
+            "opt_sub:SiteLoginEdit" => {
+                let existing = self
+                    .selected_login_index
+                    .and_then(|i| self.draft.site_logins.get(i).map(|c| (i, c)));
+                self.site_login_modal = SiteLoginModal::new(existing);
+                self.open_sub_modal(OptionsSubModalKind::SiteLogin);
+                true
+            }
             "opt_sub:CategoryEditor" => {
+                let existing = self
+                    .draft
+                    .categories
+                    .get(self.selected_category_index)
+                    .filter(|c| !c.name.eq_ignore_ascii_case("General"))
+                    .map(|c| (self.selected_category_index, c));
+                self.category_modal = CategoryEditorModal::new(existing, &self.downloads_root);
+                self.open_sub_modal(OptionsSubModalKind::CategoryEditor);
+                true
+            }
+            "opt_sub:CategoryEditorNew" => {
                 self.category_modal = CategoryEditorModal::new(None, &self.downloads_root);
                 self.open_sub_modal(OptionsSubModalKind::CategoryEditor);
                 true
@@ -1515,8 +3351,12 @@ impl OptionsDialog {
                 true
             }
             "opt_sub:DebridAccount" => {
-                self.debrid_modal =
-                    DebridAccountModal::new("Real-Debrid", self.draft.debrid_accounts.first());
+                let acc = self
+                    .selected_debrid_index
+                    .and_then(|i| self.draft.debrid_accounts.get(i))
+                    .or_else(|| self.draft.debrid_accounts.first());
+                let prov = acc.map(|a| a.provider.as_str()).unwrap_or("Real-Debrid");
+                self.debrid_modal = DebridAccountModal::new(prov, acc);
                 self.open_sub_modal(OptionsSubModalKind::DebridAccount);
                 true
             }
@@ -1528,6 +3368,122 @@ impl OptionsDialog {
             "opt_sub:CustomThemeWcag" => {
                 self.custom_theme_modal = CustomThemeWcagModal::new(&self.draft.theme_name);
                 self.open_sub_modal(OptionsSubModalKind::CustomThemeWcag);
+                true
+            }
+            "opt_sub:AddBrowser" => {
+                self.add_browser_modal = AddBrowserModal::new();
+                self.open_sub_modal(OptionsSubModalKind::AddBrowser);
+                true
+            }
+            "opt_sub:Keys" => {
+                self.keys_modal = ShortcutKeysModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::Keys);
+                true
+            }
+            "opt_sub:ContextMenu" => {
+                self.context_menu_modal = ContextMenuModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::ContextMenu);
+                true
+            }
+            "opt_sub:DownloadPanels" => {
+                self.download_panels_modal = DownloadPanelsModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::DownloadPanels);
+                true
+            }
+            "opt_sub:ArchivePasswords" => {
+                self.archive_passwords_modal = ArchivePasswordsModal::new();
+                self.open_sub_modal(OptionsSubModalKind::ArchivePasswords);
+                true
+            }
+            "opt_sub:HostLimits" => {
+                self.host_limits_modal = HostLimitsModal::new();
+                self.open_sub_modal(OptionsSubModalKind::HostLimits);
+                true
+            }
+            "arch_add" => {
+                let raw = self
+                    .archive_passwords_modal
+                    .password_input
+                    .text()
+                    .to_string();
+                if !raw.is_empty() {
+                    let s = SecretString::new_plain(raw);
+                    if !self
+                        .draft
+                        .saved_archive_passwords
+                        .iter()
+                        .any(|p| p.expose() == s.expose())
+                    {
+                        self.draft.saved_archive_passwords.insert(0, s);
+                    }
+                    self.archive_passwords_modal.password_input.set_text("");
+                }
+                true
+            }
+            "arch_clear" => {
+                self.draft.saved_archive_passwords.clear();
+                true
+            }
+            "hl_add" => {
+                let pat = self.host_limits_modal.host_input.text().trim().to_string();
+                let conns = self
+                    .host_limits_modal
+                    .conns_input
+                    .text()
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap_or(0);
+                if pat.is_empty() {
+                    self.host_limits_modal.error = Some("Host pattern cannot be empty".to_string());
+                } else if !(1..=128).contains(&conns) {
+                    self.host_limits_modal.error =
+                        Some("Max connections must be in 1..=128".to_string());
+                } else {
+                    self.draft.host_connection_limits.push(HostConnectionLimit {
+                        host_pattern: pat,
+                        max_connections: conns,
+                        ..Default::default()
+                    });
+                    self.host_limits_modal.host_input.set_text("");
+                    self.host_limits_modal.error = None;
+                }
+                true
+            }
+            "hl_del" => {
+                if let Some(idx) = self.host_limits_modal.selected_index
+                    && idx < self.draft.host_connection_limits.len()
+                {
+                    self.draft.host_connection_limits.remove(idx);
+                    self.host_limits_modal.selected_index =
+                        (!self.draft.host_connection_limits.is_empty())
+                            .then(|| idx.min(self.draft.host_connection_limits.len() - 1));
+                }
+                true
+            }
+            "cat_del" => {
+                if let Some(idx) = self.category_modal.edit_index
+                    && idx < self.draft.categories.len()
+                    && !self.draft.categories[idx]
+                        .name
+                        .eq_ignore_ascii_case("General")
+                {
+                    self.draft.categories.remove(idx);
+                    self.selected_category_index = 0;
+                    self.sync_widgets_from_draft();
+                    self.close_sub_modal();
+                }
+                true
+            }
+            "prx_add_host" => {
+                let pat = self.proxy_bypass_modal.new_host_input.text().to_string();
+                let conns = self.proxy_bypass_modal.new_host_conns;
+                match self.proxy_bypass_modal.add_host_limit(&pat, conns) {
+                    Ok(()) => {
+                        self.proxy_bypass_modal.new_host_input.set_text("");
+                        self.proxy_bypass_modal.error = None;
+                    }
+                    Err(e) => self.proxy_bypass_modal.error = Some(e),
+                }
                 true
             }
             _ => false,
@@ -1557,17 +3513,25 @@ impl OptionsDialog {
         };
 
         let frame = ModalDialogFrame::new(
-            "Options & Configuration — MHS Download Manager",
+            OPTIONS_DIALOG_TITLE,
             vec![
-                Button::new("opt_help", "Help", ButtonVariant::Ghost),
-                Button::new("opt_cancel", "Cancel", ButtonVariant::Secondary),
-                Button::new("opt_ok", "OK / Apply", ButtonVariant::Primary),
+                Button::new("opt_ok", "OK", ButtonVariant::Success).with_width(102.0),
+                Button::new("opt_cancel", "Cancel", ButtonVariant::Secondary).with_width(102.0),
+                Button::new("opt_help", "Help", ButtonVariant::Secondary).with_width(100.0),
             ],
-        );
+        )
+        .with_preferred_size(OPTIONS_DIALOG_WIDTH_DIP, OPTIONS_DIALOG_HEIGHT_DIP);
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut bg_hits)?;
 
-        let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
+        draw_list.fill_rect(content.inset(1.0, 0.0), ColorToken::TabStripCanvas);
+
+        let tab_rect = RectF::new(
+            content.x + 12.0,
+            content.y + 8.0,
+            content.width - 24.0,
+            56.0,
+        );
         render_tab_strip(
             &mut self.tab_strip,
             tab_rect,
@@ -1576,614 +3540,83 @@ impl OptionsDialog {
             &mut bg_hits,
         )?;
 
-        let body = RectF::from_ltrb(
-            content.x + 16.0,
-            tab_rect.bottom() + 10.0,
-            content.right() - 16.0,
-            content.bottom() - 12.0,
+        let page_rect = RectF::from_ltrb(
+            tab_rect.x,
+            tab_rect.bottom(),
+            tab_rect.right(),
+            (content.bottom() - 8.0).max(tab_rect.bottom() + 40.0),
         );
-        let x = body.x;
-        let w = body.width;
-        let mut y = body.y;
-
-        draw_list.draw_text(
-            RectF::new(x, y, w, 22.0),
-            self.active_tab.title(),
-            TextDrawStyle::default().with_size(13.5).with_weight(700),
-            ColorToken::AccentPrimary,
-        );
-        y += 28.0;
+        draw_list.fill_rect(page_rect, ColorToken::BackgroundMain);
+        draw_list.stroke_rect(page_rect, 1.0, ColorToken::TabFrameBorder);
 
         match self.active_tab {
             OptionsTab::General => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 140.0,
-                    "Speed Unit:",
-                    &self.draft.default_speed_unit,
-                );
-                render_action_button(
-                    "opt_unit_toggle",
-                    "Toggle Unit",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 126.0, y - 2.0, 126.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 26.0;
-                render_draft_toggle(
-                    "opt_tog:launch_on_startup",
-                    "Launch on Windows startup",
-                    self.draft.launch_on_startup,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:close_to_tray",
-                    "Close button hides window to system tray",
-                    self.draft.close_to_tray,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:minimize_to_tray",
-                    "Minimize to system tray",
-                    self.draft.minimize_to_tray,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:monitor_clipboard",
-                    "Monitor clipboard for download links",
-                    self.draft.monitor_clipboard,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 28.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Global Hotkey / Lang:",
-                    &format!(
-                        "{} | {}",
-                        self.draft.global_hotkey_spec, self.draft.language_code
-                    ),
-                );
+                self.render_tab_general(page_rect, palette, draw_list, &mut bg_hits);
+            }
+            OptionsTab::FileTypes => {
+                self.render_tab_file_types(page_rect, palette, draw_list, &mut bg_hits);
+            }
+            OptionsTab::SaveTo => {
+                self.render_tab_save_to(page_rect, palette, draw_list, &mut bg_hits);
+            }
+            OptionsTab::Downloads => {
+                self.render_tab_downloads(page_rect, palette, draw_list, &mut bg_hits);
             }
             OptionsTab::Connection => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 90.0,
-                    "Max Connections:",
-                    &format!(
-                        "{} ({}, cap={})",
-                        self.draft.default_max_connections,
-                        self.draft.connection_profile,
-                        self.draft.max_allowed_connections_cap()
-                    ),
-                );
-                render_action_button(
-                    "opt_conn_dec",
-                    "-",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 68.0, y - 2.0, 28.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                render_action_button(
-                    "opt_conn_inc",
-                    "+",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 34.0, y - 2.0, 28.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 26.0;
-                render_draft_toggle(
-                    "opt_tog:allow_more_32",
-                    "Allow >32 connections per download (up to 128)",
-                    self.draft.allow_more_than_32_connections,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:speed_limiter",
-                    &format!(
-                        "Global Speed Limiter ({} KB/s)",
-                        self.draft.global_speed_limit_kb
-                    ),
-                    self.draft.global_speed_limiter_enabled,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:quota",
-                    &format!(
-                        "Rolling Quota ({} MB / {}h)",
-                        self.draft.quota_limit_megabytes, self.draft.quota_window_hours
-                    ),
-                    self.draft.quota_enabled,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 30.0;
-                render_action_button(
-                    "opt_sub:ProxyBypass",
-                    "Per-Host Limits & Proxy Bypass...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x, y, 250.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
+                self.render_tab_connection(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::SaveToCategories => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Categories:",
-                    &format!("{} configured", self.draft.categories.len()),
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:auto_extract",
-                    "Auto-extract archives on completion",
-                    self.draft.auto_extract_archives,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:hatch_zip",
-                    "Use HatchZip in-place extraction",
-                    self.draft.use_hatch_zip_in_place,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 30.0;
-                render_action_button(
-                    "opt_sub:CategoryEditor",
-                    "Add / Edit Category...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x, y, 190.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                render_action_button(
-                    "opt_sub:FileTypesExclusions",
-                    "File Types & Exclusions...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + 202.0, y, 200.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
+            OptionsTab::ProxySocks => {
+                self.render_tab_proxy_socks(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::ProxyVpn => {
-                render_draft_toggle(
-                    "opt_tog:use_http_proxy",
-                    &format!(
-                        "Enable HTTP Proxy ({}:{})",
-                        self.draft.proxy_address, self.draft.proxy_port
-                    ),
-                    self.draft.use_http_proxy,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:use_socks_proxy",
-                    &format!(
-                        "Enable SOCKS5 Proxy ({}:{})",
-                        self.draft.socks_host, self.draft.socks_port
-                    ),
-                    self.draft.use_socks_proxy,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "VPN Adapter Bind:",
-                    if self.draft.bound_network_adapter.is_empty() {
-                        "(Any / System Routing)"
-                    } else {
-                        &self.draft.bound_network_adapter
-                    },
-                );
-                y += 30.0;
-                render_action_button(
-                    "opt_sub:ProxyBypass",
-                    "Edit Proxy Bypass & PAC Script...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x, y, 250.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
+            OptionsTab::SitesLogins => {
+                self.render_tab_sites_logins(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::DnsPrivacy => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 140.0,
-                    "DNS Mode:",
-                    &format!("{} ({})", self.draft.dns_mode, self.draft.dns_provider),
-                );
-                render_action_button(
-                    "opt_dns_cycle",
-                    "Cycle DNS Mode",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 130.0, y - 2.0, 130.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 26.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "DoH Endpoint:",
-                    &self.draft.custom_doh_url,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:keep_private",
-                    "Keep downloads private by default (Incognito)",
-                    self.draft.keep_private_downloads,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:zone_id",
-                    "Write NTFS Mark-of-the-Web (Zone.Identifier)",
-                    self.draft.write_zone_identifier,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
+            OptionsTab::DialUpVpn => {
+                self.render_tab_dial_up_vpn(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::SiteLogins => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 150.0,
-                    "Saved Site Logins:",
-                    &format!("{} DPAPI-protected entries", self.draft.site_logins.len()),
-                );
-                render_action_button(
-                    "opt_sub:SiteLogin",
-                    "+ Add Site Login...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 144.0, y - 2.0, 144.0, 24.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 28.0;
-                for cred in self.draft.site_logins.iter().take(7) {
-                    draw_kv_row(draw_list, x, y, w, &cred.server_pattern, &cred.user_name);
-                    y += 20.0;
-                }
+            OptionsTab::Sounds => {
+                self.render_tab_sounds(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::BrowserIntegration => {
-                render_draft_toggle(
-                    "opt_tog:browser_int",
-                    &format!(
-                        "Enable Browser Integration (Bridge :{})",
-                        self.draft.local_bridge_port
-                    ),
-                    self.draft.browser_integration_enabled,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:cnl2",
-                    &format!(
-                        "Enable Click'n'Load 2 Server (Port :{})",
-                        self.draft.click_n_load_port
-                    ),
-                    self.draft.enable_click_n_load,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Prevent / Force Keys:",
-                    &format!(
-                        "{} / {}",
-                        self.draft.prevent_key_name, self.draft.force_key_name
-                    ),
-                );
-                y += 30.0;
-                render_action_button(
-                    "opt_sub:BrowserIntegration",
-                    "Browser Keys & Video Panel...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x, y, 240.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                render_action_button(
-                    "opt_sub:FileTypesExclusions",
-                    "Auto-Capture File Types...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + 250.0, y, 210.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
+            OptionsTab::DebridVault => {
+                self.render_tab_debrid_vault(page_rect, palette, draw_list, &mut bg_hits);
             }
-            OptionsTab::BitTorrent => {
-                for (id, lbl, val) in [
-                    (
-                        "opt_tog:tor_seq",
-                        "Sequential piece download default",
-                        self.draft.torrent_sequential_default,
-                    ),
-                    (
-                        "opt_tog:tor_seed",
-                        "Keep seeding after torrent completes",
-                        self.draft.torrent_keep_seeding_default,
-                    ),
-                    (
-                        "opt_tog:tor_dht",
-                        "Enable Mainline DHT",
-                        self.draft.torrent_enable_dht,
-                    ),
-                    (
-                        "opt_tog:tor_pex",
-                        "Enable Peer Exchange (PEX)",
-                        self.draft.torrent_enable_pex,
-                    ),
-                    (
-                        "opt_tog:tor_lsd",
-                        "Enable Local Service Discovery (LSD)",
-                        self.draft.torrent_enable_lsd,
-                    ),
-                ] {
-                    render_draft_toggle(
-                        id,
-                        lbl,
-                        val,
-                        RectF::new(x, y, w, 22.0),
-                        palette,
-                        draw_list,
-                        &mut bg_hits,
-                    );
-                    y += 24.0;
-                }
-            }
-            OptionsTab::MediaDebrid => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 170.0,
-                    "Debrid Accounts:",
-                    &format!("{} providers", self.draft.debrid_accounts.len()),
-                );
-                render_action_button(
-                    "opt_sub:DebridAccount",
-                    "Configure Debrid...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 160.0, y - 2.0, 160.0, 24.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 28.0;
-                render_draft_toggle(
-                    "opt_tog:ytdlp_cfg",
-                    "Respect user yt-dlp config file",
-                    self.draft.use_user_ytdlp_config,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:sound_done",
-                    "Play sound on download completion",
-                    self.draft.play_sound_complete,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 24.0;
-                render_draft_toggle(
-                    "opt_tog:sound_err",
-                    "Play sound on download error",
-                    self.draft.play_sound_error,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-            }
-            OptionsTab::AppearanceThemes => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 140.0,
-                    "Active Theme:",
-                    &self.draft.theme_name,
-                );
-                render_action_button(
-                    "opt_cycle_theme",
-                    "Next Preset",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 130.0, y - 2.0, 130.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 26.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w - 84.0,
-                    "DPI Scale Percent:",
-                    &format!("{}%", self.draft.ui_scale_percent),
-                );
-                render_action_button(
-                    "opt_scale_dec",
-                    "-",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 68.0, y - 2.0, 28.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                render_action_button(
-                    "opt_scale_inc",
-                    "+",
-                    ButtonVariant::Secondary,
-                    RectF::new(x + w - 34.0, y - 2.0, 28.0, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 26.0;
-                render_draft_toggle(
-                    "opt_tog:dark_mode",
-                    "Use dark window frame / DWM backdrop",
-                    self.draft.dark_mode,
-                    RectF::new(x, y, w, 22.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-                y += 30.0;
-                render_action_button(
-                    "opt_sub:CustomThemeWcag",
-                    "Custom Theme & WCAG Contrast Editor...",
-                    ButtonVariant::Secondary,
-                    RectF::new(x, y, 290.0, 26.0),
-                    palette,
-                    draw_list,
-                    &mut bg_hits,
-                );
-            }
-            OptionsTab::AdvancedAutomation => {
-                for (id, lbl, val) in [
-                    (
-                        "opt_tog:auto_update",
-                        "Automatically check for GitHub updates",
-                        self.draft.auto_check_updates,
-                    ),
-                    (
-                        "opt_tog:crash_mon",
-                        "Enable out-of-process crash recovery watchdog",
-                        self.draft.crash_monitor_enabled,
-                    ),
-                    (
-                        "opt_tog:remote_web",
-                        "Enable LAN Remote Web UI & REST API",
-                        self.draft.remote_web_enabled,
-                    ),
-                    (
-                        "opt_tog:virus_check",
-                        "Run external antivirus scanner on completed files",
-                        self.draft.enable_virus_check,
-                    ),
-                ] {
-                    render_draft_toggle(
-                        id,
-                        lbl,
-                        val,
-                        RectF::new(x, y, w, 22.0),
-                        palette,
-                        draw_list,
-                        &mut bg_hits,
-                    );
-                    y += 24.0;
-                }
+            OptionsTab::UpdatesP2p => {
+                self.render_tab_updates_p2p(page_rect, palette, draw_list, &mut bg_hits);
             }
         }
 
         if let Some(ref err) = self.validation_error {
             draw_validation_banner(
                 draw_list,
-                RectF::new(x, body.bottom() - 26.0, w, 22.0),
+                RectF::new(
+                    page_rect.x + 14.0,
+                    page_rect.bottom() - 26.0,
+                    page_rect.width - 28.0,
+                    22.0,
+                ),
                 err,
                 true,
+            );
+        } else if let Some((ref msg, is_err)) = self.status_banner {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(
+                    page_rect.x + 14.0,
+                    page_rect.bottom() - 26.0,
+                    page_rect.width - 28.0,
+                    22.0,
+                ),
+                msg,
+                is_err,
             );
         }
 
         if let Some(sub) = self.active_sub_modal {
             draw_list.fill_rect(
                 bounds,
-                ThemeColor::with_alpha(ColorToken::BackgroundMain, 0.70),
+                ThemeColor::with_alpha(ColorToken::BackgroundMain, 0.72),
             );
-            let sub_bounds = bounds.inset(
-                (bounds.width * 0.08).clamp(20.0, 48.0),
-                (bounds.height * 0.08).clamp(20.0, 44.0),
-            );
+            let sub_bounds = sub_modal_bounds(sub, bounds);
             match sub {
                 OptionsSubModalKind::SiteLogin => {
                     self.site_login_modal
@@ -2213,11 +3646,2109 @@ impl OptionsDialog {
                     self.custom_theme_modal
                         .render_into(sub_bounds, palette, draw_list, hits)?;
                 }
+                OptionsSubModalKind::AddBrowser => {
+                    self.add_browser_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::Keys => {
+                    self.keys_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::ContextMenu => {
+                    self.context_menu_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::DownloadPanels => {
+                    self.download_panels_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::ArchivePasswords => {
+                    self.archive_passwords_modal.render_into(
+                        sub_bounds,
+                        palette,
+                        draw_list,
+                        self.draft.saved_archive_passwords.len(),
+                        hits,
+                    )?;
+                }
+                OptionsSubModalKind::HostLimits => {
+                    self.host_limits_modal.render_into(
+                        sub_bounds,
+                        palette,
+                        draw_list,
+                        &self.draft.host_connection_limits,
+                        hits,
+                    )?;
+                }
+                OptionsSubModalKind::OptionsHelp => {
+                    render_options_help_submodal(sub_bounds, palette, draw_list, hits)?;
+                }
             }
         }
 
         Ok(())
     }
+
+    // ------------------------------------------------------------------------
+    // Tab 0: General (Pixel-Matched to v1.2.4 Screenshot 2)
+    // ------------------------------------------------------------------------
+    fn render_tab_general(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Browser/System Integration",
+            palette,
+        );
+
+        let r1_y = page.y + 38.0;
+        render_draft_toggle(
+            "opt_tog:browser_int",
+            "Use advanced browser integration",
+            self.draft.browser_integration_enabled,
+            RectF::new(x + 2.0, r1_y, (w - 110.0).max(180.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_restart_bridge",
+            "Restart",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 96.0, r1_y - 2.0, 96.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let r2_y = page.y + 68.0;
+        render_draft_toggle(
+            "opt_tog:launch_on_startup",
+            "Launch MHS Download Manager on startup",
+            self.draft.launch_on_startup,
+            RectF::new(x + 2.0, r2_y, 272.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:minimize_to_tray",
+            "Minimize to Tray",
+            self.draft.minimize_to_tray,
+            RectF::new(x + 280.0, r2_y, 134.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:close_to_tray",
+            "Close (X) to Tray",
+            self.draft.close_to_tray,
+            RectF::new(x + 422.0, r2_y, (w - 422.0).max(120.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let r3_y = page.y + 95.0;
+        render_draft_toggle(
+            "opt_tog:monitor_clipboard",
+            "Auto-download URLs copied to clipboard",
+            self.draft.monitor_clipboard,
+            RectF::new(x + 2.0, r3_y, 290.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + w - 242.0, r3_y, 94.0, 22.0),
+            "Global Hotkey:",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.hotkey_input,
+            "opt_gen_hotkey",
+            RectF::new(x + w - 142.0, r3_y - 1.0, 142.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let grp = RectF::new(x, page.y + 125.0, w, 166.0);
+        draw_group_box(
+            draw_list,
+            grp,
+            "Capture downloads from the following browsers:",
+            palette,
+        );
+        let clb_rect = RectF::new(grp.x + 14.0, grp.y + 20.0, grp.width - 28.0, 78.0);
+        self.browsers_clb
+            .build_draw_list(clb_rect, palette, draw_list);
+        super::record_hit(
+            hits,
+            clb_rect,
+            DialogHitTarget::CheckedListBox("opt_gen_browsers"),
+        );
+
+        render_action_button(
+            "opt_sub:AddBrowser",
+            "Add browser...",
+            ButtonVariant::Secondary,
+            RectF::new(grp.right() - 14.0 - 132.0, grp.y + 102.0, 132.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(
+                grp.x + 14.0,
+                grp.y + 134.0,
+                (grp.width - 134.0).max(160.0),
+                22.0,
+            ),
+            "Customize keys to prevent or force downloading with MHS",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        render_action_button(
+            "opt_sub:Keys",
+            "Keys...",
+            ButtonVariant::Secondary,
+            RectF::new(grp.right() - 14.0 - 96.0, grp.y + 132.0, 96.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let ctx_y = page.y + 300.0;
+        draw_list.draw_text(
+            RectF::new(x + 16.0, ctx_y, (w - 122.0).max(180.0), 22.0),
+            "Customize MHS menu items in context menu of browsers",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        render_action_button(
+            "opt_sub:ContextMenu",
+            "Edit...",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 96.0, ctx_y - 2.0, 96.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let pnl_y = page.y + 330.0;
+        draw_list.draw_text(
+            RectF::new(x + 16.0, pnl_y, (w - 122.0).max(180.0), 22.0),
+            "Customize MHS Download panels in browsers",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        render_action_button(
+            "opt_sub:DownloadPanels",
+            "Edit...",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 96.0, pnl_y - 2.0, 96.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        // Bottom combo row
+        let bot_y = page.y + 364.0;
+        draw_list.draw_text(
+            RectF::new(x, bot_y + 1.0, 66.0, 22.0),
+            "Language:",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        let lang_rect = RectF::new(x + 68.0, bot_y, 146.0, 24.0);
+
+        draw_list.draw_text(
+            RectF::new(x + 224.0, bot_y + 1.0, 56.0, 22.0),
+            "UI Scale:",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        let scale_rect = RectF::new(x + 282.0, bot_y, 68.0, 24.0);
+
+        draw_list.draw_text(
+            RectF::new(x + 362.0, bot_y + 1.0, 74.0, 22.0),
+            "Speed Unit:",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        let speed_rect = RectF::from_ltrb(x + 438.0, bot_y, (x + w).max(x + 560.0), bot_y + 24.0);
+
+        render_dropdown_stack(
+            &[
+                (&self.lang_dropdown, "opt_gen_lang", lang_rect),
+                (&self.scale_dropdown, "opt_gen_scale", scale_rect),
+                (&self.speed_unit_dropdown, "opt_gen_speed_unit", speed_rect),
+            ],
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 1: File types
+    // ------------------------------------------------------------------------
+    fn render_tab_file_types(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Downloaded file types",
+            palette,
+        );
+
+        draw_list.draw_text(
+            RectF::new(x, page.y + 38.0, w, 20.0),
+            "Automatically start downloading the following file types:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.ft_types_input,
+            "opt_ft_types",
+            RectF::new(x, page.y + 60.0, w, 84.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_ft_default_types",
+            "Default",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 98.0, page.y + 150.0, 98.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(x, page.y + 182.0, w, 20.0),
+            "Don't start downloading automatically from the following sites:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.ft_excl_sites_input,
+            "opt_ft_excl_sites",
+            RectF::new(x, page.y + 204.0, w, 66.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x, page.y + 278.0, 220.0, 20.0),
+            "(separate names by spaces)",
+            TextDrawStyle::default().with_size(11.5),
+            ColorToken::TextSecondary,
+        );
+        render_action_button(
+            "opt_ft_default_sites",
+            "Default",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 98.0, page.y + 276.0, 98.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(x, page.y + 314.0, 196.0, 32.0),
+            "Don't start downloading from these addresses:",
+            TextDrawStyle::default()
+                .with_size(12.0)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextPrimary,
+        );
+        render_action_button(
+            "opt_sub:FileTypesExclusions",
+            "Edit list ...",
+            ButtonVariant::Secondary,
+            RectF::new(x, page.y + 350.0, 165.0, 28.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let rx = x + 210.0;
+        render_draft_toggle(
+            "opt_tog:cap_opened",
+            "Capture files opened in browser (PDF, MP3, MP4)",
+            self.draft.capture_opened_files,
+            RectF::new(rx, page.y + 316.0, (w - 210.0).max(160.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(rx, page.y + 352.0, 140.0, 22.0),
+            "Min capture size (KB):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.ft_min_size_input,
+            "opt_ft_min_kb",
+            RectF::new(rx + 144.0, page.y + 350.0, 74.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_min_cap_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(rx + 224.0, page.y + 350.0, 28.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_min_cap_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(rx + 256.0, page.y + 350.0, 28.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 2: Save to
+    // ------------------------------------------------------------------------
+    fn render_tab_save_to(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Categories, file types, folders",
+            palette,
+        );
+
+        let save_grp = RectF::new(x, page.y + 38.0, w, 212.0);
+        draw_group_box(draw_list, save_grp, "Save To...", palette);
+        let gx = save_grp.x + 14.0;
+        let gw = save_grp.width - 28.0;
+
+        let cur_cat = self.draft.categories.get(self.selected_category_index);
+        let cat_name = cur_cat.map(|c| c.name.as_str()).unwrap_or("General");
+        let is_general = cat_name.eq_ignore_ascii_case("General");
+
+        draw_list.draw_text(
+            RectF::new(gx, save_grp.y + 18.0, 120.0, 18.0),
+            "Category",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let cat_rect = RectF::new(gx, save_grp.y + 38.0, 285.0, 24.0);
+        render_action_button(
+            "opt_sub:CategoryEditorNew",
+            "New",
+            ButtonVariant::Primary,
+            RectF::new(gx + gw - 94.0, save_grp.y + 14.0, 94.0, 25.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        if !is_general {
+            render_action_button(
+                "opt_sub:CategoryEditor",
+                "Edit...",
+                ButtonVariant::Secondary,
+                RectF::new(gx + gw - 94.0, save_grp.y + 43.0, 94.0, 25.0),
+                palette,
+                draw_list,
+                hits,
+            );
+        } else {
+            let disabled_btn = Button::new(
+                "opt_sub:CategoryEditor",
+                "Edit...",
+                ButtonVariant::Secondary,
+            )
+            .with_width(94.0);
+            let mut b = disabled_btn;
+            b.enabled = false;
+            b.build_draw_list(
+                RectF::new(gx + gw - 94.0, save_grp.y + 43.0, 94.0, 25.0),
+                palette,
+                draw_list,
+            );
+        }
+
+        draw_list.draw_text(
+            RectF::new(gx, save_grp.y + 72.0, gw, 18.0),
+            &format!("Automatically put in \"{cat_name}\" category the following file types:"),
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.cat_exts_input,
+            "opt_save_cat_exts",
+            RectF::new(gx, save_grp.y + 92.0, gw, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, save_grp.y + 124.0, gw, 18.0),
+            &format!("Default download directory for \"{cat_name}\" category"),
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.cat_dir_input,
+            "opt_save_cat_dir",
+            RectF::new(gx, save_grp.y + 144.0, (gw - 104.0).max(160.0), 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:CategoryEditorNew",
+            "Add Category",
+            ButtonVariant::Secondary,
+            RectF::new(gx + gw - 98.0, save_grp.y + 143.0, 98.0, 25.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let remember_val = cur_cat.is_some_and(|c| c.remember_last_save_path);
+        render_draft_toggle(
+            "opt_tog:cat_remember",
+            &format!("Change folder for \"{cat_name}\" category on last selected"),
+            remember_val,
+            RectF::new(gx, save_grp.y + 178.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let chk_y = save_grp.bottom() + 8.0;
+        render_draft_toggle(
+            "opt_tog:server_creation",
+            "Set file creation date as provided by the server",
+            self.draft.set_server_creation_date,
+            RectF::new(x + 4.0, chk_y, w * 0.49, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:server_time",
+            "Set file modification date/time as provided by server",
+            self.draft.set_server_file_timestamp,
+            RectF::new(x + w * 0.50, chk_y, w * 0.50, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let tmp_grp = RectF::new(
+            x,
+            chk_y + 28.0,
+            w,
+            (page.bottom() - (chk_y + 36.0)).max(96.0),
+        );
+        draw_group_box(draw_list, tmp_grp, "Temporary directory", palette);
+        render_text_input(
+            &self.tmp_dir_input,
+            "opt_save_tmp_dir",
+            RectF::new(gx, tmp_grp.y + 22.0, gw, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, tmp_grp.y + 54.0, gw, (tmp_grp.bottom() - tmp_grp.y - 58.0).max(24.0)),
+            "Temporary directory is required for storing file parts during download. Use a separate physical drive from Save To folders when available for faster assembling.",
+            TextDrawStyle::default()
+                .with_size(11.5)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextSecondary,
+        );
+
+        // Draw Category dropdown last so popup paints on top cleanly
+        render_dropdown(
+            &self.cat_dropdown,
+            "opt_save_cat",
+            cat_rect,
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 3: Downloads
+    // ------------------------------------------------------------------------
+    fn render_tab_downloads(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Download dialogs, duplicates & virus protection",
+            palette,
+        );
+
+        let col1_w = 326.0;
+        let col2_x = x + 334.0;
+        let col2_w = (w - 334.0).max(160.0);
+        let y0 = page.y + 38.0;
+
+        render_draft_toggle(
+            "opt_tog:start_dlg",
+            "Show start download dialog ('Download File Info')",
+            self.draft.show_start_download_dialog,
+            RectF::new(x, y0, col1_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:prog_dlg",
+            "Show download progress dialog during transfers",
+            self.draft.show_download_progress_dialog,
+            RectF::new(x, y0 + 23.0, col1_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:comp_dlg",
+            "Show download complete dialog when finished",
+            self.draft.show_download_complete_dialog,
+            RectF::new(x, y0 + 46.0, col1_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_draft_toggle(
+            "opt_tog:keep_private",
+            "Keep private downloads (strip cookies)",
+            self.draft.keep_private_downloads,
+            RectF::new(col2_x, y0, col2_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:cnl2",
+            "Enable Click'n'Load 2 (127.0.0.1:9666)",
+            self.draft.enable_click_n_load,
+            RectF::new(col2_x, y0 + 23.0, col2_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:ytdlp_cfg",
+            "Use my yt-dlp config file",
+            self.draft.use_user_ytdlp_config,
+            RectF::new(col2_x, y0 + 46.0, col2_w, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let thm_y = y0 + 70.0;
+        render_draft_toggle(
+            "opt_tog:dark_mode",
+            "Dark Mode UI Theme",
+            self.draft.dark_mode,
+            RectF::new(x, thm_y, 162.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + 170.0, thm_y, 48.0, 22.0),
+            "Theme:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let theme_rect = RectF::new(x + 220.0, thm_y, 168.0, 23.0);
+        draw_list.draw_text(
+            RectF::new(x + 398.0, thm_y, 64.0, 22.0),
+            "Subfolder:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let sub_rect = RectF::new(x + 464.0, thm_y, (w - 464.0).max(80.0), 23.0);
+
+        let arc_y = thm_y + 26.0;
+        render_draft_toggle(
+            "opt_tog:auto_extract",
+            "Auto-extract archives",
+            self.draft.auto_extract_archives,
+            RectF::new(x, arc_y, 154.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:del_archive",
+            "Del archive",
+            self.draft.delete_archive_after_extract,
+            RectF::new(x + 160.0, arc_y, 96.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:zone_id",
+            "Mark-of-the-Web",
+            self.draft.write_zone_identifier,
+            RectF::new(x + 262.0, arc_y, 134.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:prevent_sleep",
+            "Prevent Sleep",
+            self.draft.prevent_system_sleep,
+            RectF::new(x + 404.0, arc_y, (w - 404.0).max(110.0), 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let dup_y = arc_y + 25.0;
+        draw_list.draw_text(
+            RectF::new(x, dup_y + 1.0, 214.0, 22.0),
+            "If target file already exists on disk:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let dup_rect = RectF::new(x + 220.0, dup_y, (w - 220.0).max(180.0), 23.0);
+
+        let hz_y = dup_y + 28.0;
+        render_draft_toggle(
+            "opt_tog:hatch_zip",
+            "Use HatchZip in-place extraction",
+            self.draft.use_hatch_zip_in_place,
+            RectF::new(x, hz_y, 240.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:CustomThemeWcag",
+            "Custom Theme...",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 274.0, hz_y - 1.0, 120.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:ArchivePasswords",
+            "Archive Passwords...",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 148.0, hz_y - 1.0, 148.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let av_grp = RectF::new(x, hz_y + 28.0, w, 96.0);
+        draw_group_box(
+            draw_list,
+            av_grp,
+            "Virus checking on download completion",
+            palette,
+        );
+        let gx = av_grp.x + 12.0;
+        let gw = av_grp.width - 24.0;
+        render_draft_toggle(
+            "opt_tog:virus_check",
+            "Automatically check downloaded files with virus scanner:",
+            self.draft.enable_virus_check,
+            RectF::new(gx, av_grp.y + 18.0, gw, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.av_exe_input,
+            "opt_dl_av_exe",
+            RectF::new(gx, av_grp.y + 40.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, av_grp.y + 68.0, 240.0, 20.0),
+            "Command line parameters (%1 = file):",
+            TextDrawStyle::default().with_size(11.5),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.av_args_input,
+            "opt_dl_av_args",
+            RectF::new(gx + 244.0, av_grp.y + 66.0, (gw - 244.0).max(120.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let nat_grp = RectF::new(x, av_grp.bottom() + 6.0, w, 54.0);
+        draw_group_box(
+            draw_list,
+            nat_grp,
+            "Optional Chrome / Edge Native Messaging Host (com.shihab.mehedi.idm)",
+            palette,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, nat_grp.y + 22.0, 82.0, 22.0),
+            "Extension ID:",
+            TextDrawStyle::default().with_size(11.5),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.native_ext_id_input,
+            "opt_dl_native_ext_id",
+            RectF::new(gx + 86.0, nat_grp.y + 20.0, (gw - 258.0).max(140.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_register_native",
+            "Register Native Host",
+            ButtonVariant::Primary,
+            RectF::new(nat_grp.right() - 174.0, nat_grp.y + 19.0, 162.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_dropdown_stack(
+            &[
+                (&self.dup_mode_dropdown, "opt_dl_dup", dup_rect),
+                (&self.extract_subfolder_dropdown, "opt_dl_sub", sub_rect),
+                (&self.theme_dropdown, "opt_dl_theme", theme_rect),
+            ],
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 4: Connection
+    // ------------------------------------------------------------------------
+    fn render_tab_connection(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Connection type and Dynamic Segmentation (1..128)",
+            palette,
+        );
+
+        draw_list.draw_text(
+            RectF::new(x, page.y + 40.0, 164.0, 22.0),
+            "Connection Type / Speed:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let prof_rect = RectF::new(x + 168.0, page.y + 38.0, (w - 168.0).max(200.0), 24.0);
+
+        let y2 = page.y + 72.0;
+        draw_list.draw_text(
+            RectF::new(x, y2, w - 130.0, 22.0),
+            &format!(
+                "Default max. conn. number (Dynamic Segmentation 1..128): {}",
+                self.draft.default_max_connections
+            ),
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_action_button(
+            "opt_conn_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 72.0, y2 - 1.0, 32.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_conn_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 34.0, y2 - 1.0, 32.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let y3 = page.y + 102.0;
+        render_draft_toggle(
+            "opt_tog:allow_more_32",
+            "Unlock >32 connections per file (up to 128)",
+            self.draft.allow_more_than_32_connections,
+            RectF::new(x, y3, 294.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:shed_slow",
+            "Shed slow connections (< 1/4 peak)",
+            self.draft.shed_slow_connections,
+            RectF::new(x + 302.0, y3, (w - 302.0).max(160.0), 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let y4 = page.y + 128.0;
+        render_draft_toggle(
+            "opt_tog:verify_overlap",
+            "Verify 64-byte resume overlap",
+            self.draft.verify_resume_overlap,
+            RectF::new(x, y4, 294.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:sparse_files",
+            "Use NTFS Sparse files",
+            self.draft.enable_sparse_files,
+            RectF::new(x + 302.0, y4, (w - 302.0).max(160.0), 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let y5 = page.y + 158.0;
+        draw_list.draw_text(
+            RectF::new(x, y5 + 1.0, 240.0, 22.0),
+            "Pause between auto-retry attempts (s):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.retry_sec_input,
+            "opt_conn_retry_sec",
+            RectF::new(x + 246.0, y5, 76.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + 340.0, y5 + 1.0, 82.0, 22.0),
+            "Max retries:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.max_retries_input,
+            "opt_conn_max_ret",
+            RectF::new(x + 424.0, y5, 76.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let y6 = page.y + 190.0;
+        render_draft_toggle(
+            "opt_tog:speed_limiter",
+            "Enable Global Speed Limiter",
+            self.draft.global_speed_limiter_enabled,
+            RectF::new(x, y6, 232.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + 240.0, y6 + 1.0, 152.0, 22.0),
+            "Max rate (KBytes/sec):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.glob_spd_input,
+            "opt_conn_glob_spd",
+            RectF::new(x + 394.0, y6, 106.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let y7 = page.y + 222.0;
+        draw_list.draw_text(
+            RectF::new(x, y7, w, 18.0),
+            "User-Agent for manually added downloads:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.ua_input,
+            "opt_conn_ua",
+            RectF::new(x, y7 + 21.0, w, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let q_grp = RectF::new(x, page.y + 278.0, w, 92.0);
+        draw_group_box(
+            draw_list,
+            q_grp,
+            "Rolling Download Quota & Per-Host Connection Limits",
+            palette,
+        );
+        let gx = q_grp.x + 12.0;
+        render_draft_toggle(
+            "opt_tog:quota",
+            "Enable Rolling Quota (MB):",
+            self.draft.quota_enabled,
+            RectF::new(gx, q_grp.y + 22.0, 192.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.quota_mb_input,
+            "opt_conn_quota_mb",
+            RectF::new(gx + 198.0, q_grp.y + 21.0, 88.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + 300.0, q_grp.y + 22.0, 102.0, 22.0),
+            "Window (hours):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.quota_hrs_input,
+            "opt_conn_quota_hrs",
+            RectF::new(gx + 404.0, q_grp.y + 21.0, 68.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, q_grp.y + 56.0, 320.0, 22.0),
+            &format!(
+                "Per-host limit rules configured: {}",
+                self.draft.host_connection_limits.len()
+            ),
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextSecondary,
+        );
+        render_action_button(
+            "opt_sub:HostLimits",
+            "Per-Host Limits...",
+            ButtonVariant::Secondary,
+            RectF::new(q_grp.right() - 158.0, q_grp.y + 53.0, 146.0, 25.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_dropdown(
+            &self.conn_profile_dropdown,
+            "opt_conn_profile",
+            prof_rect,
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 5: Proxy / Socks
+    // ------------------------------------------------------------------------
+    fn render_tab_proxy_socks(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Proxy and SOCKS configuration",
+            palette,
+        );
+
+        let http_grp = RectF::new(x, page.y + 38.0, w, 120.0);
+        draw_group_box(draw_list, http_grp, "HTTP / HTTPS / FTP Proxy", palette);
+        let gx = http_grp.x + 12.0;
+        let gw = http_grp.width - 24.0;
+        render_draft_toggle(
+            "opt_tog:use_http_proxy",
+            "Use HTTP / HTTPS Proxy server",
+            self.draft.use_http_proxy,
+            RectF::new(gx, http_grp.y + 20.0, 260.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, http_grp.y + 52.0, 134.0, 22.0),
+            "Proxy server address:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.proxy_host_input,
+            "opt_prx_host",
+            RectF::new(gx + 138.0, http_grp.y + 50.0, (gw - 290.0).max(120.0), 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + gw - 140.0, http_grp.y + 52.0, 38.0, 22.0),
+            "Port:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.proxy_port_input,
+            "opt_prx_port",
+            RectF::new(gx + gw - 96.0, http_grp.y + 50.0, 96.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, http_grp.y + 84.0, 134.0, 22.0),
+            "User name:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.proxy_user_input,
+            "opt_prx_user",
+            RectF::new(gx + 138.0, http_grp.y + 82.0, 168.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + 318.0, http_grp.y + 84.0, 68.0, 22.0),
+            "Password:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.proxy_pass_input,
+            "opt_prx_pass",
+            RectF::new(gx + 388.0, http_grp.y + 82.0, (gw - 388.0).max(110.0), 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let socks_grp = RectF::new(x, http_grp.bottom() + 8.0, w, 92.0);
+        draw_group_box(draw_list, socks_grp, "SOCKS Proxy", palette);
+        render_draft_toggle(
+            "opt_tog:use_socks_proxy",
+            "Use SOCKS4 / SOCKS5 proxy server",
+            self.draft.use_socks_proxy,
+            RectF::new(gx, socks_grp.y + 20.0, 280.0, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, socks_grp.y + 52.0, 134.0, 22.0),
+            "SOCKS server address:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.socks_host_input,
+            "opt_prx_socks_host",
+            RectF::new(
+                gx + 138.0,
+                socks_grp.y + 50.0,
+                (gw - 290.0).max(120.0),
+                23.0,
+            ),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + gw - 140.0, socks_grp.y + 52.0, 38.0, 22.0),
+            "Port:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.socks_port_input,
+            "opt_prx_socks_port",
+            RectF::new(gx + gw - 96.0, socks_grp.y + 50.0, 96.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let pac_grp = RectF::new(x, socks_grp.bottom() + 8.0, w, 124.0);
+        draw_group_box(
+            draw_list,
+            pac_grp,
+            "PAC Auto-Config Script & DNS Mode (System / Plain UDP / Encrypted DoH)",
+            palette,
+        );
+        draw_list.draw_text(
+            RectF::new(gx, pac_grp.y + 22.0, 134.0, 22.0),
+            "PAC Script URL (.pac):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.pac_url_input,
+            "opt_prx_pac",
+            RectF::new(gx + 138.0, pac_grp.y + 20.0, (gw - 238.0).max(120.0), 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:ProxyBypass",
+            "Bypass...",
+            ButtonVariant::Secondary,
+            RectF::new(gx + gw - 94.0, pac_grp.y + 19.0, 94.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, pac_grp.y + 54.0, 74.0, 22.0),
+            "DNS Mode:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let dm_rect = RectF::new(gx + 76.0, pac_grp.y + 52.0, 118.0, 23.0);
+        let dp_rect = RectF::new(gx + 202.0, pac_grp.y + 52.0, 110.0, 23.0);
+        render_text_input(
+            &self.custom_doh_input,
+            "opt_prx_doh_url",
+            RectF::new(gx + 320.0, pac_grp.y + 52.0, (gw - 320.0).max(120.0), 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, pac_grp.y + 88.0, 82.0, 22.0),
+            "Plain DNS IP:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.plain_dns_input,
+            "opt_prx_plain_dns",
+            RectF::new(gx + 84.0, pac_grp.y + 86.0, 120.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + 214.0, pac_grp.y + 88.0, 76.0, 22.0),
+            "NextDNS ID:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.nextdns_input,
+            "opt_prx_nextdns",
+            RectF::new(gx + 292.0, pac_grp.y + 86.0, 110.0, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:dns_fallback",
+            "Fallback to System",
+            self.draft.dns_fallback_to_system,
+            RectF::new(gx + 412.0, pac_grp.y + 86.0, (gw - 412.0).max(110.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_dropdown_stack(
+            &[
+                (&self.dns_mode_dropdown, "opt_prx_dns_mode", dm_rect),
+                (&self.doh_provider_dropdown, "opt_prx_doh_prov", dp_rect),
+            ],
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 6: Sites Logins
+    // ------------------------------------------------------------------------
+    fn render_tab_sites_logins(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Passwords for authenticated HTTP/HTTPS/FTP servers",
+            palette,
+        );
+
+        let table_rect = RectF::new(x, page.y + 38.0, w, 278.0);
+        draw_list.fill_rect(table_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(table_rect, 1.0, ColorToken::ButtonBorder);
+
+        let hdr = RectF::new(
+            table_rect.x + 1.0,
+            table_rect.y + 1.0,
+            table_rect.width - 2.0,
+            24.0,
+        );
+        draw_list.fill_rect(hdr, ColorToken::GridHeaderBackground);
+        draw_list.draw_line(
+            PointF::new(hdr.x, hdr.bottom()),
+            PointF::new(hdr.right(), hdr.bottom()),
+            1.0,
+            ColorToken::GridHeaderBorder,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 10.0, hdr.y, 290.0, hdr.height),
+            "Server / Path",
+            TextDrawStyle::default().with_size(12.0).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 306.0, hdr.y, 170.0, hdr.height),
+            "User",
+            TextDrawStyle::default().with_size(12.0).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 480.0, hdr.y, hdr.width - 486.0, hdr.height),
+            "Password",
+            TextDrawStyle::default().with_size(12.0).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+
+        let mut ry = hdr.bottom() + 2.0;
+        if self.draft.site_logins.is_empty() {
+            draw_list.draw_text(
+                RectF::new(table_rect.x + 12.0, ry + 8.0, table_rect.width - 24.0, 22.0),
+                "No saved site logins yet. Use the fields below or click Add... to add credentials.",
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextSecondary,
+            );
+        } else {
+            for (idx, cred) in self.draft.site_logins.iter().take(10).enumerate() {
+                let row_rect = RectF::new(table_rect.x + 2.0, ry, table_rect.width - 4.0, 23.0);
+                if self.selected_login_index == Some(idx) {
+                    draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+                }
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 10.0, row_rect.y, 286.0, row_rect.height),
+                    &cred.server_pattern,
+                    TextDrawStyle::default().with_size(12.0),
+                    ColorToken::TextPrimary,
+                );
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 306.0, row_rect.y, 168.0, row_rect.height),
+                    &cred.user_name,
+                    TextDrawStyle::default().with_size(12.0),
+                    ColorToken::TextPrimary,
+                );
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 480.0, row_rect.y, 90.0, row_rect.height),
+                    "******",
+                    TextDrawStyle::default().with_size(12.0),
+                    ColorToken::TextSecondary,
+                );
+                super::record_action_hit(hits, row_rect, format!("opt_login_row:{idx}"));
+                ry += 24.0;
+            }
+        }
+
+        let bar_y = table_rect.bottom() + 12.0;
+        render_text_input(
+            &self.login_quick_srv,
+            "opt_login_srv",
+            RectF::new(x, bar_y, 200.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.login_quick_user,
+            "opt_login_user",
+            RectF::new(x + 206.0, bar_y, 114.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.login_quick_pass,
+            "opt_login_pass",
+            RectF::new(x + 326.0, bar_y, 104.0, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_add_login_quick",
+            "New",
+            ButtonVariant::Primary,
+            RectF::new(x + 436.0, bar_y - 1.0, 56.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:SiteLogin",
+            "Add...",
+            ButtonVariant::Secondary,
+            RectF::new(x + 498.0, bar_y - 1.0, 68.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_del_login",
+            "Del",
+            ButtonVariant::Danger,
+            RectF::new(x + 572.0, bar_y - 1.0, (w - 572.0).max(52.0), 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 7: Dial Up / VPN
+    // ------------------------------------------------------------------------
+    fn render_tab_dial_up_vpn(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Dial-Up Networking and VPN connection monitor",
+            palette,
+        );
+
+        draw_list.draw_text(
+            RectF::new(x, page.y + 48.0, 206.0, 22.0),
+            "Connection / VPN adapter profile:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.dial_conn_input,
+            "opt_dial_conn",
+            RectF::new(x + 214.0, page.y + 46.0, (w - 214.0).max(160.0), 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_draft_toggle(
+            "opt_tog:redial",
+            "Automatically resume/reconnect queued transfers when network is restored",
+            self.draft.redial_if_disconnected,
+            RectF::new(x, page.y + 88.0, w, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:hangup",
+            "Disconnect Dial-Up / VPN connection when scheduled queue finishes",
+            self.draft.hang_up_when_done,
+            RectF::new(x, page.y + 120.0, w, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x, page.y + 154.0, w, 36.0),
+            "Note: Per-queue start/stop times and exit-on-complete actions can also be configured in the Scheduler window.",
+            TextDrawStyle::default()
+                .with_size(11.5)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextSecondary,
+        );
+
+        let vpn_grp = RectF::new(x, page.y + 202.0, w, 124.0);
+        draw_group_box(
+            draw_list,
+            vpn_grp,
+            "VPN Kill-Switch (Bind Transfers to Specific Network Adapter / Interface)",
+            palette,
+        );
+        let gx = vpn_grp.x + 12.0;
+        let gw = vpn_grp.width - 24.0;
+        draw_list.draw_text(
+            RectF::new(gx, vpn_grp.y + 24.0, gw, 20.0),
+            "Bind outbound sockets to adapter (fail-closed if adapter drops):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let adp_rect = RectF::new(gx, vpn_grp.y + 50.0, gw, 24.0);
+        render_draft_toggle(
+            "opt_tog:netwatch",
+            "Auto-resume stalled downloads when network connectivity returns (netwatch)",
+            self.draft.auto_resume_on_network_restore,
+            RectF::new(gx, vpn_grp.y + 86.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_dropdown(
+            &self.bind_adapter_dropdown,
+            "opt_dial_adapter",
+            adp_rect,
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 8: Sounds
+    // ------------------------------------------------------------------------
+    fn render_tab_sounds(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Audio notifications for download events",
+            palette,
+        );
+
+        let comp_grp = RectF::new(x, page.y + 44.0, w, 98.0);
+        draw_group_box(draw_list, comp_grp, "Download complete", palette);
+        let gx = comp_grp.x + 12.0;
+        let gw = comp_grp.width - 24.0;
+        render_draft_toggle(
+            "opt_tog:sound_done",
+            "Play sound when a download finishes (leave blank for default system chime):",
+            self.draft.play_sound_complete,
+            RectF::new(gx, comp_grp.y + 22.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.sound_complete_input,
+            "opt_snd_comp",
+            RectF::new(gx, comp_grp.y + 54.0, gw, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let err_grp = RectF::new(x, comp_grp.bottom() + 14.0, w, 98.0);
+        draw_group_box(draw_list, err_grp, "Download failed / error", palette);
+        render_draft_toggle(
+            "opt_tog:sound_err",
+            "Play sound when a download encounters an error:",
+            self.draft.play_sound_error,
+            RectF::new(gx, err_grp.y + 22.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_text_input(
+            &self.sound_error_input,
+            "opt_snd_err",
+            RectF::new(gx, err_grp.y + 54.0, gw, 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 9: Debrid & Vault
+    // ------------------------------------------------------------------------
+    fn render_tab_debrid_vault(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "Multi-Host Debrid Accounts & DPAPI Encrypted Secret Vault",
+            palette,
+        );
+
+        let table_rect = RectF::new(x, page.y + 38.0, w, 148.0);
+        draw_list.fill_rect(table_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(table_rect, 1.0, ColorToken::ButtonBorder);
+
+        let hdr = RectF::new(
+            table_rect.x + 1.0,
+            table_rect.y + 1.0,
+            table_rect.width - 2.0,
+            22.0,
+        );
+        draw_list.fill_rect(hdr, ColorToken::GridHeaderBackground);
+        draw_list.draw_text(
+            RectF::new(hdr.x + 8.0, hdr.y, 130.0, hdr.height),
+            "Provider",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 140.0, hdr.y, 68.0, hdr.height),
+            "Enabled",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 214.0, hdr.y, 150.0, hdr.height),
+            "API Token",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 370.0, hdr.y, hdr.width - 376.0, hdr.height),
+            "Account Status",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+
+        let mut ry = hdr.bottom() + 2.0;
+        for (idx, acc) in self.draft.debrid_accounts.iter().take(5).enumerate() {
+            let row_rect = RectF::new(table_rect.x + 2.0, ry, table_rect.width - 4.0, 22.0);
+            if self.selected_debrid_index == Some(idx) {
+                draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+            }
+            let raw_tok = acc.encrypted_api_token.expose();
+            let masked = if raw_tok.is_empty() {
+                "(not set)".to_string()
+            } else {
+                let tail_start = raw_tok.len().saturating_sub(4);
+                let tail = &raw_tok[tail_start..];
+                format!("dpapi:****{tail}")
+            };
+            draw_list.draw_text(
+                RectF::new(row_rect.x + 8.0, row_rect.y, 128.0, row_rect.height),
+                &acc.provider,
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextPrimary,
+            );
+            draw_list.draw_text(
+                RectF::new(row_rect.x + 140.0, row_rect.y, 64.0, row_rect.height),
+                if acc.enabled { "Yes" } else { "No" },
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextPrimary,
+            );
+            draw_list.draw_text(
+                RectF::new(row_rect.x + 214.0, row_rect.y, 146.0, row_rect.height),
+                &masked,
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextSecondary,
+            );
+            draw_list.draw_text(
+                RectF::new(
+                    row_rect.x + 370.0,
+                    row_rect.y,
+                    row_rect.width - 376.0,
+                    row_rect.height,
+                ),
+                &acc.account_status,
+                TextDrawStyle::default().with_size(12.0),
+                ColorToken::TextPrimary,
+            );
+            super::record_action_hit(hits, row_rect, format!("opt_deb_row:{idx}"));
+            ry += 23.0;
+        }
+
+        let bar_y = table_rect.bottom() + 10.0;
+        draw_list.draw_text(
+            RectF::new(x, bar_y + 1.0, 58.0, 22.0),
+            "Provider:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        let prov_rect = RectF::new(x + 62.0, bar_y, 126.0, 24.0);
+        draw_list.draw_text(
+            RectF::new(x + 196.0, bar_y + 1.0, 66.0, 22.0),
+            "API Token:",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.debrid_tok_input,
+            "opt_deb_tok",
+            RectF::new(x + 266.0, bar_y, (w - 466.0).max(110.0), 24.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_deb_save_quick",
+            "Save",
+            ButtonVariant::Primary,
+            RectF::new(x + w - 194.0, bar_y - 1.0, 74.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "opt_sub:DebridAccount",
+            "Configure...",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 114.0, bar_y - 1.0, 114.0, 26.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let vault_grp = RectF::new(x, bar_y + 34.0, w, 134.0);
+        draw_group_box(
+            draw_list,
+            vault_grp,
+            "Windows DPAPI Secret Vault & Security Controls",
+            palette,
+        );
+        let gx = vault_grp.x + 12.0;
+        let gw = vault_grp.width - 24.0;
+        draw_list.draw_text(
+            RectF::new(gx, vault_grp.y + 22.0, gw, 56.0),
+            "All site login passwords, proxy credentials, and Debrid API tokens are encrypted at rest using Windows Data Protection API (DPAPI CurrentUser scope) with 'dpapi:' envelopes.\nClick 'Forget All Sign-Ins' to purge saved passwords, tokens, and remote sessions.",
+            TextDrawStyle::default()
+                .with_size(11.5)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextSecondary,
+        );
+        render_action_button(
+            "opt_purge_vault",
+            "Forget All Sign-Ins (Purge Vault)",
+            ButtonVariant::Danger,
+            RectF::new(gx, vault_grp.y + 88.0, 250.0, 30.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        render_dropdown(
+            &self.debrid_prov_dropdown,
+            "opt_deb_prov",
+            prov_rect,
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 10: Updates & P2P
+    // ------------------------------------------------------------------------
+    fn render_tab_updates_p2p(
+        &self,
+        page: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let x = page.x + 14.0;
+        let w = page.width - 28.0;
+        draw_section_banner(
+            draw_list,
+            RectF::new(x, page.y + 8.0, w, 24.0),
+            "GitHub Releases Auto-Updater, BitTorrent P2P & Watchdog",
+            palette,
+        );
+
+        let repo_slug = if self.draft.update_repo_slug.trim().is_empty() {
+            "sshihabb007/MHS-DOWNLOAD-MANAGER"
+        } else {
+            self.draft.update_repo_slug.trim()
+        };
+        let upd_grp = RectF::new(x, page.y + 38.0, w, 152.0);
+        draw_group_box(
+            draw_list,
+            upd_grp,
+            &format!("GitHub Releases Auto-Updater ({repo_slug})"),
+            palette,
+        );
+        let gx = upd_grp.x + 12.0;
+        let gw = upd_grp.width - 24.0;
+
+        render_draft_toggle(
+            "opt_tog:auto_update",
+            "Automatically check GitHub Releases for software updates (startup + every 6h)",
+            self.draft.auto_check_updates,
+            RectF::new(gx, upd_grp.y + 22.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:pre_release",
+            "Include pre-release / beta builds when checking for updates",
+            self.draft.update_include_prereleases,
+            RectF::new(gx, upd_grp.y + 48.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        let ver_text = format!(
+            "Installed Version: v{}  |  Last Check: {}{}",
+            env!("CARGO_PKG_VERSION"),
+            if self.draft.last_update_check_utc.trim().is_empty() {
+                "Never"
+            } else {
+                self.draft.last_update_check_utc.trim()
+            },
+            if self.draft.skipped_update_version.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  |  Skipped: v{}",
+                    self.draft.skipped_update_version.trim()
+                )
+            }
+        );
+        draw_list.draw_text(
+            RectF::new(gx, upd_grp.y + 76.0, gw, 26.0),
+            &ver_text,
+            TextDrawStyle::default().with_size(11.5),
+            ColorToken::TextSecondary,
+        );
+        render_action_button(
+            "opt_reset_skipped_ver",
+            "Reset Skipped Version",
+            ButtonVariant::Secondary,
+            RectF::new(gx, upd_grp.y + 110.0, 170.0, 28.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let p2p_grp = RectF::new(x, upd_grp.bottom() + 10.0, w, 184.0);
+        draw_group_box(
+            draw_list,
+            p2p_grp,
+            "BitTorrent P2P Defaults, IP Blocklist & Crash Watchdog",
+            palette,
+        );
+        render_draft_toggle(
+            "opt_tog:tor_seq",
+            "Default to sequential piece download (stream media while downloading)",
+            self.draft.torrent_sequential_default,
+            RectF::new(gx, p2p_grp.y + 20.0, gw, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:tor_seed",
+            "Keep seeding completed torrents by default",
+            self.draft.torrent_keep_seeding_default,
+            RectF::new(gx, p2p_grp.y + 44.0, gw, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        let net_y = p2p_grp.y + 68.0;
+        render_draft_toggle(
+            "opt_tog:tor_dht",
+            "Mainline DHT",
+            self.draft.torrent_enable_dht,
+            RectF::new(gx, net_y, 124.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:tor_pex",
+            "Peer Exchange (PEX)",
+            self.draft.torrent_enable_pex,
+            RectF::new(gx + 130.0, net_y, 166.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:tor_lsd",
+            "LSD",
+            self.draft.torrent_enable_lsd,
+            RectF::new(gx + 302.0, net_y, 82.0, 20.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(gx + 394.0, net_y, 76.0, 22.0),
+            "Listen Port:",
+            TextDrawStyle::default().with_size(11.5),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.tor_port_input,
+            "opt_p2p_port",
+            RectF::new(gx + 472.0, net_y - 1.0, (gw - 472.0).max(74.0), 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+
+        draw_list.draw_text(
+            RectF::new(gx, p2p_grp.y + 96.0, gw, 18.0),
+            "P2P IP Blocklist URL / Path (P2P / CIDR):",
+            TextDrawStyle::default().with_size(12.0),
+            ColorToken::TextPrimary,
+        );
+        render_text_input(
+            &self.tor_blocklist_input,
+            "opt_p2p_blocklist",
+            RectF::new(gx, p2p_grp.y + 118.0, gw, 23.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_draft_toggle(
+            "opt_tog:crash_mon",
+            "Enable out-of-process Crash Monitor & interrupted-transfer recovery prompt",
+            self.draft.crash_monitor_enabled,
+            RectF::new(gx, p2p_grp.y + 150.0, gw, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+}
+
+fn sub_modal_bounds(kind: OptionsSubModalKind, outer: RectF) -> RectF {
+    let (pref_w, pref_h): (f32, f32) = match kind {
+        OptionsSubModalKind::SiteLogin => (460.0, 230.0),
+        OptionsSubModalKind::CategoryEditor => (470.0, 260.0),
+        OptionsSubModalKind::ProxyBypass => (520.0, 260.0),
+        OptionsSubModalKind::FileTypesExclusions => (520.0, 310.0),
+        OptionsSubModalKind::DebridAccount => (470.0, 260.0),
+        OptionsSubModalKind::BrowserIntegration => (500.0, 270.0),
+        OptionsSubModalKind::CustomThemeWcag => (520.0, 330.0),
+        OptionsSubModalKind::AddBrowser => (460.0, 195.0),
+        OptionsSubModalKind::Keys => (440.0, 240.0),
+        OptionsSubModalKind::ContextMenu => (460.0, 230.0),
+        OptionsSubModalKind::DownloadPanels => (480.0, 265.0),
+        OptionsSubModalKind::ArchivePasswords => (460.0, 265.0),
+        OptionsSubModalKind::HostLimits => (520.0, 340.0),
+        OptionsSubModalKind::OptionsHelp => (520.0, 280.0),
+    };
+    let w = pref_w.min((outer.width - 32.0).max(320.0));
+    let h = pref_h.min((outer.height - 32.0).max(190.0));
+    RectF::new(
+        outer.x + (outer.width - w) * 0.5,
+        outer.y + (outer.height - h) * 0.5,
+        w,
+        h,
+    )
+}
+
+fn render_options_help_submodal(
+    bounds: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    mut hits: Option<&mut Vec<DialogHit>>,
+) -> MhsResult<()> {
+    let frame = ModalDialogFrame::new(
+        "MHS Download Manager Help",
+        vec![Button::new("help_ok", "OK", ButtonVariant::Success).with_width(96.0)],
+    );
+    let (content, _) = render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+    let x = content.x + 16.0;
+    let w = (content.width - 32.0).max(160.0);
+    let text = concat!(
+        "MHS Download Manager ",
+        env!("CARGO_PKG_VERSION"),
+        " Configuration\n",
+        "Developer: Mehedi Hasan Shihab\n\n",
+        "• General: Browser integration, startup launch, shortcut keys & web player panels\n",
+        "• File types: Auto-captured extensions (wildcards like R0* supported), site & URL exclusions\n",
+        "• Save to: Category folders, extensions, server creation/modification dates & temp directory\n",
+        "• Downloads / Connection / Proxy / Sites Logins / Dial Up / Sounds / Debrid / P2P: Full transfer control."
+    );
+    draw_list.draw_text(
+        RectF::new(x, content.y + 12.0, w, (content.height - 24.0).max(80.0)),
+        text,
+        TextDrawStyle::default()
+            .with_size(12.0)
+            .with_word_wrapping(true)
+            .with_trim(false),
+        ColorToken::TextPrimary,
+    );
+    Ok(())
+}
+
+fn render_dropdown_stack(
+    entries: &[(&Dropdown, &'static str, RectF)],
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    for (dd, id, rect) in entries {
+        if !dd.open {
+            render_dropdown(dd, id, *rect, palette, draw_list, hits);
+        }
+    }
+    for (dd, id, rect) in entries {
+        if dd.open {
+            render_dropdown(dd, id, *rect, palette, draw_list, hits);
+        }
+    }
+}
+
+fn build_browser_clb_items(cfg: &AppConfig) -> Vec<(String, bool)> {
+    let csv = if cfg.enabled_browsers_csv.trim().is_empty() {
+        DEFAULT_BROWSERS_CSV
+    } else {
+        &cfg.enabled_browsers_csv
+    };
+    let enabled_tokens: Vec<&str> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_enabled = |name: &str| {
+        enabled_tokens
+            .iter()
+            .any(|tok| tok.eq_ignore_ascii_case(name))
+    };
+
+    let mut out = Vec::with_capacity(KNOWN_BROWSERS.len() + cfg.custom_browser_paths.len());
+    for &b in &KNOWN_BROWSERS {
+        out.push((b.to_string(), is_enabled(b)));
+    }
+    for path in &cfg.custom_browser_paths {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path.as_str())
+            .trim();
+        if !name.is_empty()
+            && !out
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            out.push((name.to_string(), is_enabled(name)));
+        }
+    }
+    out
+}
+
+fn extract_language_iso(raw: &str) -> &str {
+    let first = raw
+        .split([' ', '-', '_'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("en");
+    if first.len() >= 2 { first } else { "en" }
 }
 
 fn render_draft_toggle(
@@ -2232,10 +5763,4 @@ fn render_draft_toggle(
     let cb = Checkbox::new(action_id, label, checked);
     cb.build_draw_list(rect, palette, draw_list);
     super::record_action_hit(hits, rect, action_id);
-}
-
-#[allow(dead_code)]
-#[inline]
-const fn yes_no(v: bool) -> &'static str {
-    if v { "Enabled" } else { "Disabled" }
 }

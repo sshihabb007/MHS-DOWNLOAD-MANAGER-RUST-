@@ -1,4 +1,4 @@
-//! Single-row overflow-aware `TabStrip` eliminating WinForms multiline click-bounce.
+//! Overflow-aware single-row and Win32-style 2-row (`TCS_MULTILINE`) `TabStrip`.
 
 use mhs_core::error::MhsResult;
 use taffy::{Dimension, FlexDirection, FlexWrap, LengthPercentage, NodeId, Style};
@@ -48,13 +48,14 @@ enum TabHit {
     Tab(usize),
 }
 
-/// Single-row overflow-aware tab strip: tabs NEVER wrap to multiple rows and selection NEVER
-/// reorders tab items, eliminating the WinForms `SysTabControl32` multiline click-bounce bug.
+/// Tab strip supporting both single-row overflow scrolling and fixed-split 2-row multiline
+/// (`TCS_MULTILINE` row-swapping without click-bounce).
 #[derive(Debug)]
 pub struct TabStrip {
     tabs: Vec<TabItem>,
     selected_index: usize,
     hovered_index: Option<usize>,
+    multiline_split_index: Option<usize>,
     scroll_offset_x: f32,
     total_content_width: f32,
     overflowing: bool,
@@ -64,7 +65,7 @@ pub struct TabStrip {
     tab_rects: Vec<RectF>,
     viewport_rect: RectF,
     hitboxes: Vec<Hitbox<TabHit>>,
-    last_layout_bounds: Option<(RectF, u32)>,
+    last_layout_key: Option<(RectF, u32, Option<usize>, Option<usize>)>,
     last_scale: f32,
 }
 
@@ -74,6 +75,7 @@ impl TabStrip {
             tabs,
             selected_index: 0,
             hovered_index: None,
+            multiline_split_index: None,
             scroll_offset_x: 0.0,
             total_content_width: 0.0,
             overflowing: false,
@@ -83,9 +85,32 @@ impl TabStrip {
             tab_rects: Vec::new(),
             viewport_rect: RectF::default(),
             hitboxes: Vec::new(),
-            last_layout_bounds: None,
+            last_layout_key: None,
             last_scale: 1.0,
         }
+    }
+
+    pub fn with_multiline_split(mut self, split_index: Option<usize>) -> Self {
+        self.set_multiline_split(split_index);
+        self
+    }
+
+    pub fn set_multiline_split(&mut self, split_index: Option<usize>) {
+        if self.multiline_split_index != split_index {
+            self.multiline_split_index = split_index;
+            self.last_layout_key = None;
+        }
+    }
+
+    #[inline]
+    pub fn multiline_split_index(&self) -> Option<usize> {
+        self.multiline_split_index
+    }
+
+    #[inline]
+    fn active_multiline_split(&self) -> Option<usize> {
+        self.multiline_split_index
+            .filter(|&split| split > 0 && split < self.tabs.len())
     }
 
     #[inline]
@@ -96,6 +121,11 @@ impl TabStrip {
     #[inline]
     pub fn selected_index(&self) -> usize {
         self.selected_index
+    }
+
+    #[inline]
+    pub fn hovered_index(&self) -> Option<usize> {
+        self.hovered_index
     }
 
     #[inline]
@@ -122,7 +152,27 @@ impl TabStrip {
         self.hovered_index = index.filter(|&i| i < self.tabs.len());
     }
 
-    /// Computes single-row `taffy` tab rectangles without ever wrapping or reordering tabs.
+    /// Hit-tests which tab (if any) lies under `(x, y)` without mutating selection state.
+    pub fn hit_test_hover(&mut self, x: f32, y: f32, bounds: RectF) -> Option<usize> {
+        let _ = self.layout(bounds, self.last_scale);
+        hit_test(&self.hitboxes, x, y).and_then(|hit| match hit {
+            TabHit::Tab(idx) => Some(idx),
+            TabHit::ScrollLeft | TabHit::ScrollRight => None,
+        })
+    }
+
+    /// Updates [`TabStrip::hovered_index`] from pointer coordinates and reports whether hover changed.
+    pub fn update_hover(&mut self, x: f32, y: f32, bounds: RectF) -> bool {
+        let next = self.hit_test_hover(x, y, bounds);
+        if next != self.hovered_index {
+            self.hovered_index = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes single-row or 2-row multiline `taffy` tab rectangles without ever reordering `tabs`.
     pub fn layout(&mut self, bounds: RectF, scale: f32) -> MhsResult<()> {
         let safe_scale = if scale.is_finite() && scale > 0.05 {
             scale
@@ -131,9 +181,19 @@ impl TabStrip {
         };
         let scale_key = (safe_scale * 1000.0).round() as u32;
         self.last_scale = safe_scale;
-        if self.last_layout_bounds == Some((bounds, scale_key))
-            && self.tab_rects.len() == self.tabs.len()
-        {
+
+        let active_split = self.active_multiline_split();
+        let active_row_key = active_split.map(|split| usize::from(self.selected_index >= split));
+        let layout_key = (bounds, scale_key, active_split, active_row_key);
+
+        if self.last_layout_key == Some(layout_key) && self.tab_rects.len() == self.tabs.len() {
+            self.rebuild_hitboxes(bounds);
+            return Ok(());
+        }
+
+        if let Some(split) = active_split {
+            self.layout_multiline(bounds, safe_scale, split)?;
+            self.last_layout_key = Some(layout_key);
             self.rebuild_hitboxes(bounds);
             return Ok(());
         }
@@ -212,8 +272,120 @@ impl TabStrip {
 
         let max_scroll = self.max_scroll();
         self.scroll_offset_x = self.scroll_offset_x.clamp(0.0, max_scroll);
-        self.last_layout_bounds = Some((bounds, scale_key));
+        self.last_layout_key = Some(layout_key);
         self.rebuild_hitboxes(bounds);
+        Ok(())
+    }
+
+    fn layout_multiline(&mut self, bounds: RectF, safe_scale: f32, split: usize) -> MhsResult<()> {
+        self.engine.clear();
+        self.tab_nodes.clear();
+        self.tab_rects.clear();
+        self.tab_rects.resize(self.tabs.len(), RectF::default());
+
+        let row_h = (bounds.height * 0.5).max(16.0);
+        let active_in_b = self.selected_index >= split;
+        let (top_range, bot_range) = if active_in_b {
+            (0..split, split..self.tabs.len())
+        } else {
+            (split..self.tabs.len(), 0..split)
+        };
+
+        let make_row = |engine: &mut TaffyLayoutEngine,
+                        tab_nodes: &mut Vec<NodeId>,
+                        range: std::ops::Range<usize>|
+         -> MhsResult<(NodeId, Vec<(usize, NodeId)>)> {
+            let mut pairs = Vec::with_capacity(range.len());
+            let mut nodes = Vec::with_capacity(range.len());
+            for idx in range {
+                let title_len = self.tabs[idx].title.chars().count() as f32;
+                let est_w = (title_len * 6.8 + 20.0).max(80.0);
+                let node = engine.new_leaf(Style {
+                    size: taffy::Size {
+                        width: Dimension::Length(est_w),
+                        height: Dimension::Length(row_h),
+                    },
+                    flex_grow: 1.0,
+                    flex_shrink: 1.0,
+                    ..Default::default()
+                })?;
+                tab_nodes.push(node);
+                pairs.push((idx, node));
+                nodes.push(node);
+            }
+            let row = engine.new_with_children(
+                Style {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::NoWrap,
+                    gap: taffy::Size {
+                        width: LengthPercentage::Length(2.0),
+                        height: LengthPercentage::Length(0.0),
+                    },
+                    size: taffy::Size {
+                        width: Dimension::Percent(1.0),
+                        height: Dimension::Length(row_h),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+                &nodes,
+            )?;
+            Ok((row, pairs))
+        };
+
+        let (top_row, top_pairs) = make_row(&mut self.engine, &mut self.tab_nodes, top_range)?;
+        let (bot_row, bot_pairs) = make_row(&mut self.engine, &mut self.tab_nodes, bot_range)?;
+        let root = self.engine.new_with_children(
+            Style {
+                flex_direction: FlexDirection::Column,
+                size: taffy::Size {
+                    width: Dimension::Length(bounds.width),
+                    height: Dimension::Length(bounds.height),
+                },
+                ..Default::default()
+            },
+            &[top_row, bot_row],
+        )?;
+        self.root_node = Some(root);
+
+        self.engine
+            .compute_layout(root, bounds.width, bounds.height)?;
+        let root_origin = self
+            .engine
+            .node_rect_at(root, bounds.x, bounds.y, safe_scale)?;
+
+        let mut collected = Vec::new();
+        self.engine.collect_child_rects(
+            top_row,
+            root_origin.x,
+            root_origin.y,
+            safe_scale,
+            &mut collected,
+        )?;
+        for ((tab_idx, _), rect) in top_pairs.into_iter().zip(collected.iter().copied()) {
+            if let Some(slot) = self.tab_rects.get_mut(tab_idx) {
+                *slot = rect;
+            }
+        }
+
+        collected.clear();
+        self.engine.collect_child_rects(
+            bot_row,
+            root_origin.x,
+            root_origin.y,
+            safe_scale,
+            &mut collected,
+        )?;
+        for ((tab_idx, _), rect) in bot_pairs.into_iter().zip(collected.iter().copied()) {
+            if let Some(slot) = self.tab_rects.get_mut(tab_idx) {
+                *slot = rect;
+            }
+        }
+
+        self.total_content_width = bounds.width;
+        self.overflowing = false;
+        self.scroll_offset_x = 0.0;
+        self.viewport_rect = bounds;
         Ok(())
     }
 
@@ -345,13 +517,16 @@ impl TabStrip {
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
         self.layout(bounds, palette.scale_factor())?;
-        draw_list.fill_rect(bounds, ColorToken::BackgroundSidebar);
-        draw_list.draw_line(
-            PointF::new(bounds.x, bounds.bottom() - 0.5),
-            PointF::new(bounds.right(), bounds.bottom() - 0.5),
-            1.0,
-            ColorToken::Border,
-        );
+        let multiline = self.active_multiline_split().is_some();
+        draw_list.fill_rect(bounds, ColorToken::TabStripCanvas);
+        if !multiline {
+            draw_list.draw_line(
+                PointF::new(bounds.x, bounds.bottom() - 0.5),
+                PointF::new(bounds.right(), bounds.bottom() - 0.5),
+                1.0,
+                ColorToken::TabFrameBorder,
+            );
+        }
 
         let shift_x = if self.overflowing {
             SCROLL_ARROW_WIDTH - self.scroll_offset_x
@@ -365,7 +540,7 @@ impl TabStrip {
             let pill = RectF::new(
                 base.x + shift_x + 1.0,
                 base.y + 2.0,
-                (base.width - 2.0).max(8.0),
+                (base.width - 3.0).max(8.0),
                 (base.height - 3.0).max(8.0),
             );
             if pill.right() < self.viewport_rect.x || pill.x > self.viewport_rect.right() {
@@ -375,17 +550,17 @@ impl TabStrip {
             let hovered = self.hovered_index == Some(i) && !active;
 
             if active {
-                draw_list.fill_rounded_rect(pill, 6.0, ColorToken::BackgroundCard);
-                draw_list.stroke_rounded_rect(pill, 6.0, 1.0, ColorToken::Border);
+                draw_list.fill_rounded_rect(pill, 6.0, ColorToken::TabActiveFill);
+                draw_list.stroke_rounded_rect(pill, 6.0, 1.0, ColorToken::TabActiveBorder);
                 let accent_bar = RectF::new(
                     pill.x + 8.0,
-                    pill.bottom() - 2.5,
+                    pill.bottom() - 2.0,
                     (pill.width - 16.0).max(4.0),
                     2.0,
                 );
-                draw_list.fill_rect(accent_bar, ColorToken::AccentPrimary);
+                draw_list.fill_rect(accent_bar, ColorToken::TabActiveUnderline);
             } else if hovered {
-                draw_list.fill_rounded_rect(pill, 6.0, ColorToken::CaptionButtonHover);
+                draw_list.fill_rounded_rect(pill, 6.0, ColorToken::TabHoverFill);
             }
 
             let fg = if !tab.enabled {
@@ -393,7 +568,7 @@ impl TabStrip {
             } else if active {
                 ColorToken::TextPrimary
             } else {
-                ColorToken::TextSecondary
+                ColorToken::TabInactiveText
             };
             draw_list.draw_text(
                 pill.inset(6.0, 0.0),

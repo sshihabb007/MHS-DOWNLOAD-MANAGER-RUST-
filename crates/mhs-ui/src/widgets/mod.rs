@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1Brush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1Brush,
     ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
 };
 use windows::core::{
@@ -35,7 +36,7 @@ use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 pub use layout::{
     Hitbox, TaffyLayoutEngine, any_hitboxes_overlap, rects_overlap, snap_rect_to_pixels,
 };
-pub use ribbon::{QueueDropdownItem, RibbonActionId, RibbonBar, RibbonHit};
+pub use ribbon::{QueueDropdownItem, RibbonActionId, RibbonBar, RibbonDropdownAction, RibbonHit};
 pub use segment_map::{
     MAX_HTTP_SEGMENTS, PieceState, SegmentMapBar, SegmentRect, SegmentVisualState,
     TORRENT_BITMAP_BUCKETS,
@@ -44,8 +45,9 @@ pub use sidebar::{LocalStorageCard, SidebarFilterId, SidebarHit, TransfersSideba
 pub use sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
 pub use tabs::{TabItem, TabNavKey, TabStrip};
 pub use text_input::{
-    Button, ButtonVariant, Checkbox, ClipboardBackend, Dropdown, MemoryClipboard, ModalDialogFrame,
-    Slider, TextInput, TextInputKey, Win32Clipboard,
+    Button, ButtonVariant, Checkbox, CheckedListBox, ClipboardBackend, Dropdown, MemoryClipboard,
+    ModalDialogFrame, Slider, TextInput, TextInputKey, Win32Clipboard, draw_group_box,
+    draw_section_banner,
 };
 pub use uia::{UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState, UiaTreeSnapshot};
 pub use virtual_grid::{
@@ -210,6 +212,40 @@ pub struct PointRange {
     pub len: u32,
 }
 
+/// Vertical 3-stop linear gradient (`0.0`, `0.52`, `1.0`) specification inside [`DrawCommand`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearGradientSpec {
+    pub top: [f32; 4],
+    pub mid: [f32; 4],
+    pub bot: [f32; 4],
+    pub bounds: RectF,
+}
+
+impl LinearGradientSpec {
+    #[inline]
+    pub const fn new(top: [f32; 4], mid: [f32; 4], bot: [f32; 4], bounds: RectF) -> Self {
+        Self {
+            top,
+            mid,
+            bot,
+            bounds,
+        }
+    }
+
+    #[inline]
+    pub const fn from_ribbon(
+        grad: crate::theme_runtime::RibbonIconGradient,
+        bounds: RectF,
+    ) -> Self {
+        Self {
+            top: grad.top,
+            mid: grad.mid,
+            bot: grad.bot,
+            bounds,
+        }
+    }
+}
+
 /// Allocation-free copyable text style stored inside [`DrawCommand::DrawText`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextDrawStyle {
@@ -220,6 +256,7 @@ pub struct TextDrawStyle {
     pub rtl: bool,
     pub word_wrapping: bool,
     pub trim_ellipsis: bool,
+    pub underline_char: Option<u32>,
 }
 
 impl Default for TextDrawStyle {
@@ -232,6 +269,7 @@ impl Default for TextDrawStyle {
             rtl: false,
             word_wrapping: false,
             trim_ellipsis: true,
+            underline_char: None,
         }
     }
 }
@@ -254,6 +292,16 @@ impl TextDrawStyle {
 
     pub const fn with_trim(mut self, trim_ellipsis: bool) -> Self {
         self.trim_ellipsis = trim_ellipsis;
+        self
+    }
+
+    pub const fn with_word_wrapping(mut self, word_wrapping: bool) -> Self {
+        self.word_wrapping = word_wrapping;
+        self
+    }
+
+    pub const fn with_underline_char(mut self, underline_char: Option<u32>) -> Self {
+        self.underline_char = underline_char;
         self
     }
 }
@@ -295,6 +343,35 @@ pub enum DrawCommand {
     FillPolygon {
         points: PointRange,
         color: ThemeColor,
+    },
+    StrokePolylineGradient {
+        points: PointRange,
+        closed: bool,
+        stroke_width: f32,
+        round_caps: bool,
+        gradient: LinearGradientSpec,
+    },
+    StrokeRoundedRectGradient {
+        rect: RectF,
+        radius: f32,
+        stroke_width: f32,
+        gradient: LinearGradientSpec,
+    },
+    StrokeEllipseGradient {
+        center: PointF,
+        rx: f32,
+        ry: f32,
+        stroke_width: f32,
+        gradient: LinearGradientSpec,
+    },
+    FillEllipseGradient {
+        center: PointF,
+        rx: f32,
+        ry: f32,
+        gradient: LinearGradientSpec,
+    },
+    DrawAppLogo {
+        rect: RectF,
     },
     DrawText {
         rect: RectF,
@@ -495,6 +572,139 @@ impl DrawList {
         });
     }
 
+    pub fn stroke_polyline_gradient(
+        &mut self,
+        points: &[PointF],
+        closed: bool,
+        stroke_width: f32,
+        round_caps: bool,
+        gradient: LinearGradientSpec,
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        let start = self.points_arena.len() as u32;
+        self.points_arena.extend_from_slice(points);
+        let len = (self.points_arena.len() as u32).saturating_sub(start);
+        self.commands.push(DrawCommand::StrokePolylineGradient {
+            points: PointRange { start, len },
+            closed,
+            stroke_width,
+            round_caps,
+            gradient,
+        });
+    }
+
+    #[inline]
+    pub fn stroke_rounded_rect_gradient(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        stroke_width: f32,
+        gradient: LinearGradientSpec,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::StrokeRoundedRectGradient {
+            rect,
+            radius,
+            stroke_width,
+            gradient,
+        });
+    }
+
+    #[inline]
+    pub fn stroke_ellipse_gradient(
+        &mut self,
+        center: PointF,
+        rx: f32,
+        ry: f32,
+        stroke_width: f32,
+        gradient: LinearGradientSpec,
+    ) {
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::StrokeEllipseGradient {
+            center,
+            rx,
+            ry,
+            stroke_width,
+            gradient,
+        });
+    }
+
+    #[inline]
+    pub fn fill_ellipse_gradient(
+        &mut self,
+        center: PointF,
+        rx: f32,
+        ry: f32,
+        gradient: LinearGradientSpec,
+    ) {
+        if rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::FillEllipseGradient {
+            center,
+            rx,
+            ry,
+            gradient,
+        });
+    }
+
+    #[inline]
+    pub fn draw_app_logo(&mut self, rect: RectF) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::DrawAppLogo { rect });
+    }
+
+    /// Parses WinForms-style `&Mnemonic` markers (`&Tasks` -> `"Tasks"`, `underline_char: Some(0)`,
+    /// `&&` -> literal `&`) directly into `text_arena` with zero heap allocation.
+    pub fn draw_text_mnemonic(
+        &mut self,
+        rect: RectF,
+        raw_text: &str,
+        mut style: TextDrawStyle,
+        color: impl Into<ThemeColor>,
+    ) {
+        if raw_text.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let start = self.text_arena.len() as u32;
+        let mut utf16_pos = 0u32;
+        let mut underline_pos = None;
+        let mut chars = raw_text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '&' {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    self.text_arena.push('&');
+                    utf16_pos = utf16_pos.saturating_add(1);
+                } else if underline_pos.is_none() && chars.peek().is_some() {
+                    underline_pos = Some(utf16_pos);
+                }
+            } else {
+                self.text_arena.push(ch);
+                utf16_pos = utf16_pos.saturating_add(ch.len_utf16() as u32);
+            }
+        }
+        let len = (self.text_arena.len() as u32).saturating_sub(start);
+        if len == 0 {
+            return;
+        }
+        style.underline_char = underline_pos;
+        self.commands.push(DrawCommand::DrawText {
+            rect,
+            text: TextRange { start, len },
+            style,
+            color: color.into(),
+        });
+    }
+
     #[inline]
     pub fn draw_text(
         &mut self,
@@ -664,7 +874,7 @@ pub fn render_draw_list(
                     continue;
                 }
                 let factory = get_or_init_factory(dc, &mut cached_factory)?;
-                let path = build_path_geometry(factory, pts, false, &mut vec2_scratch)?;
+                let path = build_path_geometry(factory, pts, false, false, &mut vec2_scratch)?;
                 let geom: &ID2D1Geometry = (&path).into();
                 let brush: &ID2D1Brush = brushes
                     .get_or_create_on_context(dc, color.resolve(palette))?
@@ -679,13 +889,138 @@ pub fn render_draw_list(
                     continue;
                 }
                 let factory = get_or_init_factory(dc, &mut cached_factory)?;
-                let path = build_path_geometry(factory, pts, true, &mut vec2_scratch)?;
+                let path = build_path_geometry(factory, pts, true, true, &mut vec2_scratch)?;
                 let geom: &ID2D1Geometry = (&path).into();
                 let brush: &ID2D1Brush = brushes
                     .get_or_create_on_context(dc, color.resolve(palette))?
                     .into();
                 unsafe {
                     dc.FillGeometry(geom, brush, None);
+                }
+            }
+            DrawCommand::StrokePolylineGradient {
+                points,
+                closed,
+                stroke_width,
+                round_caps,
+                gradient,
+            } => {
+                let pts = draw_list.points_slice(points);
+                if pts.len() < 2 {
+                    continue;
+                }
+                let factory = get_or_init_factory(dc, &mut cached_factory)?;
+                let path = build_path_geometry(factory, pts, false, closed, &mut vec2_scratch)?;
+                let geom: &ID2D1Geometry = (&path).into();
+                let stroke_style = if round_caps {
+                    Some(brushes.get_or_create_round_stroke_style(factory)?)
+                } else {
+                    None
+                };
+                let grad_brush: &ID2D1Brush = brushes
+                    .get_or_create_vertical_gradient_on_context(
+                        dc,
+                        gradient.top,
+                        gradient.mid,
+                        gradient.bot,
+                        gradient.bounds.to_d2d(),
+                    )?
+                    .into();
+                unsafe {
+                    dc.DrawGeometry(
+                        geom,
+                        grad_brush,
+                        stroke_width.max(0.5),
+                        stroke_style.as_ref(),
+                    );
+                }
+            }
+            DrawCommand::StrokeRoundedRectGradient {
+                rect,
+                radius,
+                stroke_width,
+                gradient,
+            } => {
+                let rr = rect.to_d2d_rounded(radius);
+                let factory = get_or_init_factory(dc, &mut cached_factory)?;
+                let stroke_style = brushes.get_or_create_round_stroke_style(factory)?;
+                let grad_brush: &ID2D1Brush = brushes
+                    .get_or_create_vertical_gradient_on_context(
+                        dc,
+                        gradient.top,
+                        gradient.mid,
+                        gradient.bot,
+                        gradient.bounds.to_d2d(),
+                    )?
+                    .into();
+                unsafe {
+                    dc.DrawRoundedRectangle(&rr, grad_brush, stroke_width.max(0.5), &stroke_style);
+                }
+            }
+            DrawCommand::StrokeEllipseGradient {
+                center,
+                rx,
+                ry,
+                stroke_width,
+                gradient,
+            } => {
+                let ellipse = D2D1_ELLIPSE {
+                    point: to_d2d_vec2(center.x, center.y),
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                let factory = get_or_init_factory(dc, &mut cached_factory)?;
+                let stroke_style = brushes.get_or_create_round_stroke_style(factory)?;
+                let grad_brush: &ID2D1Brush = brushes
+                    .get_or_create_vertical_gradient_on_context(
+                        dc,
+                        gradient.top,
+                        gradient.mid,
+                        gradient.bot,
+                        gradient.bounds.to_d2d(),
+                    )?
+                    .into();
+                unsafe {
+                    dc.DrawEllipse(&ellipse, grad_brush, stroke_width.max(0.5), &stroke_style);
+                }
+            }
+            DrawCommand::FillEllipseGradient {
+                center,
+                rx,
+                ry,
+                gradient,
+            } => {
+                let ellipse = D2D1_ELLIPSE {
+                    point: to_d2d_vec2(center.x, center.y),
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                let grad_brush: &ID2D1Brush = brushes
+                    .get_or_create_vertical_gradient_on_context(
+                        dc,
+                        gradient.top,
+                        gradient.mid,
+                        gradient.bot,
+                        gradient.bounds.to_d2d(),
+                    )?
+                    .into();
+                unsafe {
+                    dc.FillEllipse(&ellipse, grad_brush);
+                }
+            }
+            DrawCommand::DrawAppLogo { rect } => {
+                let bmp1 = brushes.get_or_create_app_logo_on_context(dc)?;
+                let base_bmp: &ID2D1Bitmap = bmp1;
+                let dst = rect.to_d2d();
+                unsafe {
+                    dc.DrawBitmap(
+                        base_bmp,
+                        Some(&dst),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        None,
+                        None,
+                    );
                 }
             }
             DrawCommand::DrawText {
@@ -705,8 +1040,13 @@ pub fn render_draw_list(
                 dwrite_style.rtl = style.rtl;
                 dwrite_style.word_wrapping = style.word_wrapping;
                 dwrite_style.trim_ellipsis = style.trim_ellipsis;
+                dwrite_style.underline_char = style.underline_char;
 
-                let y_offset = ((rect.height - dwrite_style.font_size * 1.35) * 0.5).max(0.0);
+                let y_offset = if dwrite_style.word_wrapping {
+                    0.0
+                } else {
+                    ((rect.height - dwrite_style.font_size * 1.35) * 0.5).max(0.0)
+                };
                 let layout = fonts.create_text_layout(
                     s,
                     &dwrite_style,
@@ -771,6 +1111,7 @@ fn build_path_geometry(
     factory: &ID2D1Factory,
     pts: &[PointF],
     filled: bool,
+    closed: bool,
     scratch: &mut Vec<RawVec2>,
 ) -> MhsResult<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
     let path = unsafe { factory.CreatePathGeometry() }
@@ -788,7 +1129,7 @@ fn build_path_geometry(
     } else {
         D2D1_FIGURE_BEGIN_HOLLOW
     };
-    let end_mode = if filled {
+    let end_mode = if filled || closed {
         D2D1_FIGURE_END_CLOSED
     } else {
         D2D1_FIGURE_END_OPEN
