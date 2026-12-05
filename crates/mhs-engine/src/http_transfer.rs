@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use mhs_core::rate_limit::GcraLimiter;
 pub use mhs_net::{
     HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
     is_real_googlevideo_domain, is_unexpected_html_error_payload, sanitize_googlevideo_url,
+    sanitize_media_cdn_url,
 };
 use mhs_win32::{SparsePartFile, has_reparse_point_in_path, move_file_atomic};
 use reqwest::Method;
@@ -92,6 +93,7 @@ pub struct TransferOutcome {
     pub fell_back_to_single_stream: bool,
     pub restarted_from_overlap_mismatch: bool,
     pub steals_performed: usize,
+    pub redirected_hls_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -410,6 +412,20 @@ impl DynamicSegmentEngine {
         cancel: CancellationToken,
         progress_cb: Option<ProgressCallback>,
     ) -> MhsResult<TransferOutcome> {
+        self.download_item_with_relay_policy(item, cancel, progress_cb, false)
+            .await
+    }
+
+    /// Executes a complete HTTP(S) download with explicit control over whether non-mobile
+    /// `googlevideo.com` `401`/`403` errors may fall back to [`BrowserRelayHub`] (used after
+    /// InnerTube URL refresh has already been attempted).
+    pub async fn download_item_with_relay_policy(
+        &self,
+        item: &mut DownloadItem,
+        cancel: CancellationToken,
+        progress_cb: Option<ProgressCallback>,
+        allow_googlevideo_relay: bool,
+    ) -> MhsResult<TransferOutcome> {
         if cancel.is_cancelled() {
             return Err(MhsError::Cancelled);
         }
@@ -456,6 +472,12 @@ impl DynamicSegmentEngine {
         }
         item.part_file_path = part_path.to_string_lossy().into_owned();
 
+        // Media CDN URL sanitization (fbcdn.net / cdninstagram.com bytestart/byteend/alr)
+        let sanitized_cdn = sanitize_media_cdn_url(&item.url);
+        if sanitized_cdn != item.url {
+            item.url = sanitized_cdn;
+        }
+
         // GoogleVideo URL sanitization before probe/transfer
         if is_googlevideo_url(&item.url) {
             let (clean, clen) = sanitize_googlevideo_url(&item.url);
@@ -481,17 +503,33 @@ impl DynamicSegmentEngine {
         }
 
         let mut effective_url = if !probe.final_url.is_empty() {
-            probe.final_url.clone()
+            sanitize_media_cdn_url(&probe.final_url)
         } else {
             item.url.clone()
         };
 
+        let has_existing_progress =
+            item.downloaded_bytes > 0 || item.segments.iter().any(|s| s.downloaded_bytes > 0);
         let mut direct_relay_fallback_status: Option<u16> = None;
         if probe.success {
             if probe.status_code != 200 && probe.status_code != 206 {
                 return Err(MhsError::HttpStatus {
                     status: probe.status_code,
                     message: format!("HTTP {}", probe.status_code),
+                });
+            }
+            if probe.is_hls_playlist || effective_url.to_ascii_lowercase().contains(".m3u8") {
+                item.url = effective_url.clone();
+                item.is_hls_stream = true;
+                return Ok(TransferOutcome {
+                    target_path,
+                    total_bytes: 0,
+                    sha256_hex: String::new(),
+                    used_browser_relay: false,
+                    fell_back_to_single_stream: false,
+                    restarted_from_overlap_mismatch: false,
+                    steals_performed: 0,
+                    redirected_hls_url: Some(effective_url),
                 });
             }
             if probe.is_html_page
@@ -502,75 +540,92 @@ impl DynamicSegmentEngine {
                     &[],
                 )
             {
-                return Err(MhsError::Io(io::Error::other(format!(
-                    "Server returned an HTML error or login page instead of the requested file ({})",
-                    item.file_name
-                ))));
-            }
-
-            // RFC 9110 Validator Check on Resume (Strong ETag + Last-Modified + Content-Length)
-            let probe_host = Url::parse(&effective_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default();
-            let has_existing_progress =
-                item.downloaded_bytes > 0 || item.segments.iter().any(|s| s.downloaded_bytes > 0);
-            if has_existing_progress {
-                let same_host =
-                    item.etag_host.is_empty() || item.etag_host.eq_ignore_ascii_case(&probe_host);
-                let strong_etag_mismatch = same_host
-                    && !item.etag.is_empty()
-                    && !probe.etag.is_empty()
-                    && !is_weak_etag(&item.etag)
-                    && !is_weak_etag(&probe.etag)
-                    && item.etag != probe.etag;
-                let last_mod_mismatch = same_host
-                    && item.etag.is_empty()
-                    && !item.server_last_modified.is_empty()
-                    && !probe.last_modified.is_empty()
-                    && item.server_last_modified != probe.last_modified;
-                let length_mismatch = item.total_bytes > 0
-                    && probe.content_length > 0
-                    && item.total_bytes != probe.content_length;
-
-                if strong_etag_mismatch || last_mod_mismatch || length_mismatch {
-                    item.segments.clear();
-                    item.downloaded_bytes = 0;
-                    item.total_bytes = if probe.content_length >= 0 {
-                        probe.content_length
-                    } else {
-                        -1
-                    };
-                    remove_part_file_strict(&part_path)?;
+                if item.source_tab_id >= 0 && !is_real_googlevideo_domain(&effective_url) {
+                    direct_relay_fallback_status = Some(probe.status_code);
+                } else {
+                    return Err(MhsError::Io(io::Error::other(format!(
+                        "Server returned an HTML error or login page instead of the requested file ({})",
+                        item.file_name
+                    ))));
                 }
-            }
+            } else {
+                // RFC 9110 Validator Check on Resume (Strong ETag + Last-Modified + Content-Length)
+                let probe_host = Url::parse(&effective_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                if has_existing_progress {
+                    let same_host = item.etag_host.is_empty()
+                        || item.etag_host.eq_ignore_ascii_case(&probe_host);
+                    let strong_etag_mismatch = same_host
+                        && !item.etag.is_empty()
+                        && !probe.etag.is_empty()
+                        && !is_weak_etag(&item.etag)
+                        && !is_weak_etag(&probe.etag)
+                        && item.etag != probe.etag;
+                    let last_mod_mismatch = same_host
+                        && item.etag.is_empty()
+                        && !item.server_last_modified.is_empty()
+                        && !probe.last_modified.is_empty()
+                        && item.server_last_modified != probe.last_modified;
+                    let length_mismatch = item.total_bytes > 0
+                        && probe.content_length > 0
+                        && item.total_bytes != probe.content_length;
 
-            if !probe.etag.trim().is_empty() {
-                item.etag = probe.etag.clone();
-                item.etag_host = probe_host;
-            }
-            if item.expected_checksum.trim().is_empty()
-                && let Some(ref digest) = probe.digest_spec
-            {
-                item.expected_checksum = format!("{}:{}", digest.algo.prefix_name(), digest.hex);
-            }
-            if !probe.server_ip.is_empty() {
-                item.server_ip = probe.server_ip.clone();
-                item.server_country_code = probe.server_country_code.clone();
-            }
-            if item.total_bytes <= 0 && probe.content_length >= 0 {
-                item.total_bytes = probe.content_length;
-            }
-            item.resume_supported = probe.accepts_ranges && item.total_bytes > 0;
-            if !probe.last_modified.trim().is_empty() {
-                item.server_last_modified = probe.last_modified.clone();
-            }
-            if is_placeholder_filename(&item.file_name) && !probe.suggested_file_name.is_empty() {
-                let suggested = sanitize_file_name(&probe.suggested_file_name);
-                let new_target = resolve_path_strictly_under_root(&save_dir, &suggested)?;
-                if !has_reparse_point_in_path(&new_target) {
-                    item.file_name = suggested;
-                    target_path = new_target;
+                    if strong_etag_mismatch || last_mod_mismatch || length_mismatch {
+                        item.segments.clear();
+                        item.downloaded_bytes = 0;
+                        item.total_bytes = if probe.content_length >= 0 {
+                            probe.content_length
+                        } else {
+                            -1
+                        };
+                        remove_part_file_strict(&part_path)?;
+                    } else if item.total_bytes <= 0 && probe.content_length >= 0 {
+                        item.total_bytes = probe.content_length;
+                    }
+                } else if probe.content_length >= 0 {
+                    // Fresh download: unconditionally replace any pre-populated extension
+                    // bitrate estimate with the authoritative server Content-Length.
+                    item.total_bytes = probe.content_length;
+                    if !item.segments.is_empty() {
+                        item.segments.clear();
+                    }
+                } else {
+                    // Fresh download with unknown/chunked length: clear any stale estimate so
+                    // we never clamp, zero-pad, or fail 206 Content-Range checks falsely.
+                    item.total_bytes = -1;
+                    if !item.segments.is_empty() {
+                        item.segments.clear();
+                    }
+                }
+
+                if !probe.etag.trim().is_empty() {
+                    item.etag = probe.etag.clone();
+                    item.etag_host = probe_host;
+                }
+                if item.expected_checksum.trim().is_empty()
+                    && let Some(ref digest) = probe.digest_spec
+                {
+                    item.expected_checksum =
+                        format!("{}:{}", digest.algo.prefix_name(), digest.hex);
+                }
+                if !probe.server_ip.is_empty() {
+                    item.server_ip = probe.server_ip.clone();
+                    item.server_country_code = probe.server_country_code.clone();
+                }
+                item.resume_supported = probe.accepts_ranges && item.total_bytes > 0;
+                if !probe.last_modified.trim().is_empty() {
+                    item.server_last_modified = probe.last_modified.clone();
+                }
+                if is_placeholder_filename(&item.file_name) && !probe.suggested_file_name.is_empty()
+                {
+                    let suggested = sanitize_file_name(&probe.suggested_file_name);
+                    let new_target = resolve_path_strictly_under_root(&save_dir, &suggested)?;
+                    if !has_reparse_point_in_path(&new_target) {
+                        item.file_name = suggested;
+                        target_path = new_target;
+                    }
                 }
             }
         } else {
@@ -578,10 +633,27 @@ impl DynamicSegmentEngine {
                 item.server_ip = probe.server_ip.clone();
                 item.server_country_code = probe.server_country_code.clone();
             }
-            if matches!(probe.status_code, 401 | 403)
-                && item.source_tab_id >= 0
-                && !is_direct_mobile_googlevideo_url(&effective_url)
-            {
+            if !has_existing_progress {
+                item.total_bytes = -1;
+                if !item.segments.is_empty() {
+                    item.segments.clear();
+                }
+            }
+            let is_gv = is_real_googlevideo_domain(&effective_url);
+            if matches!(probe.status_code, 401 | 403) && is_gv && !allow_googlevideo_relay {
+                return Err(MhsError::HttpStatus {
+                    status: probe.status_code,
+                    message: format!("HTTP {}", probe.status_code),
+                });
+            }
+            let relay_eligible_status = if !is_gv {
+                matches!(probe.status_code, 401 | 403 | 429 | 503)
+            } else {
+                allow_googlevideo_relay
+                    && matches!(probe.status_code, 401 | 403)
+                    && !is_direct_mobile_googlevideo_url(&effective_url)
+            };
+            if relay_eligible_status && item.source_tab_id >= 0 {
                 direct_relay_fallback_status = Some(probe.status_code);
             }
         }
@@ -622,6 +694,7 @@ impl DynamicSegmentEngine {
                 fell_back_to_single_stream: false,
                 restarted_from_overlap_mismatch: false,
                 steals_performed: 0,
+                redirected_hls_url: None,
             });
         }
 
@@ -784,7 +857,7 @@ impl DynamicSegmentEngine {
                         open_part_file = Some(part_file);
                         break;
                     }
-                    Ok(CoordResult::Http200Fallback(resp_opt)) => {
+                    Ok(CoordResult::Http200Fallback(resp_opt, cl_opt)) => {
                         fell_back_to_single_stream = true;
                         item.resume_supported = false;
                         item.segments.clear();
@@ -792,6 +865,7 @@ impl DynamicSegmentEngine {
                         item.total_bytes = resp_opt
                             .as_ref()
                             .and_then(|r| r.content_length())
+                            .or(cl_opt)
                             .and_then(|cl| i64::try_from(cl).ok())
                             .unwrap_or(-1);
                         // Wipe any partial data before single-stream restart from byte 0
@@ -824,10 +898,11 @@ impl DynamicSegmentEngine {
                             }
                         );
                         drop(part_file);
-                        if is_auth_block
-                            && item.source_tab_id >= 0
-                            && !is_direct_mobile_googlevideo_url(&effective_url)
-                        {
+                        let can_relay_on_auth = item.source_tab_id >= 0
+                            && (!is_real_googlevideo_domain(&effective_url)
+                                || (allow_googlevideo_relay
+                                    && !is_direct_mobile_googlevideo_url(&effective_url)));
+                        if is_auth_block && can_relay_on_auth {
                             self.execute_relay_into_part(
                                 item,
                                 &effective_url,
@@ -898,6 +973,7 @@ impl DynamicSegmentEngine {
                 fell_back_to_single_stream,
                 restarted_from_overlap_mismatch,
                 steals_performed,
+                redirected_hls_url: None,
             });
         }
 
@@ -925,6 +1001,7 @@ impl DynamicSegmentEngine {
             fell_back_to_single_stream,
             restarted_from_overlap_mismatch,
             steals_performed,
+            redirected_hls_url: None,
         })
     }
 
@@ -1025,6 +1102,7 @@ impl DynamicSegmentEngine {
         let batch_cancel = params.cancel.child_token();
         let state_notify = Arc::new(Notify::new());
         let engine_start = Instant::now();
+        let discovered_total = Arc::new(AtomicU64::new(params.total_opt.unwrap_or(0)));
 
         let ctx = Arc::new(WorkerContext {
             http_client: self.http_client.clone(),
@@ -1076,6 +1154,7 @@ impl DynamicSegmentEngine {
             verify_resume_overlap: params.cfg.verify_resume_overlap,
             resume_supported: params.item.resume_supported,
             expected_total: params.total_opt,
+            discovered_total: discovered_total.clone(),
             item_limiter: params.item_limiter,
             global_limiter: self.global_limiter.clone(),
             host_throttle: self.host_throttle.clone(),
@@ -1253,10 +1332,10 @@ impl DynamicSegmentEngine {
                                 slot.state.store(SLOT_COMPLETED, Ordering::Release);
                             }
                         }
-                        WorkerExitReason::Http200Fallback(resp_opt) => {
+                        WorkerExitReason::Http200Fallback(resp_opt, cl_opt) => {
                             batch_cancel.cancel();
                             while workers.join_next().await.is_some() {}
-                            return Ok(CoordResult::Http200Fallback(resp_opt));
+                            return Ok(CoordResult::Http200Fallback(resp_opt, cl_opt));
                         }
                         WorkerExitReason::OverlapMismatch => {
                             batch_cancel.cancel();
@@ -1341,7 +1420,12 @@ impl DynamicSegmentEngine {
                             } else {
                                 (smoothed_bps * 0.65) + (inst_bps * 0.35)
                             };
-                            let eta_seconds = params.total_opt.and_then(|tot| {
+                            let effective_total_opt =
+                                params.total_opt.filter(|&t| t > 0).or_else(|| {
+                                    let d = discovered_total.load(Ordering::Acquire);
+                                    (d > 0).then_some(d)
+                                });
+                            let eta_seconds = effective_total_opt.and_then(|tot| {
                                 if tot > cur_bytes && smoothed_bps > 10.0 {
                                     Some(((tot - cur_bytes) as f64 / smoothed_bps) as i64)
                                 } else {
@@ -1350,7 +1434,7 @@ impl DynamicSegmentEngine {
                             });
                             pcb(TransferProgress {
                                 downloaded_bytes: cur_bytes,
-                                total_bytes: params.total_opt,
+                                total_bytes: effective_total_opt,
                                 speed_bps: smoothed_bps,
                                 eta_seconds,
                                 active_workers: active_workers.len(),
@@ -1389,11 +1473,17 @@ impl DynamicSegmentEngine {
             )));
         }
 
+        let completed_bytes = params.table.total_downloaded();
+        let disc_total = discovered_total.load(Ordering::Acquire);
+        if params.item.total_bytes <= 0 && disc_total > 0 && disc_total == completed_bytes {
+            params.item.total_bytes = i64::try_from(disc_total).unwrap_or(i64::MAX);
+        }
+
         if let Some(ref pcb) = params.progress_cb {
-            let completed_bytes = params.table.total_downloaded();
             let effective_total = params
                 .total_opt
                 .filter(|&t| t > 0)
+                .or((disc_total > 0 && disc_total == completed_bytes).then_some(disc_total))
                 .unwrap_or(completed_bytes);
             pcb(TransferProgress {
                 downloaded_bytes: effective_total,
@@ -1443,7 +1533,7 @@ struct CoordinatorParams<'a> {
 
 enum CoordResult {
     Completed { steals: usize },
-    Http200Fallback(Option<reqwest::Response>),
+    Http200Fallback(Option<reqwest::Response>, Option<u64>),
     OverlapMismatch,
 }
 
@@ -1468,6 +1558,7 @@ struct WorkerContext {
     verify_resume_overlap: bool,
     resume_supported: bool,
     expected_total: Option<u64>,
+    discovered_total: Arc<AtomicU64>,
     item_limiter: Option<Arc<GcraLimiter>>,
     global_limiter: Arc<GcraLimiter>,
     host_throttle: Arc<Mutex<HashMap<String, HostAdaptiveState>>>,
@@ -1484,7 +1575,7 @@ struct WorkerOutcome {
 enum WorkerExitReason {
     Completed,
     PreemptedOrShed,
-    Http200Fallback(Option<reqwest::Response>),
+    Http200Fallback(Option<reqwest::Response>, Option<u64>),
     OverlapMismatch,
     Failed(MhsError),
     Cancelled,
@@ -1712,6 +1803,10 @@ async fn run_segment_worker(
             });
         }
 
+        if status == 416 && ctx.resume_supported && ctx.table.total_downloaded() == 0 {
+            return WorkerExitReason::Http200Fallback(None, None);
+        }
+
         if !(200..300).contains(&status) {
             let err = MhsError::HttpStatus {
                 status,
@@ -1750,20 +1845,56 @@ async fn run_segment_worker(
                         && cl > expected_span
                     {
                         let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
-                        return WorkerExitReason::Http200Fallback(pass_resp);
+                        return WorkerExitReason::Http200Fallback(pass_resp, Some(cl));
                     }
                 }
             } else {
+                let cl_opt = resp.content_length();
                 let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
-                return WorkerExitReason::Http200Fallback(pass_resp);
+                return WorkerExitReason::Http200Fallback(pass_resp, cl_opt);
             }
         }
 
+        if !ctx.resume_supported
+            && status == 200
+            && ctx.expected_total.is_none_or(|t| t == 0)
+            && let Some(cl) = resp.content_length()
+            && cl > 0
+        {
+            ctx.discovered_total.store(cl, Ordering::Release);
+            ctx.state_notify.notify_one();
+        }
+
         if !ctx.resume_supported && status == 206 {
-            return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "server returned unexpected HTTP 206 Partial Content without Range request",
-            )));
+            let cr_header = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let Some((cr_start, cr_end, cr_total)) = cr_header.and_then(parse_content_range_header)
+            else {
+                return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "server returned HTTP 206 without Range request and missing/invalid Content-Range: {:?}",
+                        cr_header
+                    ),
+                )));
+            };
+            if cr_start != 0 || cr_total.is_some_and(|t| cr_end.saturating_add(1) != t) {
+                return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "server returned unexpected HTTP 206 Content-Range {cr_start}-{cr_end}/{cr_total:?} without Range request"
+                    ),
+                )));
+            }
+            if let Some(t) = cr_total
+                && t > 0
+                && ctx.expected_total.is_none_or(|e| e == 0)
+            {
+                ctx.discovered_total.store(t, Ordering::Release);
+                ctx.state_notify.notify_one();
+            }
         }
 
         if ctx.resume_supported && status == 206 {

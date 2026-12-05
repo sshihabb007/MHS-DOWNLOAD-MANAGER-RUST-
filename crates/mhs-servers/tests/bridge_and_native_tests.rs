@@ -1352,9 +1352,13 @@ async fn d3_sec05_native_messaging_framing_actions_autolaunch_and_installer_mute
     assert!(out_trunc_payload.is_empty());
 
     // 2. Start live Bridge server and test all framed Native Messaging actions
+    let yt_force_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let yt_force_flags_ref = yt_force_flags.clone();
     let hooks = BridgeHooks {
-        yt_streams_resolver: Some(Arc::new(|video_id, _visitor, _force| {
+        yt_streams_resolver: Some(Arc::new(move |video_id, _visitor, force| {
+            let flags = yt_force_flags_ref.clone();
             Box::pin(async move {
+                flags.lock().unwrap().push(force);
                 YouTubeStreamsReply {
                     ok: true,
                     video_id,
@@ -1401,6 +1405,9 @@ async fn d3_sec05_native_messaging_framing_actions_autolaunch_and_installer_mute
         r#"{"action":"yt-streams","videoId":"dQw4w9WgXcQ","visitorData":"abc"}"#,
     ));
     stdin_bytes.extend_from_slice(&encode_native_frame(
+        r#"{"action":"yt-streams","videoId":"dQw4w9WgXcQ","visitorData":"abc","force":true}"#,
+    ));
+    stdin_bytes.extend_from_slice(&encode_native_frame(
         r#"{"action":"capture","capture":{"url":"https://example.com/native.zip","fileName":"native.zip","addToQueueOnly":true}}"#,
     ));
     stdin_bytes.extend_from_slice(&encode_native_frame(
@@ -1421,7 +1428,7 @@ async fn d3_sec05_native_messaging_framing_actions_autolaunch_and_installer_mute
     .expect("native loop");
     assert_eq!(exit_code.0, 0);
     let replies = decode_native_frames(&exit_code.1);
-    assert_eq!(replies.len(), 9);
+    assert_eq!(replies.len(), 10);
     assert_eq!(replies[0]["ok"], json!(true));
     assert_eq!(replies[0]["port"], json!(port));
     assert_eq!(replies[1]["ok"], json!(true));
@@ -1429,12 +1436,15 @@ async fn d3_sec05_native_messaging_framing_actions_autolaunch_and_installer_mute
     assert_eq!(replies[2]["ok"], json!(true));
     assert_eq!(replies[2]["streams"].as_array().unwrap().len(), 1);
     assert_eq!(replies[3]["ok"], json!(true));
+    assert_eq!(replies[3]["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(*yt_force_flags.lock().unwrap(), vec![false, true]);
     assert_eq!(replies[4]["ok"], json!(true));
     assert_eq!(replies[5]["ok"], json!(true));
     assert_eq!(replies[6]["ok"], json!(true));
     assert_eq!(replies[7]["ok"], json!(true));
-    assert_eq!(replies[7]["integrationEnabled"], json!(false));
     assert_eq!(replies[8]["ok"], json!(true));
+    assert_eq!(replies[8]["integrationEnabled"], json!(false));
+    assert_eq!(replies[9]["ok"], json!(true));
     assert_eq!(launch_count.load(Ordering::SeqCst), 0);
 
     // Also test native "exit" action

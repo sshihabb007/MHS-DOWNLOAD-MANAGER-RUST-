@@ -108,6 +108,7 @@ struct NativeEnvelope {
     batch: Option<serde_json::Value>,
     video_id: Option<String>,
     visitor_data: Option<String>,
+    force: Option<bool>,
 }
 
 enum HeaderRead {
@@ -269,6 +270,9 @@ fn handle_yt_streams(env: &NativeEnvelope, options: &NativeHostOptions) -> Strin
     if !visitor_data.is_empty() {
         query.append_pair("visitorData", visitor_data);
     }
+    if env.force == Some(true) {
+        query.append_pair("force", "1");
+    }
     let path = format!("/shihab/yt-streams?{}", query.finish());
 
     let token = options
@@ -282,7 +286,7 @@ fn handle_yt_streams(env: &NativeEnvelope, options: &NativeHostOptions) -> Strin
         &path,
         token.as_deref(),
         None,
-        Duration::from_millis(3500),
+        Duration::from_millis(9000),
     ) && (status == 200 || status == 400)
         && serde_json::from_str::<serde_json::Value>(&body).is_ok()
     {

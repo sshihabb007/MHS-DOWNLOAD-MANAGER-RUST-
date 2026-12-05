@@ -32,6 +32,32 @@ document.addEventListener("DOMContentLoaded", async () => {
   const shihabPairStatusMsg = document.getElementById("shihabPairStatusMsg");
   const shihabHideFullscreenChk = document.getElementById("shihabHideFullscreenChk");
   let mehediLatestReleaseUrl = "";
+  const mehediExtVersion = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.0.0";
+
+  function shihabHandleSendDownloadAck(shihabAck) {
+    if (shihabAck && shihabAck.ok === true) {
+      return true;
+    }
+    if (shihabAck && shihabAck.__shihabTimedOut) {
+      mehediSub.textContent = "Timed out contacting mdm.exe — check if app is running";
+      return false;
+    }
+    if (shihabAck && shihabAck.__shihabDisconnected) {
+      mehediSub.textContent = "Extension worker disconnected — try again";
+      return false;
+    }
+    if (shihabAck && shihabAck.ok === false) {
+      const shihabErrText = String(shihabAck.message || shihabAck.mehediError || "").trim();
+      mehediSub.textContent = shihabErrText || `Offline — Launch mdm.exe v${mehediExtVersion}`;
+      if (/launch mdm\.exe|native host|offline/i.test(mehediSub.textContent)) {
+        shihabDot.classList.remove("online");
+      }
+      return false;
+    }
+    mehediSub.textContent = `Offline — Launch mdm.exe v${mehediExtVersion}`;
+    shihabDot.classList.remove("online");
+    return false;
+  }
 
   function shihabSendRuntimeMessageBounded(shihabPayload, mehediTimeoutMs) {
     const shihabLimit = Math.max(800, Number(mehediTimeoutMs || 3500));
@@ -226,14 +252,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       shihabDot.classList.remove("online");
       mehediSub.textContent = mehediIsPendingSync
         ? "Checking mdm.exe bridge..."
-        : "Offline — Launch mdm.exe v1.2.4";
+        : `Offline — Launch mdm.exe v${mehediExtVersion}`;
       shihabToggleBtn.textContent = mehediIsPendingSync ? "..." : "Offline";
     } else if (shihabRes.shihabAuthFailed) {
       shihabDot.classList.remove("online");
       mehediSub.textContent = "Native Host needed — open mdm.exe → Options → Register";
       shihabToggleBtn.textContent = "Auth";
     } else {
-      const mehediBridgeVer = (shihabRes.shihabBridgeInfo && shihabRes.shihabBridgeInfo.version) || "1.2.4";
+      const mehediBridgeVer = (shihabRes.shihabBridgeInfo && shihabRes.shihabBridgeInfo.version) || mehediExtVersion;
       shihabDot.classList.add("online");
       mehediSub.textContent = shihabRes.shihabEnabled
         ? `Connected · mdm.exe v${mehediBridgeVer}`
@@ -317,7 +343,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       mehediDiv.appendChild(shihabRightWrap);
 
       mehediDiv.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({
+        const shihabAck = await shihabSendRuntimeMessageBounded({
           shihabCmd: "mehedi_send_download_now",
           shihabUrl: shihabStream.shihabStreamUrl,
           shihabFileName: shihabRealFileName,
@@ -332,8 +358,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           shihabAudioCompanionBytes: shihabStream.shihabAudioCompanionBytes || -1,
           shihabQualityLabel: shihabStream.shihabQualityLabel || shihabStream.shihabResolution || (shihabIsAudio ? "Audio" : ""),
           shihabTabId: shihabActiveTabId
-        });
-        window.close();
+        }, 6500);
+        if (shihabHandleSendDownloadAck(shihabAck)) {
+          window.close();
+        }
       });
       shihabStreamsBox.appendChild(mehediDiv);
     }
@@ -380,15 +408,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     ) {
       return;
     }
-    await shihabSendRuntimeMessageBounded({
+    const shihabAck = await shihabSendRuntimeMessageBounded({
       shihabCmd: "mehedi_send_download_now",
       shihabUrl: mehediVal,
       mehediReferrer: mehediActiveTab ? mehediActiveTab.url : "",
       mehediTabTitle: mehediActiveTab ? mehediActiveTab.title : "",
       shihabIncognito: Boolean(mehediActiveTab && mehediActiveTab.incognito),
       shihabTabId: shihabActiveTabId
-    }, 5500);
-    window.close();
+    }, 6500);
+    if (shihabHandleSendDownloadAck(shihabAck)) {
+      window.close();
+    }
   });
 
   if (shihabOpenAppBtn) {

@@ -14,7 +14,7 @@ pub use client::{
     NetworkPolicyManager, ProbeMetadata, append_googlevideo_query_range, extract_filename_from_url,
     googlevideo_client_ua_for_url, is_direct_mobile_googlevideo_url, is_real_googlevideo_domain,
     is_same_http_origin, is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload,
-    parse_content_disposition_name, sanitize_googlevideo_url,
+    parse_content_disposition_name, sanitize_googlevideo_url, sanitize_media_cdn_url,
 };
 pub use dns::{
     DOH_CACHE_TTL, DnsLookupBackend, DnsMode, DohProvider, HickoryDnsBackend, HickorySsrfResolver,

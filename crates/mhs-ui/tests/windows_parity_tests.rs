@@ -2207,6 +2207,29 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
     );
     assert!(file_info.size_resume_badge.contains("audio"));
 
+    // Probe must unconditionally overwrite a pre-populated extension bitrate estimate (> 0)
+    let fb_est_req = AddDownloadRequest {
+        url: "https://scontent.fdac207-1.fna.fbcdn.net/v/video.mp4".into(),
+        file_name: Some("fb_reel.mp4".into()),
+        file_size: Some(11_880_000),
+        audio_url: Some("https://scontent.fdac207-1.fna.fbcdn.net/v/audio.m4a".into()),
+        audio_size: Some(100_000),
+        start_immediately: true,
+        ..Default::default()
+    };
+    let mut fb_dlg = AddDownloadDialog::from_capture_request(&cfg, &fb_est_req, &dl_root, 77);
+    assert!(fb_dlg.apply_probe_result(77, 262_144, true, None, None));
+    assert_eq!(fb_dlg.total_bytes, 362_144);
+    match fb_dlg
+        .to_engine_command(true, &cfg, &store_dir)
+        .expect("fb cmd")
+    {
+        EngineCommand::AddDownload(boxed) => {
+            assert_eq!(boxed.file_size, Some(262_144));
+        }
+        other => panic!("unexpected cmd: {other:?}"),
+    }
+
     dl.clear();
     file_info
         .build_draw_list(

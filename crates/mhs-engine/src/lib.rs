@@ -23,6 +23,7 @@ pub use http_transfer::{
     DynamicSegmentEngine, ProgressCallback, TransferOutcome, TransferProgress,
     googlevideo_burst_slice_bytes, is_direct_mobile_googlevideo_url, is_googlevideo_url,
     is_real_googlevideo_domain, parse_retry_after_secs, sanitize_googlevideo_url,
+    sanitize_media_cdn_url,
 };
 pub use post_processor::{DownloadPostProcessor, PostProcessOutcome};
 pub use relay_hub::{

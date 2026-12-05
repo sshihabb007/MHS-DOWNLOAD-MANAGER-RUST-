@@ -823,37 +823,12 @@ pub fn is_poisoned_web_googlevideo_url(raw_url: &str) -> bool {
     false
 }
 
-/// Strips transient YouTube streaming range/pacing params (`alr`, `rn`, `rbuf`, `range`) while
+/// Strips transient YouTube streaming range/pacing params (`alr`, `rn`, `rbuf`, `ump`, `sabr`,
+/// and unsigned `range` unless listed in `sparams`) while preserving raw query encoding and
 /// extracting `clen` if present.
 pub fn sanitize_googlevideo_url(raw_url: &str) -> (String, Option<i64>) {
-    let Ok(mut u) = Url::parse(raw_url.trim()) else {
-        return (raw_url.to_string(), None);
-    };
-    let mut clen = None;
-    let kept: Vec<(String, String)> = u
-        .query_pairs()
-        .filter_map(|(k, v)| {
-            if k == "clen"
-                && let Ok(n) = v.parse::<i64>()
-                && n > 0
-            {
-                clen = Some(n);
-            }
-            if matches!(k.as_ref(), "alr" | "rn" | "rbuf" | "range") {
-                None
-            } else {
-                Some((k.into_owned(), v.into_owned()))
-            }
-        })
-        .collect();
-    {
-        let mut ser = u.query_pairs_mut();
-        ser.clear();
-        for (k, v) in &kept {
-            ser.append_pair(k, v);
-        }
-    }
-    (u.to_string(), clen)
+    let (clean, clen) = mhs_net::sanitize_googlevideo_url(raw_url);
+    (clean, clen.and_then(|c| i64::try_from(c).ok()))
 }
 
 fn parse_format_entry(

@@ -3497,15 +3497,21 @@
         throw new Error(`HTTP ${mehediResp.status}`);
       }
 
-      if (shihabTotalBytes <= 0) {
-        const shihabCr = mehediResp.headers.get("content-range") || "";
+      const shihabCr = mehediResp.headers.get("content-range") || "";
+      const shihabCrMatch = shihabCr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+      if (mehediResp.status === 206 && shihabCrMatch) {
+        const shihabParsedTot = parseInt(shihabCrMatch[1], 10);
+        if (Number.isFinite(shihabParsedTot) && shihabParsedTot > 0) {
+          shihabTotalBytes = shihabParsedTot;
+        }
+      } else if (shihabTotalBytes <= 0) {
         const mehediSlash = shihabCr.lastIndexOf("/");
         if (mehediSlash > 0) {
           const shihabParsedTot = parseInt(shihabCr.slice(mehediSlash + 1).trim(), 10);
-          if (shihabParsedTot > 0) shihabTotalBytes = shihabParsedTot;
+          if (Number.isFinite(shihabParsedTot) && shihabParsedTot > 0) shihabTotalBytes = shihabParsedTot;
         } else if (mehediResp.status === 200 && !mehediIsGv) {
           const mehediCl = parseInt(mehediResp.headers.get("content-length") || "-1", 10);
-          if (mehediCl > 0) shihabTotalBytes = mehediCl;
+          if (Number.isFinite(mehediCl) && mehediCl > 0) shihabTotalBytes = mehediCl;
         }
       }
 

@@ -10,6 +10,9 @@ const SHIHAB_UPDATE_STORAGE_KEY = "shihabUpdateNoticeState";
 const SHIHAB_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const SHIHAB_DEFAULT_EXTENSIONS = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TORRENT WAV WEBM WMA WMV XZ Z ZIP";
 const SHIHAB_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const SHIHAB_UTF8_ENCODER = new TextEncoder();
+const SHIHAB_MAX_BATCH_PAYLOAD_BYTES = Math.floor(3.5 * 1024 * 1024);
+const SHIHAB_SESSION_BRIDGE_TOKEN_KEY = "shihabBridgeAuthToken";
 const SHIHAB_GLOBAL_MAX_STREAMS = 1500;
 const SHIHAB_MAX_EXPANDED_HLS_PER_TAB = 60;
 const SHIHAB_MAX_OBSERVED_URLS_PER_TAB = 250;
@@ -220,6 +223,7 @@ const shihabRuntimeState = {
   shihabActiveServerId: "local",
   shihabBridgeAuthToken: "",
   shihabBridgeTokenPromise: null,
+  shihabBridgeAuthFailed: false,
   mehediRelayHotUntilMs: 0,
   shihabLastAppliedDnrEnabled: null,
   shihabLastAppliedExtSpec: "",
@@ -2509,6 +2513,25 @@ function shihabSendNativeMessageWithTimeout(shihabPayload, mehediTimeoutMs) {
   });
 }
 
+async function shihabHydrateBridgeTokenFromSession() {
+  if (shihabRuntimeState.shihabBridgeAuthToken) {
+    return shihabRuntimeState.shihabBridgeAuthToken;
+  }
+  if (chrome.storage && chrome.storage.session) {
+    try {
+      const shihabSess = await chrome.storage.session.get([SHIHAB_SESSION_BRIDGE_TOKEN_KEY]);
+      const shihabStoredTok = shihabSess && typeof shihabSess[SHIHAB_SESSION_BRIDGE_TOKEN_KEY] === "string"
+        ? shihabSess[SHIHAB_SESSION_BRIDGE_TOKEN_KEY].trim()
+        : "";
+      if (shihabStoredTok) {
+        shihabRuntimeState.shihabBridgeAuthToken = shihabStoredTok;
+        return shihabStoredTok;
+      }
+    } catch (_) {}
+  }
+  return shihabRuntimeState.shihabBridgeAuthToken || "";
+}
+
 async function mehediEnsureBridgeToken(shihabForceRefresh) {
   if (!shihabForceRefresh && shihabRuntimeState.shihabBridgeAuthToken) {
     return shihabRuntimeState.shihabBridgeAuthToken;
@@ -2517,14 +2540,24 @@ async function mehediEnsureBridgeToken(shihabForceRefresh) {
     return shihabRuntimeState.shihabBridgeTokenPromise;
   }
   const mehediPromise = (async () => {
+    if (!shihabForceRefresh) {
+      const shihabHydrated = await shihabHydrateBridgeTokenFromSession();
+      if (shihabHydrated) {
+        return shihabHydrated;
+      }
+    }
     try {
       const shihabReply = await shihabSendNativeMessageWithTimeout({ action: "get-bridge-token" }, 2200);
-      if (shihabReply && shihabReply.ok && typeof shihabReply.token === "string" && shihabReply.token) {
-        shihabRuntimeState.shihabBridgeAuthToken = shihabReply.token;
-        return shihabReply.token;
+      if (shihabReply && shihabReply.ok && typeof shihabReply.token === "string" && shihabReply.token.trim()) {
+        const shihabCleanToken = shihabReply.token.trim();
+        shihabRuntimeState.shihabBridgeAuthToken = shihabCleanToken;
+        if (chrome.storage && chrome.storage.session) {
+          chrome.storage.session.set({ [SHIHAB_SESSION_BRIDGE_TOKEN_KEY]: shihabCleanToken }).catch(() => {});
+        }
+        return shihabCleanToken;
       }
     } catch (_) {}
-    return shihabRuntimeState.shihabBridgeAuthToken || "";
+    return shihabForceRefresh ? "" : (shihabRuntimeState.shihabBridgeAuthToken || "");
   })();
   shihabRuntimeState.shihabBridgeTokenPromise = mehediPromise;
   try {
@@ -2546,6 +2579,7 @@ function shihabBuildBridgeRequestHeaders(mehediBaseHeaders, mehediToken) {
 
 async function mehediAuthenticatedBridgeFetch(shihabPathAndQuery, mehediFetchOptions, mehediTimeoutMs) {
   const shihabHttpTimeout = Math.max(800, Number(mehediTimeoutMs || 1800));
+  const shihabIsPing = shihabPathAndQuery === "/shihab/ping" || String(shihabPathAndQuery).startsWith("/shihab/ping?");
   const mehediRunFetchOnce = async (shihabToken) => {
     const mehediController = new AbortController();
     const shihabTimer = setTimeout(() => mehediController.abort(), shihabHttpTimeout);
@@ -2559,19 +2593,58 @@ async function mehediAuthenticatedBridgeFetch(shihabPathAndQuery, mehediFetchOpt
     }
   };
 
-  // Send immediately with cached bridge token; on 401 refresh token once via Native Messaging Host.
+  // Recover token from session storage after MV3 SW wake; for non-ping endpoints proactively ensure token before attempt 1.
   let shihabToken = shihabRuntimeState.shihabBridgeAuthToken || "";
+  if (!shihabToken) {
+    shihabToken = await shihabHydrateBridgeTokenFromSession();
+    if (!shihabToken && !shihabIsPing) {
+      shihabToken = await mehediEnsureBridgeToken(false);
+    }
+  }
+
   let mehediResp = await mehediRunFetchOnce(shihabToken);
-  if (mehediResp.status === 401) {
+  if (mehediResp.status === 401 || mehediResp.status === 403) {
     const shihabFreshToken = await mehediEnsureBridgeToken(true);
     if (shihabFreshToken) {
       mehediResp = await mehediRunFetchOnce(shihabFreshToken);
     }
-    shihabRuntimeState.shihabBridgeAuthFailed = (mehediResp.status === 401);
-  } else if (mehediResp.ok && shihabPathAndQuery !== "/shihab/ping") {
+    if (mehediResp.ok) {
+      shihabRuntimeState.shihabBridgeAuthFailed = false;
+    } else {
+      shihabRuntimeState.shihabBridgeAuthFailed = (mehediResp.status === 401 || mehediResp.status === 403);
+    }
+  } else if (mehediResp.ok && !shihabIsPing) {
     shihabRuntimeState.shihabBridgeAuthFailed = false;
   }
   return mehediResp;
+}
+
+function shihabBuildSafeBatchPayload(mehediRawPayload) {
+  const shihabPayload = Object.assign({}, mehediRawPayload || {});
+  const mehediLinks = Array.isArray(shihabPayload.links) ? shihabPayload.links : [];
+  shihabPayload.links = mehediLinks;
+  try {
+    const shihabFullJson = JSON.stringify(shihabPayload);
+    if (SHIHAB_UTF8_ENCODER.encode(shihabFullJson).byteLength <= SHIHAB_MAX_BATCH_PAYLOAD_BYTES) {
+      return shihabPayload;
+    }
+    const shihabBasePayload = Object.assign({}, shihabPayload, { links: [] });
+    const shihabBaseBytes = SHIHAB_UTF8_ENCODER.encode(JSON.stringify(shihabBasePayload)).byteLength;
+    const shihabBudget = Math.max(0, SHIHAB_MAX_BATCH_PAYLOAD_BYTES - shihabBaseBytes - 1024);
+    const shihabTrimmedLinks = [];
+    let mehediUsedBytes = 0;
+    for (let i = 0; i < mehediLinks.length; i++) {
+      const shihabItem = mehediLinks[i];
+      const shihabItemBytes = SHIHAB_UTF8_ENCODER.encode(JSON.stringify(shihabItem)).byteLength + 1;
+      if (mehediUsedBytes + shihabItemBytes > shihabBudget) {
+        break;
+      }
+      shihabTrimmedLinks.push(shihabItem);
+      mehediUsedBytes += shihabItemBytes;
+    }
+    shihabPayload.links = shihabTrimmedLinks;
+  } catch (_) {}
+  return shihabPayload;
 }
 
 async function mehediCallDesktopBridge(shihabEndpoint, mehediMethod, shihabPayloadObj, mehediTimeoutMs) {
@@ -2587,7 +2660,20 @@ async function mehediCallDesktopBridge(shihabEndpoint, mehediMethod, shihabPaylo
     if (shihabResp.ok) {
       return await shihabResp.json();
     }
-    if (shihabResp.status !== 401) {
+    if (shihabResp.status !== 401 && shihabResp.status !== 403) {
+      if (
+        shihabResp.status === 400 ||
+        shihabResp.status === 413 ||
+        shihabResp.status === 422 ||
+        shihabResp.status === 500
+      ) {
+        try {
+          const shihabErrJson = await shihabResp.json();
+          if (shihabErrJson && typeof shihabErrJson === "object") {
+            return shihabErrJson;
+          }
+        } catch (_) {}
+      }
       return null;
     }
   } catch (shihabHttpErr) {
@@ -2601,16 +2687,37 @@ async function mehediCallDesktopBridge(shihabEndpoint, mehediMethod, shihabPaylo
     shihabEndpoint === "/shihab/capture" ||
     shihabEndpoint === "/shihab/capture-batch" ||
     shihabEndpoint === "/shihab/show" ||
-    shihabEndpoint === "/shihab/open-updater"
+    shihabEndpoint === "/shihab/open-updater" ||
+    shihabEndpoint === "/shihab/toggle" ||
+    shihabEndpoint === "/shihab/start-queue"
   ) {
     try {
-      const mehediNativeReq = shihabEndpoint === "/shihab/capture"
-        ? { action: "capture", capture: shihabPayloadObj }
-        : (shihabEndpoint === "/shihab/capture-batch"
-          ? { action: "capture-batch", batch: shihabPayloadObj }
-          : (shihabEndpoint === "/shihab/open-updater" ? { action: "open-updater" } : { action: "show" }));
+      let mehediNativeReq = null;
+      if (shihabEndpoint === "/shihab/capture") {
+        mehediNativeReq = { action: "capture", capture: shihabPayloadObj };
+      } else if (shihabEndpoint === "/shihab/capture-batch") {
+        mehediNativeReq = { action: "capture-batch", batch: shihabPayloadObj };
+      } else if (shihabEndpoint === "/shihab/open-updater") {
+        mehediNativeReq = { action: "open-updater" };
+      } else if (shihabEndpoint === "/shihab/toggle") {
+        mehediNativeReq = { action: "toggle" };
+      } else if (shihabEndpoint === "/shihab/start-queue") {
+        mehediNativeReq = { action: "start-queue" };
+      } else {
+        mehediNativeReq = { action: "show" };
+      }
       const shihabNativeReply = await shihabSendNativeMessageWithTimeout(mehediNativeReq, 4800);
       if (shihabNativeReply && shihabNativeReply.ok) {
+        shihabRuntimeState.shihabBridgeAuthFailed = false;
+        shihabRuntimeState.mehediDesktopOnline = true;
+        return shihabNativeReply;
+      }
+      if (
+        shihabNativeReply &&
+        typeof shihabNativeReply === "object" &&
+        shihabNativeReply.ok === false &&
+        !String(shihabNativeReply.message || shihabNativeReply.error || "").startsWith("NativeHost error:")
+      ) {
         return shihabNativeReply;
       }
     } catch (_) {}
@@ -2676,6 +2783,7 @@ async function shihabSyncDesktopConfiguration(mehediAllowRecentCache) {
   const shihabSyncPromise = (async () => {
     const mehediReply = await mehediCallDesktopBridge("/shihab/ping", "GET", null, 1500);
     if (mehediReply && mehediReply.ok) {
+      shihabRelayConsecutiveFailures = 0;
       shihabRuntimeState.mehediDesktopOnline = true;
       shihabRuntimeState.shihabLastConfigSyncMs = Date.now();
       shihabRuntimeState.shihabLastBridgeVersion = mehediReply.version || shihabRuntimeState.shihabLastBridgeVersion || "";
@@ -2685,9 +2793,15 @@ async function shihabSyncDesktopConfiguration(mehediAllowRecentCache) {
       shihabRuntimeState.mehediPanelSkipAutoStart = Boolean(mehediReply.panelSkipAutoStart);
       shihabRuntimeState.shihabPreventKey = mehediReply.preventKey || "Alt";
       shihabRuntimeState.mehediForceKey = mehediReply.forceKey || "Ins";
-      shihabRuntimeState.shihabMinVideoSizeKb = Number(mehediReply.minVideoSizeKb || 250);
+      shihabRuntimeState.shihabMinVideoSizeKb =
+        mehediReply.minVideoSizeKb !== undefined && mehediReply.minVideoSizeKb !== null && mehediReply.minVideoSizeKb !== "" && Number.isFinite(Number(mehediReply.minVideoSizeKb))
+          ? Math.max(0, Number(mehediReply.minVideoSizeKb))
+          : 250;
       shihabRuntimeState.shihabCaptureOpenedFiles = Boolean(mehediReply.captureOpenedFiles);
-      shihabRuntimeState.mehediCaptureMinSizeKb = Number(mehediReply.captureMinSizeKb || 0);
+      shihabRuntimeState.mehediCaptureMinSizeKb =
+        mehediReply.captureMinSizeKb !== undefined && mehediReply.captureMinSizeKb !== null && mehediReply.captureMinSizeKb !== "" && Number.isFinite(Number(mehediReply.captureMinSizeKb))
+          ? Math.max(0, Number(mehediReply.captureMinSizeKb))
+          : 0;
       if (typeof mehediReply.contextMenuItems === "string" && mehediReply.contextMenuItems !== shihabRuntimeState.shihabContextMenuItemsCsv) {
         shihabRuntimeState.shihabContextMenuItemsCsv = mehediReply.contextMenuItems;
         mehediInstallContextMenus(mehediReply.contextMenuItems);
@@ -2871,13 +2985,13 @@ async function mehediBuildCookieHeaderForUrl(shihabUrl, shihabIsIncognito, shiha
   }
 }
 
-async function shihabDispatchSingleUrlToDesktop(mehediCaptureParams) {
+async function shihabDispatchSingleUrlToDesktopDetailed(mehediCaptureParams) {
   const shihabUrl = mehediCaptureParams.shihabUrl || "";
   const mehediIsMagnet = /^magnet:\?/i.test(shihabUrl);
   const shihabIsHttp = /^https?:\/\//i.test(shihabUrl);
   const mehediIsFtp = /^ftps?:\/\//i.test(shihabUrl);
   if (!shihabIsHttp && !mehediIsFtp && !mehediIsMagnet) {
-    return false;
+    return { ok: false, message: "Unsupported URL scheme." };
   }
 
   const shihabIncog = shihabIsTabIncognito(mehediCaptureParams.shihabTabId, mehediCaptureParams.shihabIncognito);
@@ -2927,9 +3041,19 @@ async function shihabDispatchSingleUrlToDesktop(mehediCaptureParams) {
           incognito: shihabIncog
         })
       });
-      return Boolean(shihabRemResp && shihabRemResp.ok);
+      if (shihabRemResp && shihabRemResp.ok) {
+        return { ok: true, message: "" };
+      }
+      let shihabRemErr = "";
+      try {
+        const shihabRemJson = await shihabRemResp.json();
+        if (shihabRemJson && typeof shihabRemJson === "object") {
+          shihabRemErr = String(shihabRemJson.message || shihabRemJson.error || "").trim();
+        }
+      } catch (_) {}
+      return { ok: false, message: shihabRemErr || `Remote server error (HTTP ${shihabRemResp.status})` };
     } catch (_) {
-      return false;
+      return { ok: false, message: "Cannot reach remote MDM server." };
     } finally {
       clearTimeout(shihabRemTimer);
     }
@@ -2991,9 +3115,26 @@ async function shihabDispatchSingleUrlToDesktop(mehediCaptureParams) {
     shihabRuntimeState.mehediDesktopOnline = true;
     mehediUpdateToolbarBadgeForTab(null);
     shihabKickRelayPollerSoon();
-    return true;
+    return { ok: true, message: "" };
   }
-  return false;
+  if (mehediAck && typeof mehediAck === "object") {
+    const shihabBridgeErr = String(mehediAck.message || mehediAck.error || "").trim();
+    return {
+      ok: false,
+      message: shihabBridgeErr || "Download rejected by MHS Download Manager."
+    };
+  }
+  return {
+    ok: false,
+    message: shihabRuntimeState.shihabBridgeAuthFailed
+      ? "Native Host needed — open mdm.exe → Options → Register"
+      : "Launch mdm.exe (MHS Download Manager) first to receive downloads."
+  };
+}
+
+async function shihabDispatchSingleUrlToDesktop(mehediCaptureParams) {
+  const shihabRes = await shihabDispatchSingleUrlToDesktopDetailed(mehediCaptureParams);
+  return Boolean(shihabRes && shihabRes.ok);
 }
 
 // Browser-Tab / Service-Worker Fetch Relay for session-bound CDN streams (eliminates 403 Forbidden!)
@@ -3047,15 +3188,21 @@ async function mehediExecuteRelayJobInServiceWorker(shihabJob) {
       throw new Error(`HTTP ${mehediResp.status}`);
     }
 
-    if (shihabTotalBytes <= 0) {
-      const shihabCr = mehediResp.headers.get("content-range") || "";
+    const shihabCr = mehediResp.headers.get("content-range") || "";
+    const shihabCrMatch = shihabCr.match(/bytes\s+\d+-\d+\/(\d+)/i);
+    if (mehediResp.status === 206 && shihabCrMatch) {
+      const shihabParsedTot = parseInt(shihabCrMatch[1], 10);
+      if (Number.isFinite(shihabParsedTot) && shihabParsedTot > 0) {
+        shihabTotalBytes = shihabParsedTot;
+      }
+    } else if (shihabTotalBytes <= 0) {
       const mehediSlash = shihabCr.lastIndexOf("/");
       if (mehediSlash > 0) {
         const shihabParsedTot = parseInt(shihabCr.slice(mehediSlash + 1).trim(), 10);
-        if (shihabParsedTot > 0) shihabTotalBytes = shihabParsedTot;
+        if (Number.isFinite(shihabParsedTot) && shihabParsedTot > 0) shihabTotalBytes = shihabParsedTot;
       } else if (mehediResp.status === 200 && !mehediIsGv) {
         const mehediCl = parseInt(mehediResp.headers.get("content-length") || "-1", 10);
-        if (mehediCl > 0) shihabTotalBytes = mehediCl;
+        if (Number.isFinite(mehediCl) && mehediCl > 0) shihabTotalBytes = mehediCl;
       }
     }
 
@@ -3153,6 +3300,7 @@ async function shihabHandleSingleRelayJob(mehediJob) {
 let mehediRelayPollBusy = false;
 let shihabRelayPollTimer = null;
 let shihabRelayBackoffMs = 1000;
+let shihabRelayConsecutiveFailures = 0;
 
 async function shihabPollDesktopRelayJobs() {
   if (mehediRelayPollBusy) return;
@@ -3161,6 +3309,7 @@ async function shihabPollDesktopRelayJobs() {
   }
   mehediRelayPollBusy = true;
   let shihabSawJobs = false;
+  let shihabOverrideDelayMs = undefined;
   try {
     const shihabNow = Date.now();
     const shihabIsHot =
@@ -3172,6 +3321,7 @@ async function shihabPollDesktopRelayJobs() {
     const shihabTimeoutMs = shihabWaitParam + 3500;
     const shihabReply = await mehediCallDesktopBridge(`/shihab/relay-jobs?wait=${shihabWaitParam}`, "GET", null, shihabTimeoutMs);
     if (shihabReply && shihabReply.ok && Array.isArray(shihabReply.jobs)) {
+      shihabRelayConsecutiveFailures = 0;
       shihabRuntimeState.mehediDesktopOnline = true;
       if (shihabReply.jobs.length > 0) {
         shihabSawJobs = true;
@@ -3182,15 +3332,32 @@ async function shihabPollDesktopRelayJobs() {
         shihabHandleSingleRelayJob(mehediJob);
       }
     } else if (!shihabReply) {
-      shihabRuntimeState.mehediDesktopOnline = false;
+      shihabRelayConsecutiveFailures += 1;
+      if (shihabRelayConsecutiveFailures >= 2) {
+        const shihabPingCheck = await mehediCallDesktopBridge("/shihab/ping", "GET", null, 1200);
+        if (shihabPingCheck && shihabPingCheck.ok) {
+          shihabRuntimeState.mehediDesktopOnline = true;
+          shihabOverrideDelayMs = shihabRuntimeState.shihabBridgeAuthFailed ? 10000 : 4000;
+        } else {
+          shihabRelayConsecutiveFailures = 0;
+          shihabRuntimeState.mehediDesktopOnline = false;
+          mehediUpdateToolbarBadgeForTab(null);
+        }
+      } else {
+        shihabOverrideDelayMs = 2000;
+      }
+    } else {
+      shihabOverrideDelayMs = 2000;
     }
   } catch (_) {
+    shihabRelayConsecutiveFailures += 1;
+    shihabOverrideDelayMs = 2000;
   } finally {
     mehediRelayPollBusy = false;
     if (!shihabSawJobs && shihabRuntimeState.mehediActiveRelayJobIds.size === 0) {
       shihabRelayBackoffMs = Math.min(4000, shihabRelayBackoffMs * 2);
     }
-    shihabScheduleNextRelayPoll();
+    shihabScheduleNextRelayPoll(shihabOverrideDelayMs);
   }
 }
 
@@ -3201,6 +3368,7 @@ function shihabScheduleNextRelayPoll(mehediOverrideMs) {
   }
   if (!shihabRuntimeState.mehediDesktopOnline || !shihabRuntimeState.shihabIntegrationEnabled) {
     shihabRelayBackoffMs = 1000;
+    shihabRelayConsecutiveFailures = 0;
     return;
   }
   const shihabNow = Date.now();
@@ -3223,6 +3391,7 @@ function shihabKickRelayPollerSoon(mehediHotDurationMs) {
     Date.now() + shihabWindowMs
   );
   shihabRelayBackoffMs = 1000;
+  shihabRelayConsecutiveFailures = 0;
   shihabScheduleNextRelayPoll(150);
 }
 
@@ -3591,13 +3760,14 @@ chrome.contextMenus.onClicked.addListener(async (shihabInfo, mehediTab) => {
       if (shihabResponse && Array.isArray(shihabResponse.shihabLinks) && shihabResponse.shihabLinks.length > 0) {
         const shihabCtxIncog = shihabIsTabIncognito(mehediTab.id, mehediTab.incognito);
         const mehediCookies = await mehediBuildCookieHeaderForUrl(shihabTabUrl, shihabCtxIncog, mehediTab.id);
-        const shihabBatchAck = await mehediCallDesktopBridge("/shihab/capture-batch", "POST", {
+        const shihabBatchPayload = shihabBuildSafeBatchPayload({
           pageUrl: shihabTabUrl,
           pageTitle: mehediTabTitle,
           cookies: mehediCookies,
           userAgent: navigator.userAgent,
           links: shihabResponse.shihabLinks
         });
+        const shihabBatchAck = await mehediCallDesktopBridge("/shihab/capture-batch", "POST", shihabBatchPayload);
         if (shihabBatchAck && shihabBatchAck.ok) {
           shihabKickRelayPollerSoon(90000);
         }
@@ -4452,17 +4622,20 @@ shihabAddWebRequestListenerSafely(
 
     // Allow companion DASH audio tracks >= 40 KB and short direct video/* / <video> / fbcdn video clips >= 64 KB
     // (Respect desktop mdm.exe default MehediMinVideoSizeKb = 300 so default settings don't drop short feed clips!)
-    const shihabConfiguredMinBytes = Math.max(40 * 1024, shihabRuntimeState.shihabMinVideoSizeKb * 1024);
+    const shihabMinKb = shihabRuntimeState.shihabMinVideoSizeKb;
+    const shihabConfiguredMinBytes = shihabMinKb <= 0 ? 0 : Math.max(40 * 1024, shihabMinKb * 1024);
     const shihabIsConfirmedVideoReq =
       shihabDetails.type === "media" ||
       mehediEffectiveMime.startsWith("video/") ||
       shihabUrlMeta.mehediTrackRole === "video_only" ||
       shihabUrlMeta.mehediTrackRole === "progressive";
-    const shihabMinThresholdBytes = mehediIsAudioCandidate
-      ? (40 * 1024)
-      : (shihabIsConfirmedVideoReq && shihabRuntimeState.shihabMinVideoSizeKb <= 300
-          ? (64 * 1024)
-          : shihabConfiguredMinBytes);
+    const shihabMinThresholdBytes = shihabMinKb <= 0
+      ? 0
+      : (mehediIsAudioCandidate
+          ? (40 * 1024)
+          : (shihabIsConfirmedVideoReq && shihabMinKb <= 300
+              ? (64 * 1024)
+              : shihabConfiguredMinBytes));
 
     const shihabIsUnmeasuredSlice =
       (mehediNormalized.mehediWasSliced || shihabDetails.statusCode === 206) &&
@@ -4740,7 +4913,7 @@ function shihabPersistStoredUpdateState() {
 }
 
 function shihabComputeEffectiveUpdateNotice(desktopPing) {
-  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "1.2.4";
+  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.0.0";
   const st = shihabRuntimeState.shihabUpdateState || {};
   let bestVer = shihabNormalizeVersion(st.latestVersion || "");
   let bestUrl = (st.latestHtmlUrl && SHIHAB_PINNED_RELEASE_URL_RX.test(st.latestHtmlUrl))
@@ -4970,15 +5143,16 @@ async function shihabResolveYouTubeStreamsViaDesktopForTab(
         (shihabVisitorData ? `&visitorData=${encodeURIComponent(shihabVisitorData)}` : "") +
         (mehediForce ? "&force=1" : "");
 
-      let mehediBridgeRes = await mehediCallDesktopBridge(shihabYtQuery, "GET", null, 3500);
+      let mehediBridgeRes = await mehediCallDesktopBridge(shihabYtQuery, "GET", null, 9000);
       if (!mehediBridgeRes) {
-        // Bounded fallback to Native Messaging stdio if local HTTP is not reachable
+        // Bounded fallback to Native Messaging stdio only on transport/auth failure (not structured { ok: false } JSON)
         try {
           mehediBridgeRes = await shihabSendNativeMessageWithTimeout({
             action: "yt-streams",
             videoId: shihabVideoId,
-            visitorData: shihabVisitorData || ""
-          }, 4500);
+            visitorData: shihabVisitorData || "",
+            force: Boolean(mehediForce)
+          }, 9500);
         } catch (_) {}
       }
 
@@ -5354,7 +5528,7 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
       }
     }
 
-    shihabDispatchSingleUrlToDesktop({
+    shihabDispatchSingleUrlToDesktopDetailed({
       shihabUrl: shihabMsg.shihabUrl,
       mehediReferrer: shihabMsg.mehediReferrer || (shihabHasTabSender ? (mehediSender.tab.url || "") : ""),
       shihabFileName: shihabMsg.shihabFileName || "",
@@ -5369,15 +5543,22 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
       shihabQualityLabel: shihabMsg.shihabQualityLabel || "",
       shihabTabId: shihabResolvedTabId,
       shihabIncognito: shihabResolvedIncog
-    }).then((shihabSentOk) => {
+    }).then((shihabRes) => {
+      const shihabSentOk = Boolean(shihabRes && shihabRes.ok);
+      const shihabErrMsg = shihabSentOk
+        ? ""
+        : ((shihabRes && shihabRes.message) || "Launch mdm.exe (MHS Download Manager) first to receive downloads.");
       shihabSendResponse({
         ok: shihabSentOk,
-        mehediError: shihabSentOk ? "" : "Launch mdm.exe (MHS Download Manager) first to receive downloads."
+        message: shihabErrMsg,
+        mehediError: shihabErrMsg
       });
     }).catch(() => {
+      const shihabFallbackMsg = "Launch mdm.exe (MHS Download Manager) first to receive downloads.";
       shihabSendResponse({
         ok: false,
-        mehediError: "Launch mdm.exe (MHS Download Manager) first to receive downloads."
+        message: shihabFallbackMsg,
+        mehediError: shihabFallbackMsg
       });
     });
     return true;
@@ -5502,7 +5683,7 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
     mehediCallDesktopBridge("/shihab/toggle", "POST", {}).then(() => {
       return shihabSyncDesktopConfiguration(false);
     }).then((mehediStatus) => {
-      shihabSendResponse({ ok: Boolean(mehediStatus), status: mehediStatus });
+      shihabSendResponse({ ok: Boolean(mehediStatus && mehediStatus.ok), status: mehediStatus });
     }).catch(() => {
       shihabSendResponse({ ok: false, status: null });
     });
@@ -5621,17 +5802,18 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
       if (shihabCol && Array.isArray(shihabCol.shihabLinks) && shihabCol.shihabLinks.length > 0) {
         const shihabBatchIncog = shihabIsTabIncognito(shihabMsg.mehediTabId, undefined);
         const mehediCookies = await mehediBuildCookieHeaderForUrl(shihabCol.mehediPageUrl || "", shihabBatchIncog, shihabMsg.mehediTabId);
-        const shihabAck = await mehediCallDesktopBridge("/shihab/capture-batch", "POST", {
+        const shihabBatchPayload = shihabBuildSafeBatchPayload({
           pageUrl: shihabCol.mehediPageUrl || "",
           pageTitle: shihabCol.shihabPageTitle || "",
           cookies: mehediCookies,
           userAgent: navigator.userAgent,
           links: shihabCol.shihabLinks
         });
+        const shihabAck = await mehediCallDesktopBridge("/shihab/capture-batch", "POST", shihabBatchPayload);
         if (shihabAck && shihabAck.ok) {
           shihabKickRelayPollerSoon(90000);
         }
-        shihabSendResponse({ ok: Boolean(shihabAck && shihabAck.ok), count: shihabCol.shihabLinks.length });
+        shihabSendResponse({ ok: Boolean(shihabAck && shihabAck.ok), count: shihabBatchPayload.links.length });
       } else {
         shihabSendResponse({ ok: false, count: 0 });
       }

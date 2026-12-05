@@ -21,9 +21,9 @@ use mhs_net::{
     PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
     append_googlevideo_query_range, bind_socket_to_nic, bind_socket_to_nic_with_port,
     bound_socket_bind_count, evaluate_pac_find_proxy_for_url, format_country_badge_text,
-    googlevideo_client_ua_for_url, is_real_googlevideo_domain,
+    googlevideo_client_ua_for_url, is_direct_mobile_googlevideo_url, is_real_googlevideo_domain,
     is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
-    parse_content_disposition_name, parse_pac_route,
+    parse_content_disposition_name, parse_pac_route, sanitize_media_cdn_url,
 };
 use reqwest::Method;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -2404,4 +2404,122 @@ async fn googlevideo_client_ua_probe_header_hygiene_and_query_range_parity() {
         !lower2.contains("\r\nrange:"),
         "non-mobile googlevideo fetch must omit HTTP Range header: {lower2}"
     );
+}
+
+#[tokio::test]
+async fn sanitize_media_cdn_url_android_vr_and_probe_head_fallback() {
+    // 1. Facebook fbcdn.net URL: strip bytestart/byteend/alr while preserving raw base64 efg=...== verbatim
+    let fb_url = "https://scontent.fdac207-1.fna.fbcdn.net/v/t42.1790-2/12345.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfMTA4MHBfaGcyNjQifQ==&bytestart=0&byteend=524287&alr=yes&_nc_cat=104&oe=6789ABCD";
+    let clean_fb = sanitize_media_cdn_url(fb_url);
+    assert_eq!(
+        clean_fb,
+        "https://scontent.fdac207-1.fna.fbcdn.net/v/t42.1790-2/12345.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfMTA4MHBfaGcyNjQifQ==&_nc_cat=104&oe=6789ABCD"
+    );
+    assert!(clean_fb.contains("efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfMTA4MHBfaGcyNjQifQ=="));
+    assert!(!clean_fb.contains("bytestart="));
+    assert!(!clean_fb.contains("byteend="));
+    assert!(!clean_fb.contains("alr="));
+
+    // Instagram cdninstagram.com & generic host carrying efg=
+    let ig_url = "https://scontent.cdninstagram.com/v/t50.2886-16/reel.mp4?bytestart=1024&byteend=2047&efg=abc==&alr=yes";
+    assert_eq!(
+        sanitize_media_cdn_url(ig_url),
+        "https://scontent.cdninstagram.com/v/t50.2886-16/reel.mp4?efg=abc=="
+    );
+    let efg_other = "http://127.0.0.1:8080/fb.mp4?efg=Zm9v==&bytestart=0&byteend=99&alr=yes";
+    assert_eq!(
+        sanitize_media_cdn_url(efg_other),
+        "http://127.0.0.1:8080/fb.mp4?efg=Zm9v=="
+    );
+    // Unrelated URL without fbcdn/cdninstagram/efg stays verbatim
+    let plain_url = "https://cdn.example.com/file.mp4?bytestart=0&byteend=99&alr=yes";
+    assert_eq!(sanitize_media_cdn_url(plain_url), plain_url);
+
+    // 2. ANDROID_VR recognized by both is_direct_mobile_googlevideo_url and googlevideo_client_ua_for_url
+    let android_vr_url =
+        "https://rr3---sn-test.googlevideo.com/videoplayback?itag=248&c=ANDROID_VR&clen=4096";
+    assert!(is_direct_mobile_googlevideo_url(android_vr_url));
+    assert_eq!(
+        googlevideo_client_ua_for_url(android_vr_url),
+        Some(GOOGLEVIDEO_ANDROID_USER_AGENT)
+    );
+    let android_vr_bui_long = "https://rr3---sn-test.googlevideo.com/videoplayback?itag=248&c=ANDROID_VR&bui=abc&dur=120.0";
+    assert!(!is_direct_mobile_googlevideo_url(android_vr_bui_long));
+
+    // 3. probe_url_with_spec HEAD fallback on 403 -> 200 OK, and preserves original 403 when HEAD also fails
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        // Case A (/head-recovers.bin): GET default UA -> 403, GET own UA -> 403, HEAD -> 200 OK
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (m, _, _, _) = read_http_request(&mut s).await;
+            assert_eq!(m, "GET");
+            s.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        }
+        let (mut s_head, _) = listener.accept().await.unwrap();
+        let (m_head, _, _, _) = read_http_request(&mut s_head).await;
+        assert_eq!(m_head, "HEAD");
+        s_head
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        // Case B (/preserve-403.bin): GET default UA -> 403, GET own UA -> 403, HEAD -> 405
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (m, _, _, _) = read_http_request(&mut s).await;
+            assert_eq!(m, "GET");
+            s.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        }
+        let (mut s_head2, _) = listener.accept().await.unwrap();
+        let (m_head2, _, _, _) = read_http_request(&mut s_head2).await;
+        assert_eq!(m_head2, "HEAD");
+        s_head2
+            .write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+
+    let recovered = client
+        .probe_url(&format!("http://127.0.0.1:{port}/head-recovers.bin"), None)
+        .await
+        .unwrap();
+    assert!(recovered.success);
+    assert_eq!(recovered.content_length, 4096);
+    assert!(recovered.accepts_ranges);
+
+    let failed = client
+        .probe_url(&format!("http://127.0.0.1:{port}/preserve-403.bin"), None)
+        .await
+        .unwrap();
+    assert!(!failed.success);
+    assert_eq!(
+        failed.status_code, 403,
+        "must preserve original GET 403 status when HEAD fallback returns 405"
+    );
+    srv.await.unwrap();
 }

@@ -2,8 +2,8 @@ use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use bytes::BytesMut;
@@ -22,7 +22,10 @@ use mhs_muxer::{
     ExtractRequest, ExtractResult, MuxOutcome, SafeArchiveExtractor, SubfolderMode,
     inspect_media_file, is_incomplete_split_volume, mux_media_auto,
 };
-use mhs_net::{HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_real_googlevideo_domain};
+use mhs_net::{
+    HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
+    is_real_googlevideo_domain, sanitize_media_cdn_url,
+};
 use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::{
     ScopedJobObject, SparsePartFile, check_disk_preflight, get_long_path_no_verbatim,
@@ -40,6 +43,7 @@ use crate::http_transfer::{
     ProgressCallback, TransferProgress, apply_gcra_limit, build_item_request_spec, finalize_move,
     googlevideo_burst_slice_bytes, is_googlevideo_url, sanitize_googlevideo_url,
 };
+use crate::relay_hub::{BrowserRelayHub, RelayJobRequest, RelayProgressCallback};
 use crate::{
     ScopedTempDir, compute_file_sha256_and_len, ensure_safe_save_dir, ensure_unique_file_path,
     global_limiter_from_config, item_limiter_from_item, map_win32, sync_global_limiter_from_config,
@@ -80,6 +84,7 @@ pub struct DownloadPostProcessor {
     http_client: MhsHttpClient,
     global_limiter: Arc<GcraLimiter>,
     disk_pool: Option<Arc<OverlappedDiskPool>>,
+    relay_hub: Option<Arc<BrowserRelayHub>>,
     vault: Option<SecretsVault>,
     store: Option<Arc<StateStore>>,
 }
@@ -98,6 +103,7 @@ impl DownloadPostProcessor {
             http_client,
             global_limiter,
             disk_pool: None,
+            relay_hub: None,
             vault: None,
             store: None,
         }
@@ -106,6 +112,12 @@ impl DownloadPostProcessor {
     /// Attaches a shared [`OverlappedDiskPool`] for non-blocking parallel companion audio writes.
     pub fn with_disk_pool(mut self, disk_pool: Arc<OverlappedDiskPool>) -> Self {
         self.disk_pool = Some(disk_pool);
+        self
+    }
+
+    /// Attaches a shared [`BrowserRelayHub`] for `401`/`403` companion audio browser-relay fallback.
+    pub fn with_relay_hub(mut self, relay_hub: Arc<BrowserRelayHub>) -> Self {
+        self.relay_hub = Some(relay_hub);
         self
     }
 
@@ -471,7 +483,7 @@ impl DownloadPostProcessor {
         cancel: &CancellationToken,
         progress_cb: Option<ProgressCallback>,
     ) -> MhsResult<()> {
-        let mut aux_url = item.audio_companion_url.trim().to_string();
+        let mut aux_url = sanitize_media_cdn_url(item.audio_companion_url.trim());
         if aux_url.to_ascii_lowercase().contains(".m3u8") {
             emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Downloading audio...");
             let wrapped_cb: Option<ProgressCallback> = progress_cb.map(|pcb| {
@@ -503,19 +515,26 @@ impl DownloadPostProcessor {
         let mut aux_total = u64::try_from(item.audio_companion_bytes)
             .ok()
             .filter(|&v| v > 0);
+        let mut aux_total_authoritative = false;
         if is_googlevideo_url(&aux_url) {
             let (clean, clen) = sanitize_googlevideo_url(&aux_url);
             aux_url = clean;
-            if aux_total.is_none()
-                && let Some(c) = clen
+            if let Some(c) = clen
                 && c > 0
             {
                 aux_total = Some(c);
+                aux_total_authoritative = true;
             }
         }
 
+        let has_relay_hub = self.relay_hub.is_some();
+        let source_tab_id = item.source_tab_id;
+        let can_relay_audio = |url: &str| {
+            has_relay_hub && source_tab_id >= 0 && !is_direct_mobile_googlevideo_url(url)
+        };
+
         let mut supports_ranges = is_real_googlevideo_domain(&aux_url);
-        if aux_total.is_none() || !supports_ranges {
+        if !aux_total_authoritative || !supports_ranges {
             let probe_spec = build_companion_audio_spec(item, &aux_url);
             let probe_res = tokio::select! {
                 biased;
@@ -524,20 +543,33 @@ impl DownloadPostProcessor {
             };
             if let Ok(meta) = probe_res {
                 if !meta.success && matches!(meta.status_code, 401 | 403) {
+                    if can_relay_audio(&aux_url) {
+                        return self
+                            .download_companion_audio_via_relay(
+                                item,
+                                &aux_url,
+                                audio_temp_path,
+                                aux_total,
+                                cancel,
+                                progress_cb.as_ref(),
+                            )
+                            .await;
+                    }
                     return Err(MhsError::HttpStatus {
                         status: meta.status_code,
                         message: format!("HTTP {} downloading companion audio", meta.status_code),
                     });
                 }
                 if meta.success {
-                    if aux_total.is_none() && meta.content_length > 0 {
+                    if meta.content_length > 0 {
                         aux_total = Some(meta.content_length as u64);
+                        aux_total_authoritative = true;
                     }
                     if meta.accepts_ranges {
                         supports_ranges = true;
                     }
                     if !meta.final_url.trim().is_empty() && !is_real_googlevideo_domain(&aux_url) {
-                        aux_url = meta.final_url;
+                        aux_url = sanitize_media_cdn_url(&meta.final_url);
                     }
                 }
             }
@@ -559,36 +591,188 @@ impl DownloadPostProcessor {
                     &aux_url,
                     audio_temp_path,
                     total_bytes,
+                    aux_total_authoritative,
                     cancel,
                     progress_cb.as_ref(),
                 )
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(CompanionRangeResult::Fatal(err)) => return Err(err),
+                Err(CompanionRangeResult::Fatal(err)) => {
+                    if matches!(
+                        err,
+                        MhsError::HttpStatus {
+                            status: 401 | 403,
+                            ..
+                        }
+                    ) && can_relay_audio(&aux_url)
+                    {
+                        let _ = std::fs::remove_file(audio_temp_path);
+                        return self
+                            .download_companion_audio_via_relay(
+                                item,
+                                &aux_url,
+                                audio_temp_path,
+                                aux_total,
+                                cancel,
+                                progress_cb.as_ref(),
+                            )
+                            .await;
+                    }
+                    return Err(err);
+                }
                 Err(CompanionRangeResult::ServerIgnoredRange) => {
                     let _ = std::fs::remove_file(audio_temp_path);
                 }
             }
         }
 
-        self.download_companion_audio_single(
-            item,
-            &aux_url,
-            audio_temp_path,
-            aux_total,
-            cancel,
-            progress_cb.as_ref(),
-        )
-        .await
+        match self
+            .download_companion_audio_single(
+                item,
+                &aux_url,
+                audio_temp_path,
+                aux_total,
+                aux_total_authoritative,
+                cancel,
+                progress_cb.as_ref(),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err,
+                    MhsError::HttpStatus {
+                        status: 401 | 403,
+                        ..
+                    }
+                ) && can_relay_audio(&aux_url) =>
+            {
+                let _ = std::fs::remove_file(audio_temp_path);
+                self.download_companion_audio_via_relay(
+                    item,
+                    &aux_url,
+                    audio_temp_path,
+                    aux_total,
+                    cancel,
+                    progress_cb.as_ref(),
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
+    async fn download_companion_audio_via_relay(
+        &self,
+        item: &mut DownloadItem,
+        aux_url: &str,
+        audio_temp_path: &Path,
+        known_total: Option<u64>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&ProgressCallback>,
+    ) -> MhsResult<()> {
+        let Some(ref relay_hub) = self.relay_hub else {
+            return Err(MhsError::Internal(
+                "companion audio relay requested without BrowserRelayHub".into(),
+            ));
+        };
+        item.set_status(
+            DownloadStatus::Rebuilding,
+            "Downloading audio via Browser Bridge...",
+        );
+        emit_audio_progress(progress_cb, 0, known_total, 0.0, None, 1);
+
+        let cb: Option<RelayProgressCallback> = progress_cb.cloned().map(|pcb| {
+            let started = Instant::now();
+            let rate_state = Arc::new(Mutex::new((started, 0u64, 0.0f64)));
+            let arc: RelayProgressCallback = Arc::new(move |got, rep_total| {
+                let now = Instant::now();
+                let speed_bps = {
+                    let mut st = rate_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let dt_ms = now.saturating_duration_since(st.0).as_millis();
+                    if dt_ms >= 200 || st.2 <= 1.0 {
+                        let eff_ms = if st.2 <= 1.0 && dt_ms < 50 {
+                            now.saturating_duration_since(started).as_millis().max(100)
+                        } else {
+                            dt_ms.max(1)
+                        };
+                        let delta = got.saturating_sub(st.1);
+                        let inst = (delta as f64 * 1000.0) / (eff_ms as f64);
+                        st.2 = if st.2 <= 1.0 {
+                            inst
+                        } else {
+                            (st.2 * 0.65) + (inst * 0.35)
+                        };
+                        st.0 = now;
+                        st.1 = got;
+                    }
+                    st.2
+                };
+                let total_opt = u64::try_from(rep_total)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .or(known_total);
+                let eta = total_opt.and_then(|tot| {
+                    if tot > got && speed_bps > 10.0 {
+                        Some(((tot - got) as f64 / speed_bps) as i64)
+                    } else {
+                        None
+                    }
+                });
+                emit_audio_progress(Some(&pcb), got, total_opt, speed_bps, eta, 1);
+            });
+            arc
+        });
+
+        let enable_sparse = self.policy.config_snapshot().enable_sparse_files;
+        let res = relay_hub
+            .execute_relay_download(
+                RelayJobRequest {
+                    url: aux_url.to_string(),
+                    source_tab_id: item.source_tab_id,
+                    referer: item.referer.clone(),
+                    origin: item.origin_header.clone(),
+                    omit_cookies: item.omit_cookies,
+                    expected_total_bytes: known_total
+                        .and_then(|v| i64::try_from(v).ok())
+                        .unwrap_or(-1),
+                },
+                audio_temp_path,
+                enable_sparse,
+                cancel.clone(),
+                cb,
+            )
+            .await;
+
+        match res {
+            Ok(relayed_bytes) => {
+                emit_audio_progress(
+                    progress_cb,
+                    relayed_bytes,
+                    Some(relayed_bytes),
+                    0.0,
+                    None,
+                    0,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(audio_temp_path);
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn download_companion_audio_parallel(
         &self,
         item: &DownloadItem,
         aux_url: &str,
         audio_temp_path: &Path,
         total_bytes: u64,
+        aux_total_authoritative: bool,
         cancel: &CancellationToken,
         progress_cb: Option<&ProgressCallback>,
     ) -> Result<(), CompanionRangeResult> {
@@ -666,6 +850,8 @@ impl DownloadPostProcessor {
 
             workers.spawn(async move {
                 let is_real_gv = is_real_googlevideo_domain(&url_str);
+                let uses_gv_query_range =
+                    is_real_gv && !is_direct_mobile_googlevideo_url(&url_str);
                 let mut buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
 
                 loop {
@@ -731,6 +917,9 @@ impl DownloadPostProcessor {
                                 message: format!("HTTP {status} downloading companion audio"),
                             }));
                         }
+                        if status == 416 && !aux_total_authoritative {
+                            return Err(CompanionRangeResult::ServerIgnoredRange);
+                        }
                         if !(200..300).contains(&status) {
                             let err = MhsError::HttpStatus {
                                 status,
@@ -756,19 +945,27 @@ impl DownloadPostProcessor {
                                 .headers()
                                 .get(reqwest::header::CONTENT_RANGE)
                                 .and_then(|v| v.to_str().ok())
-                                && let Some(cr_start) = parse_content_range_start(cr)
-                                && cr_start != start
+                                && let Some((cr_start, cr_total)) =
+                                    parse_content_range_start_and_total(cr)
                             {
-                                return Err(CompanionRangeResult::Fatal(MhsError::Io(
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "companion audio HTTP 206 offset mismatch: expected {start}, got {cr_start}"
+                                if cr_start != start {
+                                    return Err(CompanionRangeResult::Fatal(MhsError::Io(
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!(
+                                                "companion audio HTTP 206 offset mismatch: expected {start}, got {cr_start}"
+                                            ),
                                         ),
-                                    ),
-                                )));
+                                    )));
+                                }
+                                if !aux_total_authoritative
+                                    && let Some(srv_total) = cr_total
+                                    && srv_total != total_bytes
+                                {
+                                    return Err(CompanionRangeResult::ServerIgnoredRange);
+                                }
                             }
-                        } else if status == 200 && !is_real_gv {
+                        } else if status == 200 && !uses_gv_query_range {
                             if start > 0 {
                                 return Err(CompanionRangeResult::ServerIgnoredRange);
                             }
@@ -883,6 +1080,10 @@ impl DownloadPostProcessor {
                             done_bytes.fetch_sub(written_in_attempt, Ordering::Relaxed);
                         }
                         buf.clear();
+
+                        if attempt_failed.is_none() && !aux_total_authoritative {
+                            return Err(CompanionRangeResult::ServerIgnoredRange);
+                        }
 
                         last_err = attempt_failed.or_else(|| {
                             Some(CompanionRangeResult::Fatal(MhsError::Io(io::Error::new(
@@ -1016,6 +1217,9 @@ impl DownloadPostProcessor {
             .map_err(|e| CompanionRangeResult::Fatal(MhsError::Io(e)))?
             .len();
         if actual_len != total_bytes {
+            if !aux_total_authoritative {
+                return Err(CompanionRangeResult::ServerIgnoredRange);
+            }
             return Err(CompanionRangeResult::Fatal(MhsError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("companion audio size mismatch: expected {total_bytes}, got {actual_len}"),
@@ -1026,12 +1230,14 @@ impl DownloadPostProcessor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_companion_audio_single(
         &self,
         item: &DownloadItem,
         aux_url: &str,
         audio_temp_path: &Path,
         known_total: Option<u64>,
+        aux_total_authoritative: bool,
         cancel: &CancellationToken,
         progress_cb: Option<&ProgressCallback>,
     ) -> MhsResult<()> {
@@ -1043,7 +1249,8 @@ impl DownloadPostProcessor {
                 return Err(MhsError::Cancelled);
             }
             let mut spec = build_companion_audio_spec(item, aux_url);
-            if is_real_googlevideo_domain(aux_url)
+            if aux_total_authoritative
+                && is_real_googlevideo_domain(aux_url)
                 && let Some(tot) = known_total
                 && tot > 0
             {
@@ -1584,18 +1791,24 @@ fn build_companion_audio_spec(item: &DownloadItem, aux_url: &str) -> HttpRequest
     spec
 }
 
-fn parse_content_range_start(raw: &str) -> Option<u64> {
+fn parse_content_range_start_and_total(raw: &str) -> Option<(u64, Option<u64>)> {
     let trimmed = raw.trim();
     if !trimmed.get(..5)?.eq_ignore_ascii_case("bytes") {
         return None;
     }
     let rest = trimmed[5..].trim_start();
-    let (range_part, _) = rest.split_once('/')?;
+    let (range_part, total_part) = rest.split_once('/')?;
     if range_part.trim() == "*" {
         return None;
     }
     let (s_str, _) = range_part.split_once('-')?;
-    s_str.trim().parse::<u64>().ok()
+    let start = s_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, total))
 }
 
 async fn write_sparse_chunk(

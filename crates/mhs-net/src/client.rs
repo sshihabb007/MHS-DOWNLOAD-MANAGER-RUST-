@@ -1294,6 +1294,7 @@ impl MhsHttpClient {
         range_spec.range = Some((0, Some(0)));
         range_spec.retry_own_ua_on_403_412 = true;
 
+        let mut primary_non_2xx_status: Option<u16> = None;
         match self.send(range_spec).await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
@@ -1302,11 +1303,7 @@ impl MhsHttpClient {
                     meta.success = true;
                     return Ok(meta);
                 }
-                if !matches!(code, 405 | 416 | 501) {
-                    meta.status_code = code;
-                    meta.error_message = Some(format!("HTTP {code}"));
-                    return Ok(meta);
-                }
+                primary_non_2xx_status = Some(code);
             }
             Err(
                 e @ (MhsError::SsrfBlocked(_)
@@ -1327,12 +1324,14 @@ impl MhsHttpClient {
         match self.send(head_spec).await {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                populate_probe_from_response(&mut meta, &resp);
                 if resp.status().is_success() {
+                    populate_probe_from_response(&mut meta, &resp);
                     meta.success = true;
                 } else {
+                    let preserved = primary_non_2xx_status.unwrap_or(code);
+                    meta.status_code = preserved;
                     meta.success = false;
-                    meta.error_message = Some(format!("HTTP {code}"));
+                    meta.error_message = Some(format!("HTTP {preserved}"));
                 }
                 Ok(meta)
             }
@@ -1342,8 +1341,13 @@ impl MhsHttpClient {
                 | MhsError::InvalidUrl(_)),
             ) => Err(e),
             Err(e) => {
+                if let Some(preserved) = primary_non_2xx_status {
+                    meta.status_code = preserved;
+                    meta.error_message = Some(format!("HTTP {preserved}"));
+                } else {
+                    meta.error_message = Some(e.to_string());
+                }
                 meta.success = false;
-                meta.error_message = Some(e.to_string());
                 Ok(meta)
             }
         }
@@ -1560,7 +1564,11 @@ pub fn is_direct_mobile_googlevideo_url(url_str: &str) -> bool {
     }
     match client_val.as_deref() {
         Some(c) if c.eq_ignore_ascii_case("VISIONOS") => true,
-        Some(c) if c.eq_ignore_ascii_case("ANDROID") || c.eq_ignore_ascii_case("IOS") => {
+        Some(c)
+            if c.eq_ignore_ascii_case("ANDROID")
+                || c.eq_ignore_ascii_case("ANDROID_VR")
+                || c.eq_ignore_ascii_case("IOS") =>
+        {
             !(has_bui && dur_sec.is_some_and(|d| d > 55.0))
         }
         _ => false,
@@ -1622,6 +1630,61 @@ pub fn sanitize_googlevideo_url(raw_url: &str) -> (String, Option<u64>) {
 
     rebuild_url_with_raw_query(&parsed, &kept)
         .map_or_else(|| (raw_url.to_string(), parsed_clen), |u| (u, parsed_clen))
+}
+
+/// Strips streaming byte-range/pacing query parameters (`bytestart`, `byteend`, `alr`) on
+/// Facebook/Instagram CDN URLs (`fbcdn.net`, `cdninstagram.com`, or URLs carrying an `efg=`
+/// query parameter) while preserving raw query parameter encoding (e.g. base64 `efg=...==`).
+pub fn sanitize_media_cdn_url(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return raw_url.to_string();
+    };
+    let Some(raw_query) = parsed.query() else {
+        return raw_url.to_string();
+    };
+    if raw_query.is_empty() {
+        return raw_url.to_string();
+    }
+
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_meta_cdn_host = host == "fbcdn.net"
+        || host.ends_with(".fbcdn.net")
+        || host == "cdninstagram.com"
+        || host.ends_with(".cdninstagram.com");
+
+    let pairs: Vec<&str> = raw_query.split('&').filter(|p| !p.is_empty()).collect();
+    let has_efg_param = pairs.iter().any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("efg"))
+    });
+
+    if !is_meta_cdn_host && !has_efg_param {
+        return raw_url.to_string();
+    }
+
+    let mut stripped_any = false;
+    let mut kept = Vec::with_capacity(pairs.len());
+    for &pair in &pairs {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if key.eq_ignore_ascii_case("bytestart")
+            || key.eq_ignore_ascii_case("byteend")
+            || key.eq_ignore_ascii_case("alr")
+        {
+            stripped_any = true;
+            continue;
+        }
+        kept.push(pair);
+    }
+
+    if !stripped_any {
+        return raw_url.to_string();
+    }
+
+    rebuild_url_with_raw_query(&parsed, &kept).unwrap_or_else(|| raw_url.to_string())
 }
 
 /// Strips any stale `range`, `bytestart`, or `byteend` query parameters and appends `range={start}-{end}`.

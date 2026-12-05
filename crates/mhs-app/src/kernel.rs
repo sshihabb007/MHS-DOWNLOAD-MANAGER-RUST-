@@ -21,14 +21,15 @@ use mhs_core::ssrf::validate_external_uri;
 use mhs_engine::{
     BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine, FtpDownloader, HlsDownloader,
     MAIN_QUEUE_NAME, OverlappedDiskPool, ProgressCallback, QueueScheduler, TransferProgress,
-    is_googlevideo_url, is_quota_exceeded, record_quota_bytes, resolve_canonical_queue_name,
-    sanitize_googlevideo_url,
+    is_direct_mobile_googlevideo_url, is_googlevideo_url, is_quota_exceeded,
+    is_real_googlevideo_domain, record_quota_bytes, resolve_canonical_queue_name,
+    sanitize_googlevideo_url, sanitize_media_cdn_url,
 };
 use mhs_media::{
     AutoUpdater, DebridManager, GoogleDriveResolver, HelperDownloadUpdate, HelperTool,
     MediaHelpersManager, ReleaseCheckOptions, RssFeedManager, UpdateCheckResult,
-    YouTubeInnerTubeResolver, YouTubeStreamsReply, select_best_stream_pair,
-    stamp_last_update_check_utc,
+    YouTubeInnerTubeResolver, YouTubeStreamsReply, is_poisoned_web_googlevideo_url,
+    select_best_stream_pair, stamp_last_update_check_utc,
 };
 use mhs_net::{
     HttpRequestSpec, LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, NicBindingManager,
@@ -455,7 +456,8 @@ impl AppKernel {
         let post_processor = Arc::new(
             DownloadPostProcessor::new(policy.clone())
                 .with_store(store.clone())
-                .with_disk_pool(disk_pool.clone()),
+                .with_disk_pool(disk_pool.clone())
+                .with_relay_hub(relay_hub.clone()),
         );
 
         let mut scheduler = QueueScheduler::new();
@@ -1159,7 +1161,7 @@ impl AppKernel {
                 let (probe_url, query_clen) = if is_googlevideo_url(&trimmed) {
                     sanitize_googlevideo_url(&trimmed)
                 } else {
-                    (trimmed, None)
+                    (sanitize_media_cdn_url(&trimmed), None)
                 };
 
                 let mut spec = HttpRequestSpec::probe_get(probe_url);
@@ -2737,6 +2739,15 @@ impl AppKernel {
                 }
                 self.sync_live_item_metadata(&item_id, run_id, work_item);
             }
+            let needs_youtube_pre_heal = (is_real_googlevideo_domain(&work_item.url)
+                && is_poisoned_web_googlevideo_url(&work_item.url))
+                || YouTubeInnerTubeResolver::try_extract_watch_video_id(&work_item.url).is_some();
+            if needs_youtube_pre_heal
+                && let Some(refreshed) = self.try_refresh_googlevideo_url(work_item, false).await
+            {
+                apply_refreshed_youtube_stream(work_item, refreshed, true);
+                self.sync_live_item_metadata(&item_id, run_id, work_item);
+            }
         }
 
         let lower_url = work_item.url.trim().to_ascii_lowercase();
@@ -2758,14 +2769,15 @@ impl AppKernel {
                 .await?;
             outcome.target_path
         } else {
-            match self
+            let outcome = match self
                 .http_engine
                 .download_item(work_item, cancel.clone(), Some(progress_cb.clone()))
                 .await
             {
-                Ok(outcome) => outcome.target_path,
+                Ok(outcome) => outcome,
                 Err(err) => {
                     let mut recovered_url: Option<String> = None;
+                    let mut refreshed_yt = false;
                     if is_google_drive_host(&work_item.url)
                         && matches!(err, MhsError::Io(_))
                         && let Some(confirmed) =
@@ -2773,28 +2785,67 @@ impl AppKernel {
                     {
                         recovered_url = Some(confirmed);
                     } else if is_googlevideo_url(&work_item.url)
-                        && matches!(err, MhsError::HttpStatus { status: 403, .. })
-                        && let Some((fresh_url, fresh_audio)) =
-                            self.try_refresh_googlevideo_url(work_item).await
+                        && matches!(
+                            err,
+                            MhsError::HttpStatus {
+                                status: 401 | 403,
+                                ..
+                            }
+                        )
+                        && let Some(refreshed) =
+                            self.try_refresh_googlevideo_url(work_item, true).await
                     {
-                        if let Some(audio) = fresh_audio {
-                            work_item.audio_companion_url = audio;
-                        }
-                        recovered_url = Some(fresh_url);
+                        apply_refreshed_youtube_stream(work_item, refreshed, true);
+                        refreshed_yt = true;
                     }
 
-                    if let Some(next_url) = recovered_url {
+                    if refreshed_yt {
+                        self.sync_live_item_metadata(&item_id, run_id, work_item);
+                        self.http_engine
+                            .download_item(work_item, cancel.clone(), Some(progress_cb.clone()))
+                            .await?
+                    } else if let Some(next_url) = recovered_url {
                         work_item.url = next_url;
                         self.sync_live_item_metadata(&item_id, run_id, work_item);
-                        let outcome = self
-                            .http_engine
+                        self.http_engine
                             .download_item(work_item, cancel.clone(), Some(progress_cb.clone()))
-                            .await?;
-                        outcome.target_path
+                            .await?
+                    } else if is_real_googlevideo_domain(&work_item.url)
+                        && matches!(
+                            err,
+                            MhsError::HttpStatus {
+                                status: 401 | 403,
+                                ..
+                            }
+                        )
+                        && work_item.source_tab_id >= 0
+                        && !is_direct_mobile_googlevideo_url(&work_item.url)
+                    {
+                        self.http_engine
+                            .download_item_with_relay_policy(
+                                work_item,
+                                cancel.clone(),
+                                Some(progress_cb.clone()),
+                                true,
+                            )
+                            .await?
                     } else {
                         return Err(err);
                     }
                 }
+            };
+
+            if let Some(hls_url) = outcome.redirected_hls_url {
+                work_item.url = hls_url;
+                work_item.is_hls_stream = true;
+                self.sync_live_item_metadata(&item_id, run_id, work_item);
+                let hls_outcome = self
+                    .hls_downloader
+                    .download_item(work_item, cancel.clone(), Some(progress_cb.clone()))
+                    .await?;
+                hls_outcome.target_path
+            } else {
+                outcome.target_path
             }
         };
 
@@ -2812,17 +2863,30 @@ impl AppKernel {
             .await
         {
             Ok(post) => post,
-            Err(MhsError::HttpStatus { status: 403, .. })
-                if !cancel.is_cancelled()
-                    && is_googlevideo_url(&work_item.audio_companion_url)
-                    && primary_path.is_file() =>
+            Err(MhsError::HttpStatus {
+                status: err_status @ (401 | 403),
+                ..
+            }) if !cancel.is_cancelled()
+                && is_googlevideo_url(&work_item.audio_companion_url)
+                && primary_path.is_file() =>
             {
-                if let Some((_fresh_video, fresh_audio)) =
-                    self.try_refresh_googlevideo_url(work_item).await
-                    && let Some(next_audio) = fresh_audio
+                if let Some(refreshed) = self.try_refresh_googlevideo_url(work_item, true).await
+                    && let Some(next_audio) = refreshed.audio_url
                     && !next_audio.trim().is_empty()
                 {
                     work_item.audio_companion_url = next_audio;
+                    work_item.audio_companion_bytes = if refreshed.audio_bytes > 0 {
+                        refreshed.audio_bytes
+                    } else {
+                        -1
+                    };
+                    if !refreshed.user_agent.trim().is_empty() {
+                        work_item.user_agent = refreshed.user_agent;
+                    }
+                    if is_direct_mobile_googlevideo_url(&work_item.audio_companion_url) {
+                        work_item.omit_cookies = true;
+                        work_item.origin_header.clear();
+                    }
                     self.sync_live_item_metadata(&item_id, run_id, work_item);
                     let active_paths_retry = self.collect_active_target_paths(&item_id);
                     self.post_processor
@@ -2837,8 +2901,10 @@ impl AppKernel {
                         .await?
                 } else {
                     return Err(MhsError::HttpStatus {
-                        status: 403,
-                        message: "HTTP 403 Forbidden fetching companion audio stream".to_string(),
+                        status: err_status,
+                        message: format!(
+                            "HTTP {err_status} Forbidden fetching companion audio stream"
+                        ),
                     });
                 }
             }
@@ -3180,12 +3246,16 @@ impl AppKernel {
     async fn try_refresh_googlevideo_url(
         &self,
         work_item: &DownloadItem,
-    ) -> Option<(String, Option<String>)> {
+        force_refresh: bool,
+    ) -> Option<RefreshedYouTubeStream> {
         let vid = self
             .youtube_resolver
             .extract_video_id_from_item(work_item)
             .await?;
-        let reply = self.youtube_resolver.resolve_streams(&vid, "", true).await;
+        let reply = self
+            .youtube_resolver
+            .resolve_streams(&vid, "", force_refresh)
+            .await;
         if !reply.ok || reply.streams.is_empty() {
             return None;
         }
@@ -3202,35 +3272,43 @@ impl AppKernel {
                     .find(|(k, _)| k.eq_ignore_ascii_case("itag"))
                     .and_then(|(_, v)| v.parse::<i32>().ok())
             });
-        let resolve_fresh_audio = |preferred_url: &str| -> Option<String> {
-            if !preferred_url.trim().is_empty() {
-                return Some(preferred_url.to_string());
-            }
-            if let Some(a_itag) = target_audio_itag
-                && let Some(a_stream) = reply
-                    .streams
-                    .iter()
-                    .find(|s| s.itag == a_itag && s.has_audio && !s.url.trim().is_empty())
-            {
-                return Some(a_stream.url.clone());
-            }
-            None
-        };
+        let resolve_fresh_audio =
+            |preferred_url: &str, preferred_bytes: i64| -> (Option<String>, i64) {
+                if !preferred_url.trim().is_empty() {
+                    return (Some(preferred_url.to_string()), preferred_bytes);
+                }
+                if let Some(a_itag) = target_audio_itag
+                    && let Some(a_stream) = reply
+                        .streams
+                        .iter()
+                        .find(|s| s.itag == a_itag && s.has_audio && !s.url.trim().is_empty())
+                {
+                    return (Some(a_stream.url.clone()), a_stream.size_bytes);
+                }
+                (None, -1)
+            };
 
         if let Some(itag) = target_itag
             && let Some(matched) = reply.streams.iter().find(|s| s.itag == itag)
         {
-            let audio = resolve_fresh_audio(&matched.audio_companion_url).or_else(|| {
-                if !work_item.audio_companion_url.trim().is_empty() {
-                    select_best_stream_pair(&reply, &work_item.quality_label, false)
-                        .1
-                        .map(|c| c.url)
-                        .filter(|u| !u.trim().is_empty())
-                } else {
-                    None
-                }
+            let (mut audio_url, mut audio_bytes) =
+                resolve_fresh_audio(&matched.audio_companion_url, matched.audio_companion_bytes);
+            if audio_url.is_none()
+                && !work_item.audio_companion_url.trim().is_empty()
+                && let Some(c) = select_best_stream_pair(&reply, &work_item.quality_label, false).1
+                && !c.url.trim().is_empty()
+            {
+                audio_url = Some(c.url);
+                audio_bytes = c.size_bytes;
+            }
+            return Some(RefreshedYouTubeStream {
+                url: matched.url.clone(),
+                size_bytes: matched.size_bytes,
+                audio_url,
+                audio_bytes,
+                user_agent: matched.user_agent.clone(),
+                title: reply.title.clone(),
             });
-            return Some((matched.url.clone(), audio));
         }
 
         let audio_only = work_item
@@ -3242,14 +3320,26 @@ impl AppKernel {
         let (primary_opt, companion_opt) =
             select_best_stream_pair(&reply, &work_item.quality_label, audio_only);
         let best = primary_opt?;
-        let audio = companion_opt
-            .map(|c| c.url)
-            .filter(|u| !u.trim().is_empty())
-            .or_else(|| {
-                (!best.audio_companion_url.trim().is_empty())
-                    .then(|| best.audio_companion_url.clone())
-            });
-        Some((best.url, audio))
+        let (audio_url, audio_bytes) = if let Some(c) = companion_opt
+            && !c.url.trim().is_empty()
+        {
+            (Some(c.url), c.size_bytes)
+        } else if !best.audio_companion_url.trim().is_empty() {
+            (
+                Some(best.audio_companion_url.clone()),
+                best.audio_companion_bytes,
+            )
+        } else {
+            (None, -1)
+        };
+        Some(RefreshedYouTubeStream {
+            url: best.url,
+            size_bytes: best.size_bytes,
+            audio_url,
+            audio_bytes,
+            user_agent: best.user_agent,
+            title: reply.title,
+        })
     }
 
     fn make_progress_callback(
@@ -4222,6 +4312,94 @@ fn is_google_drive_host(raw_url: &str) -> bool {
     };
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
     host == "drive.google.com" || host == "drive.usercontent.google.com"
+}
+
+struct RefreshedYouTubeStream {
+    url: String,
+    size_bytes: i64,
+    audio_url: Option<String>,
+    audio_bytes: i64,
+    user_agent: String,
+    title: String,
+}
+
+fn apply_refreshed_youtube_stream(
+    work_item: &mut DownloadItem,
+    refreshed: RefreshedYouTubeStream,
+    reset_transfer_state: bool,
+) {
+    if reset_transfer_state {
+        let save_dir = PathBuf::from(work_item.save_directory.trim());
+        if !work_item.part_file_path.trim().is_empty() {
+            let p = Path::new(work_item.part_file_path.trim());
+            let resolved = if p.is_absolute() {
+                Some(p.to_path_buf())
+            } else if !save_dir.as_os_str().is_empty() {
+                resolve_path_strictly_under_root(&save_dir, work_item.part_file_path.trim()).ok()
+            } else {
+                None
+            };
+            if let Some(part_path) = resolved
+                && !has_reparse_point_in_path(&part_path)
+            {
+                let _ = std::fs::remove_file(&part_path);
+            }
+        }
+        if !save_dir.as_os_str().is_empty() && !work_item.file_name.trim().is_empty() {
+            let safe_name = sanitize_file_name(&work_item.file_name);
+            if let Ok(target) = resolve_path_strictly_under_root(&save_dir, &safe_name) {
+                let default_part = PathBuf::from(format!("{}.mhs.part", target.display()));
+                if !has_reparse_point_in_path(&default_part) {
+                    let _ = std::fs::remove_file(&default_part);
+                }
+            }
+        }
+        work_item.segments.clear();
+        work_item.downloaded_bytes = 0;
+        work_item.part_file_path.clear();
+        work_item.etag.clear();
+        work_item.etag_host.clear();
+        work_item.server_last_modified.clear();
+    }
+
+    work_item.url = refreshed.url;
+    work_item.total_bytes = if refreshed.size_bytes > 0 {
+        refreshed.size_bytes
+    } else {
+        -1
+    };
+    if let Some(audio) = refreshed.audio_url {
+        work_item.audio_companion_url = audio;
+        work_item.audio_companion_bytes = if refreshed.audio_bytes > 0 {
+            refreshed.audio_bytes
+        } else {
+            -1
+        };
+    }
+    if !refreshed.user_agent.trim().is_empty() {
+        work_item.user_agent = refreshed.user_agent;
+    }
+    if is_direct_mobile_googlevideo_url(&work_item.url) {
+        work_item.omit_cookies = true;
+        work_item.origin_header.clear();
+    } else {
+        work_item.omit_cookies = false;
+    }
+    if (is_placeholder_file_name(&work_item.file_name)
+        || work_item.file_name.trim().eq_ignore_ascii_case("watch"))
+        && !refreshed.title.trim().is_empty()
+    {
+        let base_title = sanitize_file_name(refreshed.title.trim());
+        if !base_title.is_empty() {
+            let save_dir = Path::new(work_item.save_directory.trim());
+            let desired = format!("{base_title}.mp4");
+            work_item.file_name = if !save_dir.as_os_str().is_empty() {
+                ensure_unique_filename_in_dir(save_dir, &desired)
+            } else {
+                desired
+            };
+        }
+    }
 }
 
 /// Summary file entry produced by [`inspect_torrent_target_blocking`].

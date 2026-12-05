@@ -330,14 +330,10 @@ impl AddDownloadDialog {
                 .unwrap_or(0)
                 .max(0);
             if total_bytes > 0 {
-                if let Some(ref mut cap) = self.preserved_capture
-                    && cap.file_size.unwrap_or(-1) <= 0
-                {
+                if let Some(ref mut cap) = self.preserved_capture {
                     cap.file_size = Some(total_bytes);
                 }
-                if self.total_bytes <= 0 {
-                    self.total_bytes = total_bytes.saturating_add(audio_bytes);
-                }
+                self.total_bytes = total_bytes.saturating_add(audio_bytes);
             }
             if let Some(suggested) = suggested_file_name.map(str::trim).filter(|s| !s.is_empty())
                 && is_generic_capture_filename(self.file_name_input.text())

@@ -20,9 +20,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use mhs_engine::{
-    AtomicSegmentSlot, BrowserRelayHub, DynamicSegmentEngine, MAX_RELAY_CHUNK_BYTES,
-    MAX_RELAY_SEEK_GAP_BYTES, OverlappedDiskPool, RelayChunkStatus, RelayJobRequest, SegmentTable,
-    googlevideo_burst_slice_bytes, sanitize_googlevideo_url,
+    AtomicSegmentSlot, BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine,
+    MAX_RELAY_CHUNK_BYTES, MAX_RELAY_SEEK_GAP_BYTES, OverlappedDiskPool, RelayChunkStatus,
+    RelayJobRequest, SegmentTable, googlevideo_burst_slice_bytes, sanitize_googlevideo_url,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -1991,4 +1991,435 @@ fn segment_table_uses_1_based_indices_and_normalizes_legacy_zero_based() {
     let resumed_persisted = resumed.to_persisted_segments("video.mp4.mhs.part");
     let resumed_indices: Vec<i32> = resumed_persisted.iter().map(|s| s.segment_index).collect();
     assert_eq!(resumed_indices, vec![1, 2]);
+}
+
+fn fb_iso_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn fb_iso_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.push(((flags >> 16) & 0xFF) as u8);
+    body.push(((flags >> 8) & 0xFF) as u8);
+    body.push((flags & 0xFF) as u8);
+    body.extend_from_slice(payload);
+    fb_iso_box(fourcc, &body)
+}
+
+fn build_exact_len_progressive_mp4(is_video: bool, exact_total_bytes: usize) -> Vec<u8> {
+    let build = |payload_len: usize| -> Vec<u8> {
+        let ftyp = fb_iso_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41");
+        let mut tkhd_p = vec![0u8; 80];
+        let track_id: u32 = if is_video { 1 } else { 2 };
+        tkhd_p[8..12].copy_from_slice(&track_id.to_be_bytes());
+        if is_video {
+            tkhd_p[72..76].copy_from_slice(&(1280u32 << 16).to_be_bytes());
+            tkhd_p[76..80].copy_from_slice(&(720u32 << 16).to_be_bytes());
+        }
+        let tkhd = fb_iso_full_box(b"tkhd", 0, 3, &tkhd_p);
+
+        let mut mdhd_p = vec![0u8; 20];
+        let timescale: u32 = if is_video { 90_000 } else { 48_000 };
+        mdhd_p[8..12].copy_from_slice(&timescale.to_be_bytes());
+        mdhd_p[12..16].copy_from_slice(&3000u32.to_be_bytes());
+        mdhd_p[16..18].copy_from_slice(&0x55C4u16.to_be_bytes());
+        let mdhd = fb_iso_full_box(b"mdhd", 0, 0, &mdhd_p);
+
+        let mut hdlr_p = Vec::new();
+        hdlr_p.extend_from_slice(&0u32.to_be_bytes());
+        hdlr_p.extend_from_slice(if is_video { b"vide" } else { b"soun" });
+        hdlr_p.extend_from_slice(&[0u8; 12]);
+        hdlr_p.extend_from_slice(b"Handler\0");
+        let hdlr = fb_iso_full_box(b"hdlr", 0, 0, &hdlr_p);
+
+        let stsd = if is_video {
+            let mut entry = Vec::new();
+            entry.extend_from_slice(&[0u8; 6]);
+            entry.extend_from_slice(&1u16.to_be_bytes());
+            entry.extend_from_slice(&[0u8; 16]);
+            entry.extend_from_slice(&1280u16.to_be_bytes());
+            entry.extend_from_slice(&720u16.to_be_bytes());
+            entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+            entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+            entry.extend_from_slice(&0u32.to_be_bytes());
+            entry.extend_from_slice(&1u16.to_be_bytes());
+            entry.extend_from_slice(&[0u8; 32]);
+            entry.extend_from_slice(&0x0018u16.to_be_bytes());
+            entry.extend_from_slice(&(-1i16).to_be_bytes());
+            let mut stsd_p = Vec::new();
+            stsd_p.extend_from_slice(&1u32.to_be_bytes());
+            stsd_p.extend_from_slice(&fb_iso_box(b"avc1", &entry));
+            fb_iso_full_box(b"stsd", 0, 0, &stsd_p)
+        } else {
+            let asc = [0x11u8, 0x90];
+            let mut esds = Vec::new();
+            esds.push(0x03);
+            esds.push((20 + asc.len()) as u8);
+            esds.extend_from_slice(&1u16.to_be_bytes());
+            esds.push(0x00);
+            esds.push(0x04);
+            esds.push((13 + 2 + asc.len()) as u8);
+            esds.push(0x40);
+            esds.push(0x15);
+            esds.extend_from_slice(&[0x00, 0x06, 0x00]);
+            esds.extend_from_slice(&128_000u32.to_be_bytes());
+            esds.extend_from_slice(&128_000u32.to_be_bytes());
+            esds.push(0x05);
+            esds.push(asc.len() as u8);
+            esds.extend_from_slice(&asc);
+            let esds_box = fb_iso_full_box(b"esds", 0, 0, &esds);
+
+            let mut entry = Vec::new();
+            entry.extend_from_slice(&[0u8; 6]);
+            entry.extend_from_slice(&1u16.to_be_bytes());
+            entry.extend_from_slice(&[0u8; 8]);
+            entry.extend_from_slice(&2u16.to_be_bytes());
+            entry.extend_from_slice(&16u16.to_be_bytes());
+            entry.extend_from_slice(&0u32.to_be_bytes());
+            entry.extend_from_slice(&(48_000u32 << 16).to_be_bytes());
+            entry.extend_from_slice(&esds_box);
+            let mut stsd_p = Vec::new();
+            stsd_p.extend_from_slice(&1u32.to_be_bytes());
+            stsd_p.extend_from_slice(&fb_iso_box(b"mp4a", &entry));
+            fb_iso_full_box(b"stsd", 0, 0, &stsd_p)
+        };
+
+        let mut stts_p = Vec::new();
+        stts_p.extend_from_slice(&1u32.to_be_bytes());
+        stts_p.extend_from_slice(&1u32.to_be_bytes());
+        stts_p.extend_from_slice(&3000u32.to_be_bytes());
+        let stts = fb_iso_full_box(b"stts", 0, 0, &stts_p);
+
+        let mut stsc_p = Vec::new();
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = fb_iso_full_box(b"stsc", 0, 0, &stsc_p);
+
+        let mut stsz_p = Vec::new();
+        stsz_p.extend_from_slice(&0u32.to_be_bytes());
+        stsz_p.extend_from_slice(&1u32.to_be_bytes());
+        stsz_p.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        let stsz = fb_iso_full_box(b"stsz", 0, 0, &stsz_p);
+
+        let build_moov = |mdat_data_start: u64| -> Vec<u8> {
+            let mut stco_p = Vec::new();
+            stco_p.extend_from_slice(&1u32.to_be_bytes());
+            stco_p.extend_from_slice(&(mdat_data_start as u32).to_be_bytes());
+            let stco = fb_iso_full_box(b"stco", 0, 0, &stco_p);
+            let stbl = fb_iso_box(
+                b"stbl",
+                &[stsd.clone(), stts.clone(), stsc.clone(), stsz.clone(), stco].concat(),
+            );
+            let minf = fb_iso_box(b"minf", &stbl);
+            let mdia = fb_iso_box(b"mdia", &[mdhd.clone(), hdlr.clone(), minf].concat());
+            let trak = fb_iso_box(b"trak", &[tkhd.clone(), mdia].concat());
+            fb_iso_box(b"moov", &trak)
+        };
+
+        let moov_len = build_moov(0).len();
+        let mdat_data_start = (ftyp.len() + moov_len + 8) as u64;
+        let moov = build_moov(mdat_data_start);
+        let fill_byte = if is_video { 0xA5u8 } else { 0x5Au8 };
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| fill_byte.wrapping_add((i & 0x3F) as u8))
+            .collect();
+        let mdat = fb_iso_box(b"mdat", &payload);
+        [ftyp, moov, mdat].concat()
+    };
+
+    let overhead = build(0).len();
+    let result = build(exact_total_bytes - overhead);
+    assert_eq!(result.len(), exact_total_bytes);
+    result
+}
+
+#[tokio::test]
+async fn facebook_fbcdn_estimated_size_dash_video_and_companion_audio_succeed() {
+    let video_mp4 = Arc::new(build_exact_len_progressive_mp4(true, 262_144));
+    let audio_mp4 = Arc::new(build_exact_len_progressive_mp4(false, 196_608));
+    let expected_video_sha = sha256_hex(&video_mp4);
+
+    let video_range_hits = Arc::new(AtomicUsize::new(0));
+    let audio_range_hits = Arc::new(AtomicUsize::new(0));
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let v_data = video_mp4.clone();
+    let a_data = audio_mp4.clone();
+    let v_hits = video_range_hits.clone();
+    let a_hits = audio_range_hits.clone();
+    let q_log_v = seen_queries.clone();
+    let q_log_a = seen_queries.clone();
+
+    let r416_payload = Arc::new(
+        (0..32_768)
+            .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let r416_data = r416_payload.clone();
+    let unranged_206_payload = Arc::new(
+        (0..16_384)
+            .map(|i| ((i * 23 + 7) & 0xFF) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let unranged_206_data = unranged_206_payload.clone();
+
+    let router = Router::new()
+        .route(
+            "/fb_video.mp4",
+            any(move |req: Request<Body>| {
+                let data = v_data.clone();
+                let hits = v_hits.clone();
+                let q_log = q_log_v.clone();
+                async move {
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    q_log.lock().unwrap().push(query);
+                    let total = data.len();
+                    if let Some((start, end)) = parse_range_header(req.headers(), total) {
+                        if end > start {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                http::header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(http::header::CONTENT_LENGTH, end - start + 1)
+                            .body(Body::from(data[start..=end].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::CONTENT_LENGTH, total)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/fb_audio.m4a",
+            any(move |req: Request<Body>| {
+                let data = a_data.clone();
+                let hits = a_hits.clone();
+                let q_log = q_log_a.clone();
+                async move {
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    q_log.lock().unwrap().push(query);
+                    let total = data.len();
+                    if let Some((start, end)) = parse_range_header(req.headers(), total) {
+                        if end > start {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(
+                                http::header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(http::header::CONTENT_LENGTH, end - start + 1)
+                            .body(Body::from(data[start..=end].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::CONTENT_LENGTH, total)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/r416.bin",
+            any(move |req: Request<Body>| {
+                let data = r416_data.clone();
+                async move {
+                    let total = data.len();
+                    let range_hdr = req
+                        .headers()
+                        .get(http::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if range_hdr == "bytes=0-0" {
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::CONTENT_RANGE, format!("bytes 0-0/{total}"))
+                            .header(http::header::CONTENT_LENGTH, 1)
+                            .body(Body::from(vec![data[0]]))
+                            .unwrap();
+                    }
+                    if !range_hdr.is_empty() {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(http::header::CONTENT_RANGE, format!("bytes */{total}"))
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_LENGTH, total)
+                        .body(Body::from(data.as_ref().clone()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/unranged-206.bin",
+            any(move |req: Request<Body>| {
+                let data = unranged_206_data.clone();
+                async move {
+                    let total = data.len();
+                    if req.headers().get(http::header::RANGE).is_some() {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            http::header::CONTENT_RANGE,
+                            format!("bytes 0-{}/{total}", total - 1),
+                        )
+                        .header(http::header::CONTENT_LENGTH, total)
+                        .body(Body::from(data.as_ref().clone()))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let addr = start_axum_server(router).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    let policy = loopback_policy(cfg.clone());
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(policy.clone(), pool.clone(), relay.clone());
+    let pp = DownloadPostProcessor::new(policy)
+        .with_disk_pool(pool)
+        .with_relay_hub(relay);
+
+    // 1. Overestimated Facebook DASH video (11_880_000 vs 262_144) + overestimated companion audio (950_000 vs 196_608)
+    let mut item_dash = DownloadItem {
+        url: format!(
+            "http://{addr}/fb_video.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfMTA4MHBfaGcyNjQifQ==&bytestart=0&byteend=65535&alr=yes"
+        ),
+        file_name: "facebook_reel.mp4".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        total_bytes: 11_880_000,
+        audio_companion_url: format!(
+            "http://{addr}/fb_audio.m4a?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfYXVkaW8ifQ==&bytestart=0&byteend=32767&alr=yes"
+        ),
+        audio_companion_bytes: 950_000,
+        max_connections: 4,
+        ..Default::default()
+    };
+
+    let stage1 = engine
+        .download_item(&mut item_dash, CancellationToken::new(), None)
+        .await
+        .expect("fresh download must replace bitrate estimate with authoritative probe size");
+    assert_eq!(stage1.total_bytes, 262_144);
+    assert_eq!(item_dash.total_bytes, 262_144);
+    assert_eq!(std::fs::read(&stage1.target_path).unwrap(), *video_mp4);
+    assert!(
+        video_range_hits.load(Ordering::Relaxed) >= 1,
+        "expected HTTP 206 range fetch for Facebook DASH video"
+    );
+
+    let post = pp
+        .process(
+            &mut item_dash,
+            &mut cfg,
+            &stage1.target_path,
+            &[],
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("parallel companion audio with estimated size must probe and mux cleanly");
+    assert!(post.final_path.is_file());
+    assert!(post.mux_outcome.is_some());
+    assert!(
+        audio_range_hits.load(Ordering::Relaxed) >= 2,
+        "expected parallel HTTP 206 range fetches for companion audio"
+    );
+
+    // Verify bytestart/byteend/alr were stripped and raw base64 efg=...== survived intact on wire
+    for q in seen_queries.lock().unwrap().iter() {
+        assert!(!q.contains("bytestart="), "bytestart leaked on wire: {q}");
+        assert!(!q.contains("byteend="), "byteend leaked on wire: {q}");
+        assert!(!q.contains("alr="), "alr leaked on wire: {q}");
+        assert!(
+            q.contains("=="),
+            "base64 efg== padding corrupted on wire: {q}"
+        );
+    }
+
+    // 2. Underestimated bitrate estimate (240_000 vs 262_144) on standalone video download
+    let mut item_under = DownloadItem {
+        url: format!(
+            "http://{addr}/fb_video.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfdjRfMTA4MHBfaGcyNjQifQ==&bytestart=0&byteend=65535"
+        ),
+        file_name: "facebook_under.mp4".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        total_bytes: 240_000,
+        max_connections: 4,
+        ..Default::default()
+    };
+    let under_out = engine
+        .download_item(&mut item_under, CancellationToken::new(), None)
+        .await
+        .expect("underestimated fresh download succeeds with exact server bytes");
+    assert_eq!(under_out.total_bytes, 262_144);
+    assert_eq!(under_out.sha256_hex, expected_video_sha);
+    assert_eq!(std::fs::read(&under_out.target_path).unwrap(), *video_mp4);
+
+    // 3. HTTP 416 at 0 downloaded bytes falls back cleanly to un-ranged single-stream 200 OK
+    let mut item_416 = DownloadItem {
+        url: format!("http://{addr}/r416.bin"),
+        file_name: "r416.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 2,
+        ..Default::default()
+    };
+    let out_416 = engine
+        .download_item(&mut item_416, CancellationToken::new(), None)
+        .await
+        .expect("HTTP 416 at 0 bytes falls back to un-ranged single-stream GET");
+    assert!(out_416.fell_back_to_single_stream);
+    assert_eq!(out_416.total_bytes, r416_payload.len() as u64);
+    assert_eq!(std::fs::read(&out_416.target_path).unwrap(), *r416_payload);
+
+    // 4. Non-resumable full-range HTTP 206 starting at offset 0 is accepted cleanly
+    let mut item_u206 = DownloadItem {
+        url: format!("http://{addr}/unranged-206.bin"),
+        file_name: "unranged_206.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 1,
+        ..Default::default()
+    };
+    let out_u206 = engine
+        .download_item(&mut item_u206, CancellationToken::new(), None)
+        .await
+        .expect("full-range HTTP 206 starting at 0 without Range header succeeds");
+    assert_eq!(out_u206.total_bytes, unranged_206_payload.len() as u64);
+    assert_eq!(
+        std::fs::read(&out_u206.target_path).unwrap(),
+        *unranged_206_payload
+    );
 }
