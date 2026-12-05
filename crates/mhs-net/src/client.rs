@@ -710,6 +710,13 @@ impl HttpRequestSpec {
             retry_own_ua_on_403_412: false,
         }
     }
+
+    /// Creates a `GET` request specification intended for lightweight URL metadata probing.
+    pub fn probe_get(url: impl Into<String>) -> Self {
+        let mut spec = Self::new(Method::GET, url);
+        spec.retry_own_ua_on_403_412 = true;
+        spec
+    }
 }
 
 /// Metadata extracted by [`MhsHttpClient::probe_url`] matching `ShihabProbeMetadata`.

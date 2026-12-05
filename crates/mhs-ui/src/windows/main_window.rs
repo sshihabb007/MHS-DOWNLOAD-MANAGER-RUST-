@@ -385,6 +385,7 @@ pub struct MainWindowController {
     pub last_clipboard_text: String,
     pub status_message: String,
     pub completion_coalescer: CompletionCoalescer,
+    pub standalone_progress_popups: bool,
     pub pending_commands: Vec<EngineCommand>,
     pub last_shell_open_request: Option<PathBuf>,
     pending_shell_open: Option<PathBuf>,
@@ -460,6 +461,7 @@ impl MainWindowController {
             last_clipboard_text: String::new(),
             status_message: "Ready".to_string(),
             completion_coalescer: CompletionCoalescer::default(),
+            standalone_progress_popups: false,
             pending_commands: Vec::new(),
             last_shell_open_request: None,
             pending_shell_open: None,
@@ -588,7 +590,9 @@ impl MainWindowController {
             }
             self.pending_commands.extend(out.commands);
         }
-        if let Some(req) = out.open_file_request.or(out.open_folder_request) {
+        if let Some(req) = out.open_with_request {
+            self.pending_shell_action = Some(ShellActionRequest::OpenWith(req));
+        } else if let Some(req) = out.open_file_request.or(out.open_folder_request) {
             self.last_shell_open_request = Some(req.clone());
             self.pending_shell_open = Some(req);
         }
@@ -2090,6 +2094,9 @@ impl MainWindowController {
         {
             if row.status == DownloadStatus::Completed {
                 self.queue_open_completed_row(&row, false);
+            } else if self.standalone_progress_popups {
+                self.pending_commands
+                    .push(EngineCommand::RequestShowProgressPopup { id: row.id });
             } else {
                 self.router.open(DialogId::Progress, cfg, Some(&row));
             }
@@ -2343,6 +2350,9 @@ impl MainWindowController {
                 if let Some(row) = self.primary_selected_row().cloned() {
                     if row.status == DownloadStatus::Completed {
                         self.queue_open_completed_row(&row, false);
+                    } else if self.standalone_progress_popups {
+                        self.pending_commands
+                            .push(EngineCommand::RequestShowProgressPopup { id: row.id });
                     } else {
                         self.router.open(DialogId::Progress, cfg, Some(&row));
                     }
@@ -3257,7 +3267,12 @@ impl MainWindowController {
             }
             MenuAction::OpenProgressSelected => {
                 if let Some(row) = self.primary_selected_row().cloned() {
-                    self.router.open(DialogId::Progress, cfg, Some(&row));
+                    if self.standalone_progress_popups {
+                        self.pending_commands
+                            .push(EngineCommand::RequestShowProgressPopup { id: row.id });
+                    } else {
+                        self.router.open(DialogId::Progress, cfg, Some(&row));
+                    }
                 }
             }
             MenuAction::OpenCompletedFile { open_with } => {
@@ -4523,6 +4538,13 @@ impl MainWindow {
         self.inner.borrow_mut().exit_requested = true;
     }
 
+    pub fn set_standalone_progress_popups(&mut self, enabled: bool) {
+        self.inner
+            .borrow_mut()
+            .controller
+            .standalone_progress_popups = enabled;
+    }
+
     pub fn apply_theme(&mut self, palette: ThemePaletteRuntime) {
         self.chrome.apply_theme(palette.clone());
         let hwnd = {
@@ -5490,7 +5512,7 @@ fn execute_deferred_win32_ops(inner: &Rc<RefCell<MainWindowInner>>, ops: Vec<Def
     }
 }
 
-fn execute_shell_action_unlocked(action: &ShellActionRequest) {
+pub(crate) fn execute_shell_action_unlocked(action: &ShellActionRequest) {
     match action {
         ShellActionRequest::OpenPath(p) | ShellActionRequest::OpenFolder(p) => {
             open_shell_path_unlocked(p);

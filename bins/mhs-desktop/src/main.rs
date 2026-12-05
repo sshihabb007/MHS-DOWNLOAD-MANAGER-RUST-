@@ -14,17 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mhs_app::{
-    AddDownloadRequest, AppKernel, LaunchMode, ParsedCliArgs, UiEvent,
-    resolve_youtube_streams_blocking,
+    AddDownloadRequest, AppKernel, BatchCaptureRequest, BatchLinkEntry, LaunchMode, ParsedCliArgs,
+    UiEvent, resolve_youtube_streams_blocking,
 };
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_servers::{
-    BridgeHooks, BridgeServerHandle, BridgeServerOptions, Cnl2ServerHandle, Cnl2ServerOptions,
-    DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT, DEFAULT_REMOTE_UI_PORT, MAIN_QUEUE_NAME,
-    NativeHostOptions, RemoteUiServerHandle, RemoteUiServerOptions,
-    forward_cli_to_running_instance, run_cli_subcommand, run_mcp_stdio_server,
-    run_native_messaging_loop_with_options, start_bridge_server_with_options,
-    start_cnl2_server_with_options, start_remote_ui_server_with_options,
+    BridgeHooks, BridgeServerHandle, BridgeServerOptions, Cnl2LinksHook, Cnl2ServerHandle,
+    Cnl2ServerOptions, DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT, DEFAULT_REMOTE_UI_PORT,
+    MAIN_QUEUE_NAME, NativeHostOptions, RemoteUiServerHandle, RemoteUiServerOptions,
+    batch_capture_to_request, captured_link_to_add_request, forward_cli_to_running_instance,
+    run_cli_subcommand, run_mcp_stdio_server, run_native_messaging_loop_with_options,
+    start_bridge_server_with_options, start_cnl2_server_with_options,
+    start_remote_ui_server_with_options,
 };
 use mhs_storage::{SecretsVault, StateStore};
 #[cfg(feature = "gui")]
@@ -210,6 +211,7 @@ fn run_full_desktop_gui(
         bridge_port,
         false,
         enable_heartbeat,
+        true,
     ))?;
     let cfg = services.kernel.config_snapshot();
 
@@ -303,6 +305,7 @@ impl RunningServices {
         bridge_port: u16,
         handle_auto_close_in_loop: bool,
         enable_heartbeat: bool,
+        gui_mode: bool,
     ) -> MhsResult<Self> {
         let kernel = AppKernel::open(parsed.custom_config_dir.as_deref())?;
         let _ = kernel.store().load_or_create_bridge_token()?;
@@ -328,18 +331,76 @@ impl RunningServices {
         let exit_hook_flag = exit_requested.clone();
         let exit_hook_notify = exit_notify.clone();
 
+        let mut bridge_hooks = BridgeHooks {
+            on_exit: Some(Arc::new(move || {
+                exit_hook_flag.store(true, Ordering::Release);
+                exit_hook_notify.notify_one();
+            })),
+            ..Default::default()
+        };
+        let mut cnl2_links_hook: Option<Cnl2LinksHook> = None;
+
+        if gui_mode {
+            let cap_kernel = kernel.clone();
+            bridge_hooks.on_capture = Some(Arc::new(move |dto| {
+                let req = captured_link_to_add_request(&dto);
+                let _ = cap_kernel.request_browser_capture(req);
+            }));
+
+            let batch_kernel = kernel.clone();
+            bridge_hooks.on_batch_capture = Some(Arc::new(move |dto| {
+                let req = batch_capture_to_request(&dto);
+                batch_kernel.request_browser_batch_capture(req);
+            }));
+
+            let cnl_kernel = kernel.clone();
+            cnl2_links_hook = Some(Arc::new(move |urls, safe_source, passwords| {
+                if urls.is_empty() {
+                    return;
+                }
+                let first_password = passwords
+                    .split(['\r', '\n', ','])
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string);
+                let referer = (!safe_source.is_empty()).then_some(safe_source.clone());
+
+                if urls.len() == 1 {
+                    if let Some(url) = urls.into_iter().next() {
+                        let _ = cnl_kernel.request_browser_capture(AddDownloadRequest {
+                            url,
+                            referer,
+                            archive_password: first_password,
+                            start_immediately: true,
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    let links = urls
+                        .into_iter()
+                        .map(|url| BatchLinkEntry {
+                            url,
+                            referer: referer.clone().unwrap_or_default(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    cnl_kernel.request_browser_batch_capture(BatchCaptureRequest {
+                        page_url: safe_source,
+                        page_title: "Click'n'Load 2".to_string(),
+                        links,
+                        start_immediately: false,
+                        ..Default::default()
+                    });
+                }
+            }));
+        }
+
         let bridge_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bridge_port);
         let bridge_handle = start_bridge_server_with_options(
             kernel.clone(),
             BridgeServerOptions {
                 bind_addr: bridge_addr,
-                hooks: BridgeHooks {
-                    on_exit: Some(Arc::new(move || {
-                        exit_hook_flag.store(true, Ordering::Release);
-                        exit_hook_notify.notify_one();
-                    })),
-                    ..Default::default()
-                },
+                hooks: bridge_hooks,
                 ..Default::default()
             },
         )
@@ -382,6 +443,7 @@ impl RunningServices {
                 kernel.clone(),
                 Cnl2ServerOptions {
                     bind_addr: cnl_addr,
+                    on_links_received: cnl2_links_hook,
                     ..Default::default()
                 },
             )
@@ -482,7 +544,7 @@ impl RunningServices {
 }
 
 async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsResult<i32> {
-    let mut services = RunningServices::start(parsed, bridge_port, true, false).await?;
+    let mut services = RunningServices::start(parsed, bridge_port, true, false, false).await?;
     if let Some(handle) = services.loop_task.take() {
         let _ = handle.await;
     }

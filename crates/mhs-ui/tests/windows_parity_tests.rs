@@ -2120,3 +2120,438 @@ fn v124_shell_parity_menubar_ribbon_header_footer_context_menu_and_storage_toggl
         [EngineCommand::UpdateConfig(updated)] if !updated.show_categories_panel
     ));
 }
+
+#[test]
+fn v124_standalone_popup_dialogs_and_metadata_preservation() {
+    use mhs_app::{AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry};
+    use mhs_ui::windows::{
+        BATCH_LINKS_WINDOW_HEIGHT_DIP, BATCH_LINKS_WINDOW_WIDTH_DIP, BrowserBatchLinksDialog,
+        COMPLETION_BATCH_HEIGHT_DIP, COMPLETION_BATCH_WIDTH_DIP, COMPLETION_SINGLE_HEIGHT_DIP,
+        COMPLETION_SINGLE_WIDTH_DIP, FILE_INFO_WINDOW_HEIGHT_DIP, FILE_INFO_WINDOW_WIDTH_DIP,
+        PROGRESS_WINDOW_HEIGHT_COLLAPSED_DIP, PROGRESS_WINDOW_HEIGHT_EXPANDED_DIP,
+        PROGRESS_WINDOW_WIDTH_DIP, TORRENT_ADD_WINDOW_HEIGHT_DIP, TORRENT_ADD_WINDOW_WIDTH_DIP,
+    };
+
+    assert_eq!(FILE_INFO_WINDOW_WIDTH_DIP, 626.0);
+    assert_eq!(FILE_INFO_WINDOW_HEIGHT_DIP, 402.0);
+    assert_eq!(TORRENT_ADD_WINDOW_WIDTH_DIP, 740.0);
+    assert_eq!(TORRENT_ADD_WINDOW_HEIGHT_DIP, 560.0);
+    assert_eq!(PROGRESS_WINDOW_WIDTH_DIP, 596.0);
+    assert_eq!(PROGRESS_WINDOW_HEIGHT_EXPANDED_DIP, 474.0);
+    assert_eq!(PROGRESS_WINDOW_HEIGHT_COLLAPSED_DIP, 318.0);
+    assert_eq!(COMPLETION_SINGLE_WIDTH_DIP, 590.0);
+    assert_eq!(COMPLETION_SINGLE_HEIGHT_DIP, 285.0);
+    assert_eq!(COMPLETION_BATCH_WIDTH_DIP, 490.0);
+    assert_eq!(COMPLETION_BATCH_HEIGHT_DIP, 260.0);
+    assert_eq!(BATCH_LINKS_WINDOW_WIDTH_DIP, 800.0);
+    assert_eq!(BATCH_LINKS_WINDOW_HEIGHT_DIP, 535.0);
+
+    let dl_root = PathBuf::from(r"C:\Users\Test\Downloads");
+    let store_dir = PathBuf::from(r"C:\Users\Test\AppData\Local\ShihabMehediIDM");
+    let cfg = AppConfig {
+        categories: AppConfig::default_categories(&dl_root),
+        queues: AppConfig::default_queues(),
+        ..Default::default()
+    };
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let mut dl = DrawList::new();
+
+    // 1. AddDownloadDialog::from_capture_request (smart googlevideo filename, probe update, metadata preservation)
+    let capture_req = AddDownloadRequest {
+        url: "https://rr2---sn-xyz.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=137".into(),
+        file_name: Some("videoplayback".into()),
+        referer: Some("https://www.youtube.com/watch?v=99".into()),
+        cookies: Some("VISITOR_INFO1=ok".into()),
+        user_agent: Some("Chrome/130".into()),
+        origin: Some("https://www.youtube.com".into()),
+        audio_url: Some("https://rr2---sn-xyz.googlevideo.com/videoplayback?itag=140".into()),
+        audio_size: Some(1_048_576),
+        file_size: None,
+        mime_type: Some("video/mp4".into()),
+        tab_title: Some("System Design Deep Dive".into()),
+        quality_label: Some("1080p".into()),
+        tab_id: 19,
+        post_body: Some("track=1".into()),
+        start_immediately: true,
+        ..Default::default()
+    };
+    let mut file_info = AddDownloadDialog::from_capture_request(&cfg, &capture_req, &dl_root, 55);
+    assert!(file_info.standalone);
+    assert_eq!(file_info.mode, AddDownloadMode::FileInfoCapture);
+    assert_eq!(
+        file_info.file_name_input.text(),
+        "System Design Deep Dive [1080p].mp4"
+    );
+    assert!(file_info.probing);
+
+    assert!(file_info.apply_probe_result(55, 10_485_760, true, Some("ignored_generic.mp4"), None));
+    assert!(!file_info.probing);
+    assert!(
+        file_info
+            .size_resume_badge
+            .contains("Resume capability: Yes")
+    );
+    assert!(file_info.size_resume_badge.contains("audio"));
+
+    dl.clear();
+    file_info
+        .build_draw_list(
+            mhs_ui::RectF::new(0.0, 0.0, 626.0, 402.0),
+            &palette,
+            &mut dl,
+        )
+        .unwrap();
+    assert!(dl.contains_text("Download Later"));
+    assert!(dl.contains_text("Start Download"));
+    assert!(dl.contains_text("Browse..."));
+
+    let start_cmd = file_info
+        .to_engine_command(true, &cfg, &store_dir)
+        .expect("start cmd");
+    match start_cmd {
+        EngineCommand::AddDownload(boxed) => {
+            assert!(boxed.start_immediately);
+            assert!(boxed.open_progress_popup);
+            assert_eq!(boxed.audio_url, capture_req.audio_url);
+            assert_eq!(boxed.audio_size, Some(1_048_576));
+            assert_eq!(boxed.file_size, Some(10_485_760));
+            assert_eq!(boxed.quality_label.as_deref(), Some("1080p"));
+            assert_eq!(boxed.cookies.as_deref(), Some("VISITOR_INFO1=ok"));
+            assert_eq!(boxed.origin.as_deref(), Some("https://www.youtube.com"));
+            assert_eq!(boxed.user_agent.as_deref(), Some("Chrome/130"));
+            assert_eq!(boxed.post_body.as_deref(), Some("track=1"));
+            assert_eq!(boxed.tab_id, 19);
+        }
+        other => panic!("expected AddDownload, got {other:?}"),
+    }
+
+    // Regression: YouTube streams set omit_cookies=true with incognito=false;
+    // must NOT check Private / Incognito while still forwarding omit_cookies=true.
+    let yt_omit_req = AddDownloadRequest {
+        omit_cookies: true,
+        incognito: false,
+        ..capture_req.clone()
+    };
+    let mut yt_info = AddDownloadDialog::from_capture_request(&cfg, &yt_omit_req, &dl_root, 56);
+    assert!(
+        !yt_info.incognito.checked,
+        "omit_cookies must not falsely enable Private/Incognito history stripping"
+    );
+    match yt_info
+        .to_engine_command(true, &cfg, &store_dir)
+        .expect("yt omit cmd")
+    {
+        EngineCommand::AddDownload(boxed) => {
+            assert!(!boxed.incognito);
+            assert!(boxed.omit_cookies);
+            assert!(boxed.cookies.is_none());
+        }
+        other => panic!("expected AddDownload, got {other:?}"),
+    }
+
+    let later_cmd = file_info
+        .to_engine_command(false, &cfg, &store_dir)
+        .expect("later cmd");
+    match later_cmd {
+        EngineCommand::AddDownload(boxed) => {
+            assert!(!boxed.start_immediately);
+            assert!(!boxed.open_progress_popup);
+            assert_eq!(boxed.queue.as_deref(), Some("Main Download Queue"));
+        }
+        other => panic!("expected AddDownload, got {other:?}"),
+    }
+
+    // 2. TorrentInspectorDialog::from_capture_request (740x560)
+    let tor_req = AddDownloadRequest {
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=UbuntuISO".into(),
+        start_immediately: true,
+        ..Default::default()
+    };
+    let mut tor_add = TorrentInspectorDialog::from_capture_request(&cfg, &tor_req, &dl_root);
+    assert!(tor_add.standalone);
+    assert_eq!(tor_add.rename_input.text(), "UbuntuISO");
+    assert!(!tor_add.info_hash_hex.is_empty());
+    dl.clear();
+    tor_add
+        .build_draw_list(
+            mhs_ui::RectF::new(0.0, 0.0, 740.0, 560.0),
+            &palette,
+            &mut dl,
+        )
+        .unwrap();
+    assert!(dl.contains_text("Browse..."));
+
+    // 3. ProgressDialog::new_standalone (596x474 expanded <-> 596x318 collapsed, Pause on Cancel)
+    let mut row = sample_row("prog-1", DownloadStatus::Downloading, false);
+    row.is_ytdlp = true;
+    row.percent = 42.5;
+    let mut prog = ProgressDialog::new_standalone(&row, SpeedUnit::MegaBytesPerSec);
+    assert!(prog.standalone);
+    assert_eq!(prog.window_title(), "42.5% \u{2014} prog-1.zip");
+    assert_eq!(prog.target_window_size_dip(), (596.0, 474.0));
+    assert!(!prog.toggle_details());
+    assert_eq!(prog.target_window_size_dip(), (596.0, 318.0));
+    assert!(matches!(
+        prog.standalone_cancel_command(),
+        Some(EngineCommand::Pause { ref target }) if target == "prog-1"
+    ));
+    dl.clear();
+    prog.build_draw_list(
+        mhs_ui::RectF::new(0.0, 0.0, 596.0, 318.0),
+        &palette,
+        &mut dl,
+    )
+    .unwrap();
+    assert!(dl.contains_text("Download status"));
+    assert!(dl.contains_text("Show details >>"));
+    assert!(dl.contains_text("Stop & Save MP4"));
+
+    // 4. CompletionPopupDialog::new_standalone (590x285 single / 490x260 batch)
+    let mut done1 = sample_row("done-s", DownloadStatus::Completed, false);
+    done1.downloaded_bytes = 2_048_000;
+    let comp_single = CompletionPopupDialog::new_standalone(vec![done1.clone()], &cfg);
+    assert_eq!(comp_single.preferred_window_size_dip(), (590.0, 285.0));
+    dl.clear();
+    comp_single
+        .build_draw_list(
+            mhs_ui::RectF::new(0.0, 0.0, 590.0, 285.0),
+            &palette,
+            &mut dl,
+        )
+        .unwrap();
+    assert!(dl.contains_text("Open With"));
+
+    let comp_batch = CompletionPopupDialog::new_standalone(vec![done1.clone(), done1], &cfg);
+    assert_eq!(comp_batch.preferred_window_size_dip(), (490.0, 260.0));
+
+    // 5. BrowserBatchLinksDialog (800x535, hides HTML by default, check/uncheck filtering)
+    let mut batch_dlg = BrowserBatchLinksDialog::from_capture_request(&BatchCaptureRequest {
+        page_url: "https://example.org/releases".into(),
+        page_title: "Releases".into(),
+        cookies: String::new(),
+        user_agent: String::new(),
+        links: vec![
+            BatchLinkEntry {
+                url: "https://example.org/index.html".into(),
+                text: "Home".into(),
+                file_type: "html".into(),
+                referer: String::new(),
+            },
+            BatchLinkEntry {
+                url: "https://example.org/app.zip".into(),
+                text: "App Archive".into(),
+                file_type: "zip".into(),
+                referer: String::new(),
+            },
+        ],
+        start_immediately: false,
+    });
+    assert_eq!(batch_dlg.selected_count(), 1);
+    batch_dlg.uncheck_all_visible();
+    assert!(batch_dlg.to_engine_command().is_err());
+    batch_dlg.check_all_visible();
+    assert!(matches!(
+        batch_dlg.to_engine_command(),
+        Ok(EngineCommand::AddBatch(_))
+    ));
+}
+
+#[test]
+fn real_win32_standalone_popup_manager_handle_soak_and_chrome_config() {
+    use mhs_app::{AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry};
+    use mhs_ui::windows::{COMPLETION_COALESCE_WINDOW, StandalonePopupManager};
+    use mhs_ui::{
+        CaptionButton, CaptionButtonConfig, ChromeHitZone, ChromeWindow, ChromeWindowConfig,
+        PointPx, classify_nc_hit_test_with_buttons,
+    };
+
+    let _guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ole = TestOleGuard::init();
+
+    // 1. Verify CaptionButtonConfig hit-testing for FileInfo / Completion / Resizable chrome layouts
+    let file_info_cfg = ChromeWindowConfig {
+        resizable: false,
+        show_background_minimize: false,
+        show_minimize_button: true,
+        show_disabled_maximize_slot: true,
+        ..Default::default()
+    };
+    let fi_buttons = CaptionButtonConfig::from_window_config(&file_info_cfg);
+    assert!(!fi_buttons.maximize_enabled);
+    assert!(fi_buttons.show_maximize);
+    let win_rect = RectPx::new(0, 0, 626, 402);
+    // Disabled slot 2 (`538..582`) must NOT hit MaximizeRestore; resize edge (`x = 2`) returns Client
+    assert_eq!(
+        classify_nc_hit_test_with_buttons(
+            PointPx::new(560, 10),
+            win_rect,
+            96.0,
+            false,
+            32.0,
+            0.0,
+            fi_buttons,
+        ),
+        ChromeHitZone::Client
+    );
+    assert_eq!(
+        classify_nc_hit_test_with_buttons(
+            PointPx::new(600, 10),
+            win_rect,
+            96.0,
+            false,
+            32.0,
+            0.0,
+            fi_buttons,
+        ),
+        ChromeHitZone::CaptionButton(CaptionButton::Close)
+    );
+
+    // 2. ChromeWindow dynamic set_title + resize_client_dip test (hidden)
+    let dark = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let light = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Classic Light", 100);
+    {
+        let mut chrome = ChromeWindow::new(
+            ChromeWindowConfig {
+                title: "Initial".into(),
+                width_dip: 596.0,
+                height_dip: 474.0,
+                min_width_dip: 596.0,
+                min_height_dip: 318.0,
+                resizable: false,
+                visible: false,
+                top_most: false,
+                center_on_screen: true,
+                show_background_minimize: true,
+                show_minimize_button: true,
+                show_disabled_maximize_slot: true,
+                ..Default::default()
+            },
+            dark.clone(),
+        )
+        .expect("create hidden ChromeWindow");
+        chrome.set_title("50.0% \u{2014} file.zip");
+        let (_, h_before, _) = chrome.client_size_and_dpi();
+        chrome.resize_client_dip(596.0, 318.0);
+        let (_, h_after, _) = chrome.client_size_and_dpi();
+        assert!(
+            h_after < h_before,
+            "expected collapse height {h_after} < {h_before}"
+        );
+        drop(chrome);
+        pump_thread_messages();
+    }
+
+    let dl_base = PathBuf::from(r"C:\Users\Test\Downloads");
+    let store_base = PathBuf::from(r"C:\Users\Test\AppData\Local\ShihabMehediIDM");
+    let cfg = AppConfig {
+        categories: AppConfig::default_categories(&dl_base),
+        queues: AppConfig::default_queues(),
+        show_download_complete_dialog: true,
+        ..Default::default()
+    };
+
+    // Warmup cycle so D3D/D2D/DXGI caches stabilize before measuring handle delta
+    {
+        let mut mgr = StandalonePopupManager::new_hidden_for_test(
+            true,
+            dark.clone(),
+            &cfg,
+            store_base.clone(),
+        )
+        .expect("warmup popup mgr");
+        mgr.enqueue_capture(
+            AddDownloadRequest {
+                url: "https://example.org/warm.zip".into(),
+                start_immediately: true,
+                ..Default::default()
+            },
+            &cfg,
+        );
+        mgr.open_or_focus_progress(&sample_row("w1", DownloadStatus::Downloading, false), &cfg);
+        mgr.render_all_for_test().expect("warmup render");
+        mgr.close_all();
+        drop(mgr);
+        pump_thread_messages();
+    }
+
+    let proc_handle = unsafe { GetCurrentProcess() };
+    let gdi_before = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    let user_before = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+
+    for iter in 0..6u32 {
+        let pal = if iter % 2 == 0 {
+            dark.clone()
+        } else {
+            light.clone()
+        };
+        let mut mgr =
+            StandalonePopupManager::new_hidden_for_test(true, pal, &cfg, store_base.clone())
+                .expect("soak popup mgr");
+
+        mgr.enqueue_capture(
+            AddDownloadRequest {
+                url: format!("https://example.org/item_{iter}.zip"),
+                start_immediately: true,
+                ..Default::default()
+            },
+            &cfg,
+        );
+        assert!(mgr.has_active_capture());
+        mgr.apply_probe_result(1, 2048, true, None, None);
+
+        let prog_row = sample_row(&format!("p-{iter}"), DownloadStatus::Downloading, false);
+        mgr.open_or_focus_progress(&prog_row, &cfg);
+        assert_eq!(mgr.open_progress_count(), 1);
+
+        mgr.open_batch_capture(
+            BatchCaptureRequest {
+                page_url: "https://example.org".into(),
+                page_title: "Batch".into(),
+                cookies: String::new(),
+                user_agent: String::new(),
+                links: vec![BatchLinkEntry {
+                    url: "https://example.org/f.zip".into(),
+                    text: "F".into(),
+                    file_type: "zip".into(),
+                    referer: String::new(),
+                }],
+                start_immediately: false,
+            },
+            &cfg,
+        );
+        assert!(mgr.has_batch_popup());
+
+        let t0 = Instant::now();
+        mgr.on_download_completed(
+            sample_row(&format!("p-{iter}"), DownloadStatus::Completed, false),
+            &cfg,
+            t0,
+        );
+        // Progress popup for finished download closes immediately; Completion opens after 600 ms
+        assert_eq!(mgr.open_progress_count(), 0);
+        assert!(mgr.has_pending_coalesce());
+        mgr.poll_completion_coalesce(
+            &cfg,
+            t0 + COMPLETION_COALESCE_WINDOW + Duration::from_millis(5),
+        );
+        assert_eq!(mgr.open_completion_count(), 1);
+
+        mgr.apply_theme(light.clone());
+        mgr.render_all_for_test().expect("soak render all popups");
+        mgr.close_all();
+        drop(mgr);
+        pump_thread_messages();
+    }
+
+    let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    let user_after = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+    assert_eq!(
+        gdi_after, gdi_before,
+        "Standalone popup GDI handle leak detected: before={gdi_before}, after={gdi_after}"
+    );
+    assert_eq!(
+        user_after, user_before,
+        "Standalone popup USER handle leak detected: before={user_before}, after={user_after}"
+    );
+}

@@ -11,12 +11,18 @@ use mhs_core::checksum::{
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
 
+use crate::chrome_window::DEFAULT_CAPTION_HEIGHT_DIP;
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
-    Button, ButtonVariant, Checkbox, ClipboardBackend, DrawList, ModalDialogFrame, RectF, Slider,
-    TextDrawStyle, TextInput,
+    Button, ButtonVariant, Checkbox, ClipboardBackend, DrawList, ModalDialogFrame, PointF, RectF,
+    Slider, TextDrawStyle, TextInput,
 };
+
+pub const COMPLETION_SINGLE_WIDTH_DIP: f32 = 590.0;
+pub const COMPLETION_SINGLE_HEIGHT_DIP: f32 = 285.0;
+pub const COMPLETION_BATCH_WIDTH_DIP: f32 = 490.0;
+pub const COMPLETION_BATCH_HEIGHT_DIP: f32 = 260.0;
 
 use super::{
     DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
@@ -641,6 +647,7 @@ pub enum SnoozeChoice {
 
 #[derive(Debug, Clone)]
 pub struct CompletionPopupDialog {
+    pub standalone: bool,
     pub files: Vec<DownloadRowView>,
     pub dont_show_again: Checkbox,
     pub snooze: SnoozeChoice,
@@ -657,6 +664,7 @@ impl CompletionPopupDialog {
             SnoozeChoice::NoSnooze
         };
         Self {
+            standalone: false,
             files,
             dont_show_again: Checkbox::new(
                 "comp_dont_show",
@@ -664,6 +672,28 @@ impl CompletionPopupDialog {
                 !cfg.show_download_complete_dialog,
             ),
             snooze,
+        }
+    }
+
+    pub fn new_standalone(files: Vec<DownloadRowView>, cfg: &AppConfig) -> Self {
+        let mut dlg = Self::new(files, cfg);
+        dlg.standalone = true;
+        dlg
+    }
+
+    pub fn window_title(&self) -> String {
+        if self.files.len() <= 1 {
+            "Download Complete".to_string()
+        } else {
+            format!("Downloads Complete ({} files)", self.files.len())
+        }
+    }
+
+    pub fn preferred_window_size_dip(&self) -> (f32, f32) {
+        if self.files.len() <= 1 {
+            (COMPLETION_SINGLE_WIDTH_DIP, COMPLETION_SINGLE_HEIGHT_DIP)
+        } else {
+            (COMPLETION_BATCH_WIDTH_DIP, COMPLETION_BATCH_HEIGHT_DIP)
         }
     }
 
@@ -711,11 +741,10 @@ impl CompletionPopupDialog {
         draw_list: &mut DrawList,
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
-        let title = if self.files.len() <= 1 {
-            "Download Complete".to_string()
-        } else {
-            format!("Downloads Complete ({} files)", self.files.len())
-        };
+        if self.standalone {
+            return self.render_standalone_v124(bounds, palette, draw_list, hits);
+        }
+        let title = self.window_title();
         let frame = ModalDialogFrame::new(
             title,
             vec![
@@ -790,6 +819,152 @@ impl CompletionPopupDialog {
             draw_list,
             &mut hits,
         );
+        Ok(())
+    }
+
+    fn render_standalone_v124(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let content = RectF::from_ltrb(
+            bounds.x + 1.0,
+            bounds.y + DEFAULT_CAPTION_HEIGHT_DIP,
+            bounds.right() - 1.0,
+            bounds.bottom() - 1.0,
+        );
+        let x = content.x + 16.0;
+        let w = (content.width - 32.0).max(180.0);
+        let mut y = content.y + 12.0;
+
+        let is_single = self.files.len() <= 1;
+        let heading = if is_single {
+            "Download completed successfully".to_string()
+        } else {
+            format!(
+                "{} downloads completed ({})",
+                self.files.len(),
+                format_bytes_compact(self.total_bytes())
+            )
+        };
+        draw_list.draw_text(
+            RectF::new(x, y, w, 24.0),
+            &heading,
+            TextDrawStyle::default().with_size(14.0).with_weight(700),
+            ColorToken::AccentGreen,
+        );
+        y += 28.0;
+
+        if is_single {
+            if let Some(first) = self.files.first() {
+                draw_kv_row(draw_list, x, y, w, "File:", &first.file_name);
+                y += 20.0;
+                draw_kv_row(
+                    draw_list,
+                    x,
+                    y,
+                    w,
+                    "Size:",
+                    &format_bytes_compact(first.downloaded_bytes),
+                );
+                y += 20.0;
+                draw_kv_row(draw_list, x, y, w, "Saved in:", &first.save_directory);
+                y += 20.0;
+                if !first.sha256_hex.is_empty() {
+                    draw_kv_row(draw_list, x, y, w, "SHA-256:", &first.sha256_hex);
+                }
+            }
+        } else {
+            for row in self.files.iter().take(4) {
+                draw_kv_row(
+                    draw_list,
+                    x,
+                    y,
+                    w,
+                    &row.file_name,
+                    &format_bytes_compact(row.downloaded_bytes),
+                );
+                y += 20.0;
+            }
+        }
+
+        let opt_y = content.bottom() - 78.0;
+        render_checkbox(
+            &self.dont_show_again,
+            "comp_dont_show",
+            RectF::new(x, opt_y, 240.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        let snooze_lbl = match self.snooze {
+            SnoozeChoice::NoSnooze => "Remind: Never (Snooze Off)",
+            SnoozeChoice::Snooze30Minutes => "Snooze: 30 min",
+            SnoozeChoice::Snooze1Hour => "Snooze: 1 hour",
+            SnoozeChoice::Snooze8Hours => "Snooze: 8 hours",
+            SnoozeChoice::UntilRestart => "Snooze: Until Restart",
+        };
+        render_action_button(
+            "comp_snooze",
+            snooze_lbl,
+            ButtonVariant::Secondary,
+            RectF::new(
+                (content.right() - 196.0).max(x + 244.0),
+                opt_y - 2.0,
+                180.0,
+                26.0,
+            ),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+
+        let footer_y = content.bottom() - 44.0;
+        draw_list.draw_line(
+            PointF::new(content.x, footer_y),
+            PointF::new(content.right(), footer_y),
+            1.0,
+            ColorToken::SectionDivider,
+        );
+        let btn_y = footer_y + 7.0;
+        let close_rect = RectF::new(content.right() - 106.0, btn_y, 90.0, 30.0);
+        let folder_rect = RectF::new(close_rect.x - 10.0 - 110.0, btn_y, 110.0, 30.0);
+
+        let mut footer_defs: Vec<(&str, &str, ButtonVariant, RectF)> = Vec::new();
+        if is_single {
+            let open_with_rect = RectF::new(folder_rect.x - 10.0 - 100.0, btn_y, 100.0, 30.0);
+            let open_rect = RectF::new(open_with_rect.x - 10.0 - 94.0, btn_y, 94.0, 30.0);
+            footer_defs.push(("comp_open", "Open", ButtonVariant::Success, open_rect));
+            footer_defs.push((
+                "comp_open_with",
+                "Open With",
+                ButtonVariant::Secondary,
+                open_with_rect,
+            ));
+        }
+        footer_defs.push((
+            "comp_open_folder",
+            "Open Folder",
+            if is_single {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Primary
+            },
+            folder_rect,
+        ));
+        footer_defs.push(("comp_close", "Close", ButtonVariant::Secondary, close_rect));
+
+        for (id, label, variant, rect) in footer_defs {
+            let btn = Button::new(id, label, variant);
+            btn.build_draw_list(rect, palette, draw_list);
+            super::record_hit(
+                &mut hits,
+                rect,
+                super::DialogHitTarget::FooterButton(id.to_string()),
+            );
+        }
         Ok(())
     }
 }

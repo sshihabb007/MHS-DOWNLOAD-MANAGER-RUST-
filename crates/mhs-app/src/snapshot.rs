@@ -181,16 +181,44 @@ impl Default for UiSnapshot {
 pub enum EngineCommand {
     AddDownload(Box<AddDownloadRequest>),
     AddBatch(Box<BatchCaptureRequest>),
-    Pause { target: String },
-    Resume { target: String },
-    Remove { id: String, delete_file: bool },
-    StartQueue { queue_name: String },
-    StopQueue { queue_name: String },
-    SetGlobalSpeedLimit { enabled: bool, limit_kbps: i32 },
+    ProbeCaptureUrl {
+        request_id: u64,
+        url: String,
+        referer: String,
+        cookies: String,
+        user_agent: String,
+        origin: String,
+        omit_cookies: bool,
+    },
+    RequestShowProgressPopup {
+        id: String,
+    },
+    Pause {
+        target: String,
+    },
+    Resume {
+        target: String,
+    },
+    Remove {
+        id: String,
+        delete_file: bool,
+    },
+    StartQueue {
+        queue_name: String,
+    },
+    StopQueue {
+        queue_name: String,
+    },
+    SetGlobalSpeedLimit {
+        enabled: bool,
+        limit_kbps: i32,
+    },
     UpdateConfig(Box<AppConfig>),
     ToggleIntegration,
     TriggerUpdateCheck,
-    CheckForUpdates { force: bool },
+    CheckForUpdates {
+        force: bool,
+    },
     ApplyVerifiedUpdate,
     ShowMainWindow,
     OpenUpdater,
@@ -231,6 +259,18 @@ pub enum CommandOutcome {
 pub enum UiEvent {
     SnapshotUpdated {
         generation: u64,
+    },
+    CaptureDialogRequested(Box<AddDownloadRequest>),
+    BatchCaptureDialogRequested(Box<BatchCaptureRequest>),
+    ProgressPopupRequested {
+        id: String,
+    },
+    ProbeUrlResult {
+        request_id: u64,
+        total_bytes: i64,
+        resume_supported: bool,
+        suggested_file_name: Option<String>,
+        error: Option<String>,
     },
     ShowMainWindowRequested,
     OpenUpdaterRequested,
@@ -317,6 +357,12 @@ impl SnapshotBus {
 
     pub fn emit_event(&self, event: UiEvent) {
         let _ = self.events_tx.send(event);
+    }
+
+    /// Invokes any registered UI wakeup hook without waiting for a snapshot mutation.
+    pub fn trigger_wakeup(&self) {
+        let cur_gen = self.generation.load(Ordering::Acquire);
+        self.invoke_wakeup_hook(cur_gen);
     }
 
     pub fn set_wakeup_hook(&self, hook: Option<SnapshotWakeupHook>) {

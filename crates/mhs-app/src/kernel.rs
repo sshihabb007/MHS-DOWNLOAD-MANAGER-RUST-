@@ -22,6 +22,7 @@ use mhs_engine::{
     BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine, FtpDownloader, HlsDownloader,
     MAIN_QUEUE_NAME, OverlappedDiskPool, ProgressCallback, QueueScheduler, TransferProgress,
     is_googlevideo_url, is_quota_exceeded, record_quota_bytes, resolve_canonical_queue_name,
+    sanitize_googlevideo_url,
 };
 use mhs_media::{
     AutoUpdater, DebridManager, GoogleDriveResolver, HelperDownloadUpdate, HelperTool,
@@ -30,7 +31,7 @@ use mhs_media::{
     stamp_last_update_check_utc,
 };
 use mhs_net::{
-    LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, NicBindingManager,
+    HttpRequestSpec, LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, NicBindingManager,
     extract_filename_from_url,
 };
 use mhs_storage::{SecretsVault, StateStore, ThemePreset, ThemeRegistry};
@@ -89,6 +90,8 @@ pub struct AddDownloadRequest {
     pub limit_kb: Option<i32>,
     pub start_immediately: bool,
     pub silent_mode: bool,
+    #[serde(default)]
+    pub open_progress_popup: bool,
     pub exit_when_done: bool,
     pub keep_seeding: Option<bool>,
     pub sequential: Option<bool>,
@@ -131,6 +134,7 @@ impl Default for AddDownloadRequest {
             limit_kb: None,
             start_immediately: true,
             silent_mode: false,
+            open_progress_popup: false,
             exit_when_done: false,
             keep_seeding: None,
             sequential: None,
@@ -392,6 +396,7 @@ pub struct AppKernel {
     update_install_in_flight: AtomicBool,
     persist_debouncer: PersistDebouncer,
     persist_lock: Mutex<()>,
+    recent_captured_urls: Mutex<HashMap<String, Instant>>,
     shutting_down: AtomicBool,
     runtime_handle: Option<tokio::runtime::Handle>,
     self_weak: OnceLock<Weak<Self>>,
@@ -484,6 +489,7 @@ impl AppKernel {
             update_install_in_flight: AtomicBool::new(false),
             persist_debouncer: PersistDebouncer::new(),
             persist_lock: Mutex::new(()),
+            recent_captured_urls: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             runtime_handle,
             self_weak: OnceLock::new(),
@@ -642,6 +648,32 @@ impl AppKernel {
             EngineCommand::AddBatch(req) => {
                 let added = self.add_batch(*req)?;
                 Ok(CommandOutcome::AddedBatch(added))
+            }
+            EngineCommand::ProbeCaptureUrl {
+                request_id,
+                url,
+                referer,
+                cookies,
+                user_agent,
+                origin,
+                omit_cookies,
+            } => {
+                self.spawn_capture_probe(
+                    request_id,
+                    url,
+                    referer,
+                    cookies,
+                    user_agent,
+                    origin,
+                    omit_cookies,
+                );
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::RequestShowProgressPopup { id } => {
+                self.snapshot_bus
+                    .emit_event(UiEvent::ProgressPopupRequested { id });
+                self.snapshot_bus.trigger_wakeup();
+                Ok(CommandOutcome::None)
             }
             EngineCommand::Pause { target } => {
                 let count = self.pause(&target)?;
@@ -963,6 +995,13 @@ impl AppKernel {
         if req.start_immediately {
             self.start_item_by_id(&item_id);
         }
+        if req.open_progress_popup && !req.silent_mode && cfg.show_download_progress_dialog {
+            self.snapshot_bus
+                .emit_event(UiEvent::ProgressPopupRequested {
+                    id: item_id.clone(),
+                });
+            self.snapshot_bus.trigger_wakeup();
+        }
 
         let view = self
             .items
@@ -973,6 +1012,215 @@ impl AppKernel {
             .map(|it| self.project_row(it, None))
             .unwrap_or_else(|| self.project_row(&item, None));
         Ok(view)
+    }
+
+    /// Evaluates an interactive or silent browser extension capture request.
+    ///
+    /// - Enforces a 4.0-second deduplication window on identical normalized URLs.
+    /// - `addToQueueOnly` (`!start_immediately`) assigns `"Main Download Queue"` and enqueues without a popup.
+    /// - `silent_mode` or `!cfg.show_start_download_dialog` starts/enqueues immediately (opening a
+    ///   progress popup only if `!silent_mode && cfg.show_download_progress_dialog`).
+    /// - Interactive browser captures emit [`UiEvent::CaptureDialogRequested`] and wake the GUI,
+    ///   returning `Ok(None)` until the user confirms `"Start Download"` or `"Download Later"`.
+    pub fn request_browser_capture(
+        &self,
+        mut req: AddDownloadRequest,
+    ) -> MhsResult<Option<String>> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(MhsError::Cancelled);
+        }
+
+        let raw_url = req.url.trim();
+        let local_torrent = try_validate_local_torrent_file_path(raw_url);
+        let validated_url = if let Some(ref tor_path) = local_torrent {
+            tor_path.clone()
+        } else {
+            let parsed = validate_external_uri(raw_url, true)?;
+            let scheme = parsed.scheme();
+            if !(scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("ftp")
+                || scheme.eq_ignore_ascii_case("ftps")
+                || scheme.eq_ignore_ascii_case("magnet"))
+            {
+                return Err(MhsError::InvalidUrl(format!(
+                    "unsupported download URL scheme: {scheme}"
+                )));
+            }
+            raw_url.to_string()
+        };
+        req.url = validated_url.clone();
+
+        {
+            let now = Instant::now();
+            let mut guard = self
+                .recent_captured_urls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(10));
+            if let Some(&prev) = guard.get(&validated_url)
+                && now.saturating_duration_since(prev) < Duration::from_secs(4)
+            {
+                return Ok(None);
+            }
+            guard.insert(validated_url, now);
+        }
+
+        let cfg = self.config_snapshot();
+        if !req.start_immediately {
+            req.queue = Some(MAIN_QUEUE_NAME.to_string());
+            req.open_progress_popup = false;
+            let view = self.add_capture(req)?;
+            return Ok(Some(view.id));
+        }
+
+        if req.silent_mode || !cfg.show_start_download_dialog {
+            req.open_progress_popup = cfg.show_download_progress_dialog && !req.silent_mode;
+            let view = self.add_capture(req)?;
+            return Ok(Some(view.id));
+        }
+
+        self.snapshot_bus
+            .emit_event(UiEvent::CaptureDialogRequested(Box::new(req)));
+        self.snapshot_bus.trigger_wakeup();
+        Ok(None)
+    }
+
+    /// Requests the standalone "Download All Links" batch capture dialog for non-empty link batches.
+    pub fn request_browser_batch_capture(&self, req: BatchCaptureRequest) {
+        if req.links.is_empty() || self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        self.snapshot_bus
+            .emit_event(UiEvent::BatchCaptureDialogRequested(Box::new(req)));
+        self.snapshot_bus.trigger_wakeup();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_capture_probe(
+        &self,
+        request_id: u64,
+        url: String,
+        referer: String,
+        cookies: String,
+        user_agent: String,
+        origin: String,
+        omit_cookies: bool,
+    ) {
+        let Some(rt) = self.effective_runtime_handle() else {
+            self.snapshot_bus.emit_event(UiEvent::ProbeUrlResult {
+                request_id,
+                total_bytes: -1,
+                resume_supported: false,
+                suggested_file_name: None,
+                error: Some("background runtime unavailable".to_string()),
+            });
+            self.snapshot_bus.trigger_wakeup();
+            return;
+        };
+        let Some(kernel) = self.upgrade_self() else {
+            return;
+        };
+
+        rt.spawn(async move {
+            let trimmed = url.trim().to_string();
+            let policy = kernel.policy.clone();
+            let result_event = match tokio::time::timeout(Duration::from_secs(8), async move {
+                let Ok(parsed) = validate_external_uri(&trimmed, true) else {
+                    return UiEvent::ProbeUrlResult {
+                        request_id,
+                        total_bytes: -1,
+                        resume_supported: false,
+                        suggested_file_name: None,
+                        error: Some("Unsupported or invalid URL".to_string()),
+                    };
+                };
+                let scheme = parsed.scheme().to_ascii_lowercase();
+                if scheme != "http" && scheme != "https" {
+                    return UiEvent::ProbeUrlResult {
+                        request_id,
+                        total_bytes: -1,
+                        resume_supported: false,
+                        suggested_file_name: None,
+                        error: Some(format!("HTTP probe not applicable to {scheme}://")),
+                    };
+                }
+
+                let (probe_url, query_clen) = if is_googlevideo_url(&trimmed) {
+                    sanitize_googlevideo_url(&trimmed)
+                } else {
+                    (trimmed, None)
+                };
+
+                let mut spec = HttpRequestSpec::probe_get(probe_url);
+                spec.omit_cookies = omit_cookies;
+                if !omit_cookies && !cookies.trim().is_empty() {
+                    spec.cookies = Some(cookies);
+                }
+                if !referer.trim().is_empty() {
+                    spec.referer = Some(referer);
+                }
+                if !user_agent.trim().is_empty() {
+                    spec.user_agent = Some(user_agent);
+                }
+                if !origin.trim().is_empty() {
+                    spec.origin = Some(origin);
+                }
+
+                let client = MhsHttpClient::new(policy);
+                match client.probe_url_with_spec(spec).await {
+                    Ok(meta) if meta.success => {
+                        let clen_fallback =
+                            query_clen.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+                        let total_bytes = if meta.content_length > 0 {
+                            meta.content_length
+                        } else {
+                            clen_fallback
+                        };
+                        let suggested = (!meta.suggested_file_name.trim().is_empty()
+                            && meta.suggested_file_name != "download.bin")
+                            .then_some(meta.suggested_file_name);
+                        UiEvent::ProbeUrlResult {
+                            request_id,
+                            total_bytes,
+                            resume_supported: meta.accepts_ranges,
+                            suggested_file_name: suggested,
+                            error: None,
+                        }
+                    }
+                    Ok(meta) => UiEvent::ProbeUrlResult {
+                        request_id,
+                        total_bytes: query_clen.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
+                        resume_supported: false,
+                        suggested_file_name: None,
+                        error: meta
+                            .error_message
+                            .or_else(|| Some("HTTP probe failed".to_string())),
+                    },
+                    Err(err) => UiEvent::ProbeUrlResult {
+                        request_id,
+                        total_bytes: query_clen.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
+                        resume_supported: false,
+                        suggested_file_name: None,
+                        error: Some(err.to_string()),
+                    },
+                }
+            })
+            .await
+            {
+                Ok(ev) => ev,
+                Err(_) => UiEvent::ProbeUrlResult {
+                    request_id,
+                    total_bytes: -1,
+                    resume_supported: false,
+                    suggested_file_name: None,
+                    error: Some("Probe timed out after 8s".to_string()),
+                },
+            };
+
+            kernel.snapshot_bus.emit_event(result_event);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
     }
 
     /// Validates and enqueues a batch of captured page links.

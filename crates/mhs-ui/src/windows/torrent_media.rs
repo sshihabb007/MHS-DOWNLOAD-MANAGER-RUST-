@@ -2,23 +2,28 @@ use std::path::{Path, PathBuf};
 
 use mhs_app::{
     AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry, EngineCommand, TorrentInspectSummary,
-    normalize_safe_capture_save_directory, try_validate_local_torrent_file_path,
+    inspect_torrent_target_blocking, normalize_safe_capture_save_directory,
+    try_validate_local_torrent_file_path,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
 
+use crate::chrome_window::DEFAULT_CAPTION_HEIGHT_DIP;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
-    Button, ButtonVariant, Checkbox, DrawList, Dropdown, ModalDialogFrame, PieceState, RectF,
-    SegmentMapBar, TabItem, TabStrip, TextDrawStyle, TextInput,
+    Button, ButtonVariant, Checkbox, DrawList, Dropdown, ModalDialogFrame, PieceState, PointF,
+    RectF, SegmentMapBar, TabItem, TabStrip, TextDrawStyle, TextInput,
 };
 
 use super::{
-    DialogHit, default_store_base_dir, draw_field_label, draw_kv_row, draw_validation_banner,
-    format_bytes_compact, record_action_hit, render_action_button, render_checkbox,
-    render_dropdown, render_modal_frame_with_hits, render_tab_strip, render_text_input,
-    validate_download_url, validate_http_only_url,
+    DialogHit, DialogHitTarget, default_store_base_dir, draw_field_label, draw_kv_row,
+    draw_validation_banner, format_bytes_compact, record_action_hit, record_hit,
+    render_action_button, render_checkbox, render_dropdown, render_modal_frame_with_hits,
+    render_tab_strip, render_text_input, validate_download_url, validate_http_only_url,
 };
+
+pub const TORRENT_ADD_WINDOW_WIDTH_DIP: f32 = 740.0;
+pub const TORRENT_ADD_WINDOW_HEIGHT_DIP: f32 = 560.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -38,6 +43,8 @@ pub struct TorrentFileChoice {
 
 #[derive(Debug)]
 pub struct TorrentInspectorDialog {
+    pub standalone: bool,
+    pub preserved_capture: Option<AddDownloadRequest>,
     pub source_input: TextInput,
     pub save_dir_input: TextInput,
     pub rename_input: TextInput,
@@ -71,6 +78,8 @@ impl TorrentInspectorDialog {
             TabItem::new("tor_peers", "Peers / Trackers / PieceMap"),
         ]);
         Self {
+            standalone: false,
+            preserved_capture: None,
             source_input,
             save_dir_input: TextInput::new("tor_save").with_placeholder("Save directory"),
             rename_input: TextInput::new("tor_rename").with_placeholder("Optional rename"),
@@ -100,6 +109,64 @@ impl TorrentInspectorDialog {
             error: None,
             store_base_dir: default_store_base_dir(),
         }
+    }
+
+    /// Creates a standalone v1.2.4 `ShihabTorrentAddDialog` (`740×560`) from a `.torrent` or
+    /// `magnet:?` capture request, inspecting magnet/local `.torrent` metadata synchronously without
+    /// blocking on the network.
+    pub fn from_capture_request(
+        cfg: &AppConfig,
+        req: &AddDownloadRequest,
+        default_dir: &Path,
+    ) -> Self {
+        let mut dlg = Self::new(req.url.trim());
+        dlg.standalone = true;
+        dlg.preserved_capture = Some(req.clone());
+
+        let base_dir = default_store_base_dir();
+        dlg.store_base_dir = base_dir.clone();
+
+        let fallback_dir = cfg
+            .categories
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("Torrents"))
+            .or_else(|| cfg.categories.first())
+            .map(|c| c.default_folder.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|d| normalize_safe_capture_save_directory(d, &base_dir))
+            .unwrap_or_else(|| default_dir.to_string_lossy().into_owned());
+
+        let resolved_save = req
+            .save_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|d| normalize_safe_capture_save_directory(d, &base_dir))
+            .unwrap_or(fallback_dir);
+        dlg.save_dir_input.set_text(&resolved_save);
+
+        if let Some(ref name) = req.file_name
+            && !name.trim().is_empty()
+        {
+            dlg.rename_input.set_text(name.trim());
+        }
+        dlg.keep_seeding.checked = req.keep_seeding.unwrap_or(cfg.torrent_keep_seeding_default);
+        dlg.sequential.checked = req.sequential.unwrap_or(cfg.torrent_sequential_default);
+        dlg.create_subfolder.checked = req.create_subfolder.unwrap_or(true);
+
+        let src = req.url.trim();
+        let lower = src.to_ascii_lowercase();
+        if (lower.starts_with("magnet:?") || try_validate_local_torrent_file_path(src).is_some())
+            && let Ok(summary) = inspect_torrent_target_blocking(cfg, src)
+        {
+            dlg.load_summary(&summary);
+            if let Some(ref override_name) = req.file_name
+                && !override_name.trim().is_empty()
+            {
+                dlg.rename_input.set_text(override_name.trim());
+            }
+        }
+        dlg
     }
 
     pub fn set_store_base_dir(&mut self, dir: PathBuf) {
@@ -206,20 +273,36 @@ impl TorrentInspectorDialog {
             )
         };
         let file_name = self.rename_input.text().trim();
+        let base = self.preserved_capture.clone().unwrap_or_default();
         self.error = None;
 
         Ok(EngineCommand::add_download(AddDownloadRequest {
             url: validated,
-            file_name: (!file_name.is_empty()).then(|| file_name.to_string()),
-            save_directory,
-            category: Some("Torrents".to_string()),
+            file_name: (!file_name.is_empty())
+                .then(|| file_name.to_string())
+                .or(base.file_name),
+            save_directory: save_directory.or(base.save_directory),
+            category: base.category.or_else(|| Some("Torrents".to_string())),
+            queue: base
+                .queue
+                .or_else(|| (!start_immediately).then(|| "Main Download Queue".to_string())),
+            referer: base.referer,
+            cookies: base.cookies,
+            user_agent: base.user_agent,
+            origin: base.origin,
+            omit_cookies: base.omit_cookies,
+            mime_type: base.mime_type,
+            file_size: base.file_size,
+            tab_title: base.tab_title,
             kind: Some("torrent".to_string()),
             start_immediately,
+            silent_mode: false,
+            open_progress_popup: self.standalone && start_immediately,
             keep_seeding: Some(self.keep_seeding.checked || cfg.torrent_keep_seeding_default),
             sequential: Some(self.sequential.checked),
             create_subfolder: Some(self.create_subfolder.checked),
             selected_torrent_files: self.selected_file_indices(),
-            ..Default::default()
+            ..base
         }))
     }
 
@@ -239,16 +322,24 @@ impl TorrentInspectorDialog {
         draw_list: &mut DrawList,
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
-        let frame = ModalDialogFrame::new(
-            "BitTorrent / Magnet Inspector",
-            vec![
-                Button::new("tor_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("tor_start", "Download Now", ButtonVariant::Success),
-                Button::new("tor_cancel", "Cancel", ButtonVariant::Secondary),
-            ],
-        );
-        let (content, _) =
-            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let content = if self.standalone {
+            RectF::from_ltrb(
+                bounds.x + 1.0,
+                bounds.y + DEFAULT_CAPTION_HEIGHT_DIP,
+                bounds.right() - 1.0,
+                bounds.bottom() - 1.0,
+            )
+        } else {
+            let frame = ModalDialogFrame::new(
+                "BitTorrent / Magnet Inspector",
+                vec![
+                    Button::new("tor_queue", "Add to Queue", ButtonVariant::Secondary),
+                    Button::new("tor_start", "Download Now", ButtonVariant::Success),
+                    Button::new("tor_cancel", "Cancel", ButtonVariant::Secondary),
+                ],
+            );
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?.0
+        };
         let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
         render_tab_strip(&mut self.tabs, tab_rect, palette, draw_list, &mut hits)?;
 
@@ -298,6 +389,40 @@ impl TorrentInspectorDialog {
                     ),
                 );
                 y += 26.0;
+                if self.standalone {
+                    draw_field_label(draw_list, RectF::new(x, y, 120.0, 24.0), "Save To:");
+                    let browse_w = 84.0;
+                    let save_w = (w - 126.0 - browse_w - 8.0).max(120.0);
+                    render_text_input(
+                        &self.save_dir_input,
+                        "tor_save",
+                        RectF::new(x + 126.0, y, save_w, 24.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    render_action_button(
+                        "tor_browse",
+                        "Browse...",
+                        ButtonVariant::Secondary,
+                        RectF::new(x + 126.0 + save_w + 8.0, y, browse_w, 24.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    y += 30.0;
+
+                    draw_field_label(draw_list, RectF::new(x, y, 120.0, 24.0), "Save Name:");
+                    render_text_input(
+                        &self.rename_input,
+                        "tor_rename",
+                        RectF::new(x + 126.0, y, w - 126.0, 24.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    y += 30.0;
+                }
                 render_checkbox(
                     &self.sequential,
                     "tor_seq",
@@ -315,6 +440,26 @@ impl TorrentInspectorDialog {
                     draw_list,
                     &mut hits,
                 );
+                if self.standalone {
+                    y += 24.0;
+                    render_checkbox(
+                        &self.create_subfolder,
+                        "tor_sub",
+                        RectF::new(x, y, w, 22.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    y += 24.0;
+                    render_checkbox(
+                        &self.accelerate_via_debrid,
+                        "tor_debrid",
+                        RectF::new(x, y, w, 22.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                }
             }
             TorrentInspectorTab::Files => {
                 draw_kv_row(
@@ -326,7 +471,7 @@ impl TorrentInspectorDialog {
                     &format!("{} files in torrent", self.files.len()),
                 );
                 y += 24.0;
-                for (idx, f) in self.files.iter().take(10).enumerate() {
+                for (idx, f) in self.files.iter().take(12).enumerate() {
                     let row_rect = RectF::new(x, y, w, 20.0);
                     draw_kv_row(
                         draw_list,
@@ -366,13 +511,54 @@ impl TorrentInspectorDialog {
                 );
             }
         }
+        let banner_y = if self.standalone {
+            content.bottom() - 72.0
+        } else {
+            content.bottom() - 26.0
+        };
         if let Some(ref e) = self.error {
-            draw_validation_banner(
-                draw_list,
-                RectF::new(x, content.bottom() - 26.0, w, 22.0),
-                e,
-                true,
+            draw_validation_banner(draw_list, RectF::new(x, banner_y, w, 22.0), e, true);
+        }
+        if self.standalone {
+            let footer_y = content.bottom() - 44.0;
+            draw_list.draw_line(
+                PointF::new(content.x, footer_y),
+                PointF::new(content.right(), footer_y),
+                1.0,
+                ColorToken::SectionDivider,
             );
+            let btn_y = footer_y + 6.0;
+            let cancel_rect = RectF::new(content.right() - 110.0, btn_y, 96.0, 32.0);
+            let start_rect = RectF::new(cancel_rect.x - 10.0 - 150.0, btn_y, 150.0, 32.0);
+            let queue_rect = RectF::new(start_rect.x - 10.0 - 134.0, btn_y, 134.0, 32.0);
+            for (id, label, variant, rect) in [
+                (
+                    "tor_queue",
+                    "Add to Queue",
+                    ButtonVariant::Secondary,
+                    queue_rect,
+                ),
+                (
+                    "tor_start",
+                    "Download Now",
+                    ButtonVariant::Success,
+                    start_rect,
+                ),
+                (
+                    "tor_cancel",
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                    cancel_rect,
+                ),
+            ] {
+                let btn = Button::new(id, label, variant);
+                btn.build_draw_list(rect, palette, draw_list);
+                record_hit(
+                    &mut hits,
+                    rect,
+                    DialogHitTarget::FooterButton(id.to_string()),
+                );
+            }
         }
         Ok(())
     }

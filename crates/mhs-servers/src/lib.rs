@@ -14,7 +14,8 @@ pub use bridge_http::{
     BridgeServerOptions, CaptureHook, CapturedLinkPayload, DEFAULT_BRIDGE_PORT,
     MAX_CONCURRENT_BRIDGE_CONNECTIONS, MAX_HTTP_HEADER_BYTES, MAX_JSON_BODY_BYTES,
     MAX_RELAY_BINARY_BODY_BYTES, NotifyHook, VideoInfoResolver, YouTubeResolvedStream,
-    YouTubeStreamsReply, YtStreamsResolver, start_bridge_server, start_bridge_server_with_options,
+    YouTubeStreamsReply, YtStreamsResolver, batch_capture_to_request, captured_link_to_add_request,
+    start_bridge_server, start_bridge_server_with_options,
 };
 pub use cli_exec::{
     CliExecOptions, CliInstallHelperFn, CliTorrentCreateFn, forward_cli_to_running_instance,

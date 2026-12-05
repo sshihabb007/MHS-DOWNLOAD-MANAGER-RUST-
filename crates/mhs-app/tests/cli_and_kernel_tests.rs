@@ -1527,3 +1527,262 @@ async fn updater_launch_args_custom_dir_check_for_updates_status_and_safe_delete
     );
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn kernel_browser_capture_flow_dedup_progress_popup_and_url_probe() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let mut cfg = store.load_config().unwrap();
+    cfg.show_start_download_dialog = true;
+    cfg.show_download_progress_dialog = true;
+    store.save_config(&cfg).unwrap();
+
+    let kernel =
+        AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral).expect("kernel");
+    let mut ev_rx = kernel.subscribe_events();
+
+    // 1. Interactive browser capture emits CaptureDialogRequested WITHOUT adding/starting item
+    let interactive_req = AddDownloadRequest {
+        url: "https://cdn.example.com/videoplayback?itag=137&id=1".to_string(),
+        file_name: Some("lecture.mp4".to_string()),
+        referer: Some("https://www.youtube.com/watch?v=abc".to_string()),
+        cookies: Some("SID=secret123".to_string()),
+        user_agent: Some("ChromeTest/1.0".to_string()),
+        origin: Some("https://www.youtube.com".to_string()),
+        audio_url: Some("https://cdn.example.com/audioplayback?itag=140".to_string()),
+        audio_size: Some(256_000),
+        file_size: Some(2_048_000),
+        quality_label: Some("1080p".to_string()),
+        tab_title: Some("Rust Con Talk".to_string()),
+        tab_id: 42,
+        start_immediately: true,
+        silent_mode: false,
+        ..Default::default()
+    };
+    let res1 = kernel
+        .request_browser_capture(interactive_req.clone())
+        .expect("interactive request ok");
+    assert_eq!(
+        res1, None,
+        "interactive dialog request must not start immediately"
+    );
+    assert!(kernel.snapshot().items.is_empty());
+
+    let mut saw_capture_dialog = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let UiEvent::CaptureDialogRequested(captured) = ev {
+            assert_eq!(captured.url, interactive_req.url);
+            assert_eq!(captured.audio_url, interactive_req.audio_url);
+            assert_eq!(captured.audio_size, Some(256_000));
+            assert_eq!(captured.quality_label.as_deref(), Some("1080p"));
+            assert_eq!(captured.origin.as_deref(), Some("https://www.youtube.com"));
+            assert_eq!(captured.cookies.as_deref(), Some("SID=secret123"));
+            saw_capture_dialog = true;
+        }
+    }
+    assert!(
+        saw_capture_dialog,
+        "must emit UiEvent::CaptureDialogRequested"
+    );
+
+    // 2. Identical normalized URL inside 4.0s dedup window must be suppressed cleanly
+    let dup = kernel
+        .request_browser_capture(interactive_req)
+        .expect("dedup request returns Ok(None)");
+    assert_eq!(dup, None);
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, UiEvent::CaptureDialogRequested(_)),
+            "duplicate capture inside 4s window must not emit a second dialog"
+        );
+    }
+
+    // 3. addToQueueOnly (!start_immediately) assigns Main Download Queue with no popup
+    let queued_id = kernel
+        .request_browser_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/queued_archive.zip".to_string(),
+            start_immediately: false,
+            silent_mode: false,
+            ..Default::default()
+        })
+        .expect("queue-only capture ok")
+        .expect("queue-only returns item id");
+    let queued_row = kernel
+        .snapshot()
+        .items
+        .iter()
+        .find(|r| r.id == queued_id)
+        .cloned()
+        .expect("queued row present");
+    assert_eq!(queued_row.queue_name, "Main Download Queue");
+    assert_ne!(queued_row.status, DownloadStatus::Downloading);
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(!matches!(
+            ev,
+            UiEvent::CaptureDialogRequested(_) | UiEvent::ProgressPopupRequested { .. }
+        ));
+    }
+
+    // 4. Headless / API default add_capture (open_progress_popup=false) emits NO ProgressPopupRequested
+    let api_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/headless.zip".to_string(),
+            start_immediately: false,
+            open_progress_popup: false,
+            ..Default::default()
+        })
+        .expect("headless add_capture");
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(!matches!(ev, UiEvent::ProgressPopupRequested { ref id } if id == &api_row.id));
+    }
+
+    // 5. Interactive confirm (open_progress_popup=true, !silent_mode) emits ProgressPopupRequested
+    let popup_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/interactive_confirm.zip".to_string(),
+            start_immediately: false,
+            silent_mode: false,
+            open_progress_popup: true,
+            ..Default::default()
+        })
+        .expect("interactive confirm add_capture");
+    let mut saw_progress_req = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let UiEvent::ProgressPopupRequested { id } = ev
+            && id == popup_row.id
+        {
+            saw_progress_req = true;
+        }
+    }
+    assert!(
+        saw_progress_req,
+        "open_progress_popup=true must emit ProgressPopupRequested"
+    );
+
+    // 6. When show_start_download_dialog == false and !silent_mode, request_browser_capture opens progress popup directly
+    let mut cfg2 = cfg.clone();
+    cfg2.show_start_download_dialog = false;
+    kernel
+        .dispatch(EngineCommand::update_config(cfg2))
+        .expect("disable start dialog");
+    let _direct_id = kernel
+        .request_browser_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/no_prompt.iso".to_string(),
+            start_immediately: true,
+            silent_mode: false,
+            ..Default::default()
+        })
+        .expect("direct capture ok")
+        .expect("returns created item id");
+    let mut saw_direct_progress = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, UiEvent::ProgressPopupRequested { .. }) {
+            saw_direct_progress = true;
+        }
+    }
+    assert!(saw_direct_progress);
+
+    // 7. RequestShowProgressPopup + request_browser_batch_capture events
+    kernel
+        .dispatch(EngineCommand::RequestShowProgressPopup {
+            id: api_row.id.clone(),
+        })
+        .expect("RequestShowProgressPopup");
+    kernel.request_browser_batch_capture(BatchCaptureRequest {
+        page_url: "https://example.com/gallery".into(),
+        page_title: "Gallery".into(),
+        cookies: String::new(),
+        user_agent: String::new(),
+        links: vec![BatchLinkEntry {
+            url: "https://example.com/file1.zip".into(),
+            text: "File 1".into(),
+            file_type: "zip".into(),
+            referer: String::new(),
+        }],
+        start_immediately: false,
+    });
+    let mut saw_manual_prog = false;
+    let mut saw_batch_req = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            UiEvent::ProgressPopupRequested { id } if id == api_row.id => saw_manual_prog = true,
+            UiEvent::BatchCaptureDialogRequested(b) => {
+                assert_eq!(b.links.len(), 1);
+                saw_batch_req = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_manual_prog);
+    assert!(saw_batch_req);
+
+    // 8. EngineCommand::ProbeCaptureUrl against real loopback HTTP server verifies Range/Accept-Ranges/Content-Disposition & omit_cookies
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe mock");
+    let addr = listener.local_addr().expect("local addr");
+    let captured_headers = Arc::new(std::sync::Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *cap_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 206 Partial Content\r\n\
+Content-Length: 1\r\n\
+Content-Range: bytes 0-0/1048576\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Disposition: attachment; filename=\"sample_1080p.mp4\"\r\n\
+Connection: close\r\n\r\nX";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    kernel
+        .dispatch(EngineCommand::ProbeCaptureUrl {
+            request_id: 77,
+            url: format!("http://127.0.0.1:{}/videoplayback", addr.port()),
+            referer: "https://example.org/watch".to_string(),
+            cookies: "SECRET=should_be_omitted".to_string(),
+            user_agent: "ProbeUA/2.0".to_string(),
+            origin: "https://example.org".to_string(),
+            omit_cookies: true,
+        })
+        .expect("dispatch ProbeCaptureUrl");
+
+    let mut probe_res = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::ProbeUrlResult {
+            request_id,
+            total_bytes,
+            resume_supported,
+            suggested_file_name,
+            error,
+        })) = tokio::time::timeout(Duration::from_millis(150), ev_rx.recv()).await
+            && request_id == 77
+        {
+            probe_res = Some((total_bytes, resume_supported, suggested_file_name, error));
+            break;
+        }
+    }
+    let (total_bytes, resume_supported, suggested, err) =
+        probe_res.expect("ProbeUrlResult event received");
+    assert_eq!(err, None);
+    assert_eq!(total_bytes, 1_048_576);
+    assert!(resume_supported);
+    assert_eq!(suggested.as_deref(), Some("sample_1080p.mp4"));
+
+    let req_wire = captured_headers.lock().unwrap().to_ascii_lowercase();
+    assert!(req_wire.contains("range: bytes=0-0"));
+    assert!(req_wire.contains("referer: https://example.org/watch"));
+    assert!(req_wire.contains("user-agent: probeua/2.0"));
+    assert!(
+        !req_wire.contains("secret=should_be_omitted"),
+        "omit_cookies=true must suppress Cookie header in ProbeCaptureUrl: {req_wire}"
+    );
+
+    let _ = srv.await;
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}

@@ -3,6 +3,7 @@ pub mod batch_grabber;
 pub mod drop_target;
 pub mod main_window;
 pub mod options_dialog;
+pub mod popup_host;
 pub mod progress_dialog;
 pub mod properties_about;
 pub mod rss_pairing_utils;
@@ -16,6 +17,7 @@ pub use batch_grabber::*;
 pub use drop_target::*;
 pub use main_window::*;
 pub use options_dialog::*;
+pub use popup_host::*;
 pub use progress_dialog::*;
 pub use properties_about::*;
 pub use rss_pairing_utils::*;
@@ -31,8 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mhs_app::{
-    AppKernel, DownloadRowView, EngineCommand, UiEvent, UiSnapshot, UpdateCheckResult,
-    UpdateStatusView,
+    AddDownloadRequest, AppKernel, DownloadRowView, EngineCommand, UiEvent, UiSnapshot,
+    UpdateCheckResult, UpdateStatusView,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
@@ -58,6 +60,7 @@ pub const WM_APP_SNAPSHOT: u32 = WM_APP + 0x0101;
 pub const WM_APP_TRAY: u32 = WM_APP + 0x0102;
 pub const WM_APP_EVENT: u32 = WM_APP + 0x0103;
 
+const POPUP_COALESCE_TIMER_ID: usize = 98;
 const AUTO_CLOSE_TIMER_ID: usize = 99;
 
 /// Identifiers for all 25 native dialog families in `mhs-ui::windows`.
@@ -99,7 +102,7 @@ pub enum DialogResult {
 }
 
 #[derive(Debug)]
-enum ActiveDialog {
+pub(crate) enum ActiveDialog {
     AddDownload(Box<AddDownloadDialog>),
     Progress(Box<ProgressDialog>),
     Properties(Box<PropertiesDialog>),
@@ -113,6 +116,7 @@ enum ActiveDialog {
     Options(Box<OptionsDialog>),
     Scheduler(Box<SchedulerDialog>),
     BatchDownload(Box<BatchDownloadDialog>),
+    BrowserBatchLinks(Box<BrowserBatchLinksDialog>),
     SiteGrabber(Box<SiteGrabberDialog>),
     ImportExport(Box<ImportExportDialog>),
     TorrentInspector(Box<TorrentInspectorDialog>),
@@ -125,6 +129,12 @@ enum ActiveDialog {
     ChecksumTool(Box<ChecksumToolDialog>),
     CrashRecovery(Box<CrashRecoveryDialog>),
     AutoUpdater(Box<AutoUpdaterDialog>),
+}
+
+#[derive(Debug, Default)]
+struct ActiveActionOutcome {
+    browse_folder_target: Option<&'static str>,
+    resized_client: Option<(f32, f32)>,
 }
 
 /// Centralized modal dialog router owning the currently visible dialog state and rendering pass.
@@ -141,6 +151,7 @@ pub struct UiRouter {
     base_dir: Option<PathBuf>,
     latest_update_status: UpdateStatusView,
     pending_commands: Vec<EngineCommand>,
+    pub(crate) standalone_mode: bool,
 }
 
 impl Default for UiRouter {
@@ -165,7 +176,100 @@ impl UiRouter {
             base_dir: None,
             latest_update_status: UpdateStatusView::default(),
             pending_commands: Vec::new(),
+            standalone_mode: false,
         }
+    }
+
+    pub(crate) fn from_standalone_dialog(
+        dialog: ActiveDialog,
+        downloads_root: PathBuf,
+        base_dir: Option<PathBuf>,
+        palette: ThemePaletteRuntime,
+    ) -> Self {
+        let (pref_w, pref_h) = match &dialog {
+            ActiveDialog::AddDownload(_) => {
+                (FILE_INFO_WINDOW_WIDTH_DIP, FILE_INFO_WINDOW_HEIGHT_DIP)
+            }
+            ActiveDialog::TorrentInspector(_) => {
+                (TORRENT_ADD_WINDOW_WIDTH_DIP, TORRENT_ADD_WINDOW_HEIGHT_DIP)
+            }
+            ActiveDialog::Progress(d) => d.target_window_size_dip(),
+            ActiveDialog::CompletionPopup(d) => d.preferred_window_size_dip(),
+            ActiveDialog::BrowserBatchLinks(_) => {
+                (BATCH_LINKS_WINDOW_WIDTH_DIP, BATCH_LINKS_WINDOW_HEIGHT_DIP)
+            }
+            _ => (640.0, 440.0),
+        };
+        let mut router = Self {
+            active_id: None,
+            active: Some(dialog),
+            last_bounds: RectF::new(0.0, 0.0, pref_w, pref_h),
+            last_palette: palette,
+            last_hits: Vec::new(),
+            focused_id: None,
+            active_slider_drag: None,
+            downloads_root,
+            base_dir,
+            latest_update_status: UpdateStatusView::default(),
+            pending_commands: Vec::new(),
+            standalone_mode: true,
+        };
+        router.after_dialog_opened();
+        router
+    }
+
+    pub(crate) fn active_dialog(&self) -> Option<&ActiveDialog> {
+        self.active.as_ref()
+    }
+
+    pub(crate) fn active_dialog_mut(&mut self) -> Option<&mut ActiveDialog> {
+        self.active.as_mut()
+    }
+
+    pub(crate) fn set_palette(&mut self, palette: ThemePaletteRuntime) {
+        self.last_palette = palette;
+    }
+
+    pub(crate) fn apply_browse_result(&mut self, target_id: &str, dir_path: &str) -> bool {
+        let store_dir = self.store_base_dir();
+        let Some(ref mut active) = self.active else {
+            return false;
+        };
+        let changed = match (active, target_id) {
+            (ActiveDialog::AddDownload(d), "add_savedir") => {
+                match mhs_app::normalize_safe_capture_save_directory(dir_path, &store_dir) {
+                    Some(safe) => {
+                        d.save_dir_input.set_text(&safe);
+                        d.validation_error = None;
+                    }
+                    None => {
+                        d.validation_error = Some(format!(
+                            "Save directory \"{dir_path}\" is invalid, unsafe, or protected"
+                        ));
+                    }
+                }
+                true
+            }
+            (ActiveDialog::TorrentInspector(d), "tor_save") => {
+                match mhs_app::normalize_safe_capture_save_directory(dir_path, &store_dir) {
+                    Some(safe) => {
+                        d.save_dir_input.set_text(&safe);
+                        d.error = None;
+                    }
+                    None => {
+                        d.error = Some(format!(
+                            "Save directory \"{dir_path}\" is invalid, unsafe, or protected"
+                        ));
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.refresh_hits();
+        }
+        changed
     }
 
     pub fn set_paths(&mut self, downloads_root: PathBuf, base_dir: Option<PathBuf>) {
@@ -234,16 +338,21 @@ impl UiRouter {
             self.refresh_hits();
             return;
         }
+        let mut already_focused: Option<String> = None;
         let mut first_input: Option<String> = None;
         if let Some(ref mut active) = self.active {
-            active.visit_text_inputs_mut(|id, _inp| {
+            active.visit_text_inputs_mut(|id, inp| {
+                if already_focused.is_none() && inp.focused() {
+                    already_focused = Some(id.to_string());
+                }
                 if first_input.is_none() {
                     first_input = Some(id.to_string());
                 }
             });
         }
-        if first_input.is_some() {
-            self.focused_id = first_input;
+        let chosen = already_focused.or(first_input);
+        if chosen.is_some() {
+            self.focused_id = chosen;
             self.sync_focus_flags();
             return;
         }
@@ -637,6 +746,19 @@ impl UiRouter {
             let _ = d.browsers_clb.scroll_by(delta_rows);
             return true;
         }
+        if let Some(ActiveDialog::BrowserBatchLinks(ref mut d)) = self.active
+            && delta_lines.abs() >= f32::EPSILON
+        {
+            let scaled = (-delta_lines * 3.0).round() as isize;
+            let delta_rows = if scaled == 0 {
+                if delta_lines > 0.0 { -1 } else { 1 }
+            } else {
+                scaled
+            };
+            d.scroll_by(delta_rows);
+            self.refresh_hits();
+            return true;
+        }
         self.is_open()
     }
 
@@ -662,7 +784,7 @@ impl UiRouter {
         }
 
         // Priority 2: clicks outside the modal box dismiss/cancel cleanly.
-        if !self.last_bounds.contains(x, y) {
+        if !self.standalone_mode && !self.last_bounds.contains(x, y) {
             self.close();
             return ModalInteractionOutcome {
                 handled: true,
@@ -761,7 +883,9 @@ impl UiRouter {
                 );
                 let reopened_submodal = action_id.starts_with("opt_sub:");
                 if let Some(ref mut active) = self.active {
-                    active.handle_action(&action_id, cfg);
+                    let act_out = active.handle_action(&action_id, cfg);
+                    outcome.browse_folder_target = act_out.browse_folder_target;
+                    outcome.resized_client = act_out.resized_client;
                 }
                 let is_sub = matches!(
                     self.active,
@@ -965,15 +1089,18 @@ impl UiRouter {
                     return self.activate_footer_button(fid, cfg, clipboard);
                 }
                 Some(4) => {
-                    if let Some(ref mut active) = self.active {
-                        active.handle_action(fid, cfg);
-                    }
-                    self.refresh_hits();
-                    return ModalInteractionOutcome {
+                    let mut out = ModalInteractionOutcome {
                         handled: true,
                         needs_render: true,
                         ..Default::default()
                     };
+                    if let Some(ref mut active) = self.active {
+                        let act_out = active.handle_action(fid, cfg);
+                        out.browse_folder_target = act_out.browse_folder_target;
+                        out.resized_client = act_out.resized_client;
+                    }
+                    self.refresh_hits();
+                    return out;
                 }
                 _ => {}
             }
@@ -1076,6 +1203,7 @@ impl UiRouter {
                 | "opt_cancel"
                 | "sch_close"
                 | "batch_cancel"
+                | "blinks_cancel"
                 | "grab_close"
                 | "ie_cancel"
                 | "tor_cancel"
@@ -1103,11 +1231,20 @@ impl UiRouter {
 
         match active {
             ActiveDialog::AddDownload(d) => {
-                if matches!(btn_id, "add_queue" | "add_start")
-                    && let Ok(cmd) = d.to_engine_command(btn_id == "add_start", cfg, &store_dir)
-                {
-                    outcome.commands.push(cmd);
-                    close_now = true;
+                if matches!(btn_id, "add_queue" | "add_later" | "add_start") {
+                    let will_start = btn_id == "add_start";
+                    if let Ok(cmd) = d.to_engine_command(will_start, cfg, &store_dir) {
+                        if d.standalone
+                            && let Some(updated_cfg) =
+                                d.maybe_updated_category_config(cfg, &store_dir)
+                        {
+                            outcome
+                                .commands
+                                .push(EngineCommand::update_config(updated_cfg));
+                        }
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
                 }
             }
             ActiveDialog::Progress(d) => match btn_id {
@@ -1129,7 +1266,13 @@ impl UiRouter {
                     d.status_text = "Downloading".to_string();
                 }
                 "prog_cancel" => {
-                    outcome.commands.push(d.cancel_command(false));
+                    if d.standalone {
+                        if let Some(cmd) = d.standalone_cancel_command() {
+                            outcome.commands.push(cmd);
+                        }
+                    } else {
+                        outcome.commands.push(d.cancel_command(false));
+                    }
                     close_now = true;
                 }
                 _ => {}
@@ -1173,9 +1316,11 @@ impl UiRouter {
                     outcome.commands.push(EngineCommand::update_config(updated));
                 }
                 if let Some(first) = d.files.first() {
+                    let full_path = PathBuf::from(&first.save_directory).join(&first.file_name);
                     if btn_id == "comp_open" {
-                        outcome.open_file_request =
-                            Some(PathBuf::from(&first.save_directory).join(&first.file_name));
+                        outcome.open_file_request = Some(full_path);
+                    } else if btn_id == "comp_open_with" {
+                        outcome.open_with_request = Some(full_path);
                     } else if btn_id == "comp_open_folder" {
                         outcome.open_folder_request = Some(PathBuf::from(&first.save_directory));
                     }
@@ -1310,6 +1455,14 @@ impl UiRouter {
                         outcome.commands.push(cmd);
                         close_now = true;
                     }
+                }
+            }
+            ActiveDialog::BrowserBatchLinks(d) => {
+                if btn_id == "blinks_start"
+                    && let Ok(cmd) = d.to_engine_command()
+                {
+                    outcome.commands.push(cmd);
+                    close_now = true;
                 }
             }
             ActiveDialog::SiteGrabber(d) => match btn_id {
@@ -1479,6 +1632,7 @@ impl ActiveDialog {
             ActiveDialog::Options(d) => d.render_into(bounds, palette, draw_list, hits),
             ActiveDialog::Scheduler(d) => d.render_into(bounds, palette, draw_list, hits),
             ActiveDialog::BatchDownload(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::BrowserBatchLinks(d) => d.render_into(bounds, palette, draw_list, hits),
             ActiveDialog::SiteGrabber(d) => d.render_into(bounds, palette, draw_list, hits),
             ActiveDialog::ImportExport(d) => d.render_into(bounds, palette, draw_list, hits),
             ActiveDialog::TorrentInspector(d) => d.render_into(bounds, palette, draw_list, hits),
@@ -1525,6 +1679,7 @@ impl ActiveDialog {
             },
             ActiveDialog::Scheduler(_) => Some("sch_apply"),
             ActiveDialog::BatchDownload(_) => Some("batch_start_btn"),
+            ActiveDialog::BrowserBatchLinks(_) => Some("blinks_start"),
             ActiveDialog::SiteGrabber(_) => Some("grab_download"),
             ActiveDialog::ImportExport(_) => Some("ie_import"),
             ActiveDialog::TorrentInspector(_) => Some("tor_start"),
@@ -1549,6 +1704,9 @@ impl ActiveDialog {
                 f("add_referer", &mut d.referer_input);
                 f("add_proxy", &mut d.proxy_override_input);
                 f("add_checksum", &mut d.expected_checksum_input);
+                if matches!(d.mode, AddDownloadMode::FileInfoCapture) {
+                    f("add_desc", &mut d.description_input);
+                }
                 if d.use_auth.checked {
                     f("add_auth_user", &mut d.auth_user_input);
                     f("add_auth_pass", &mut d.auth_pass_input);
@@ -1690,9 +1848,16 @@ impl ActiveDialog {
                 f("sch_stop_hhmm", &mut d.stop_time_input);
             }
             ActiveDialog::BatchDownload(d) => f("batch_pat", &mut d.pattern_input),
+            ActiveDialog::BrowserBatchLinks(d) => f("blinks_filter", &mut d.filter_input),
             ActiveDialog::SiteGrabber(d) => f("grab_url", &mut d.start_url_input),
             ActiveDialog::ImportExport(d) => f("ie_filter", &mut d.filter_input),
-            ActiveDialog::TorrentInspector(d) => f("tor_src", &mut d.source_input),
+            ActiveDialog::TorrentInspector(d) => {
+                f("tor_src", &mut d.source_input);
+                if d.standalone {
+                    f("tor_save", &mut d.save_dir_input);
+                    f("tor_rename", &mut d.rename_input);
+                }
+            }
             ActiveDialog::CreateTorrent(d) => {
                 f("ctor_src", &mut d.source_path_input);
                 f("ctor_out", &mut d.output_path_input);
@@ -1728,6 +1893,9 @@ impl ActiveDialog {
                 f("add_incognito", &mut d.incognito);
                 f("add_auto_extract", &mut d.auto_extract);
                 f("add_bypass_debrid", &mut d.bypass_debrid);
+                if matches!(d.mode, AddDownloadMode::FileInfoCapture) {
+                    f("add_remember_cat", &mut d.remember_category_folder);
+                }
             }
             ActiveDialog::Progress(d) => {
                 f("prog_limit_enable", &mut d.use_item_speed_limit);
@@ -1782,6 +1950,11 @@ impl ActiveDialog {
                 f("sch_startup", &mut d.start_on_startup);
             }
             ActiveDialog::BatchDownload(d) => f("batch_start", &mut d.start_immediately),
+            ActiveDialog::BrowserBatchLinks(d) => {
+                f("blinks_hide_html", &mut d.hide_html);
+                f("blinks_hide_img", &mut d.hide_images);
+                f("blinks_queue_only", &mut d.queue_only);
+            }
             ActiveDialog::SiteGrabber(d) => f("grab_same_host", &mut d.same_domain_only),
             ActiveDialog::ImportExport(d) => {
                 f("ie_hide_html", &mut d.hide_html);
@@ -1790,6 +1963,10 @@ impl ActiveDialog {
             ActiveDialog::TorrentInspector(d) => {
                 f("tor_seq", &mut d.sequential);
                 f("tor_seed", &mut d.keep_seeding);
+                if d.standalone {
+                    f("tor_sub", &mut d.create_subfolder);
+                    f("tor_debrid", &mut d.accelerate_via_debrid);
+                }
             }
             ActiveDialog::CreateTorrent(d) => f("ctor_priv", &mut d.private_flag),
             ActiveDialog::MediaHelpers(d) => {
@@ -2038,6 +2215,7 @@ impl ActiveDialog {
                         d.save_dir_input.set_text(&safe);
                     }
                 }
+                d.update_remember_folder_label();
             } else if let ActiveDialog::Options(d) = self
                 && d.active_sub_modal.is_none()
             {
@@ -2187,7 +2365,8 @@ impl ActiveDialog {
         handled
     }
 
-    fn handle_action(&mut self, action_id: &str, cfg: &AppConfig) {
+    fn handle_action(&mut self, action_id: &str, cfg: &AppConfig) -> ActiveActionOutcome {
+        let mut out = ActiveActionOutcome::default();
         match self {
             ActiveDialog::AddDownload(d) => match action_id {
                 "add_conn_dec" => d.max_connections = (d.max_connections - 1).max(1),
@@ -2195,13 +2374,23 @@ impl ActiveDialog {
                     let cap = cfg.max_allowed_connections_cap();
                     d.max_connections = (d.max_connections + 1).min(cap);
                 }
+                "add_browse" => {
+                    out.browse_folder_target = Some("add_savedir");
+                }
                 _ => {}
             },
-            ActiveDialog::Progress(d) => {
-                if action_id == "prog_unit_toggle" {
+            ActiveDialog::Progress(d) => match action_id {
+                "prog_unit_toggle" => {
                     d.toggle_speed_unit();
                 }
-            }
+                "prog_toggle_details" => {
+                    d.toggle_details();
+                    if d.standalone {
+                        out.resized_client = Some(d.target_window_size_dip());
+                    }
+                }
+                _ => {}
+            },
             ActiveDialog::CompletionPopup(d) => {
                 if action_id == "comp_snooze" {
                     d.cycle_snooze();
@@ -2272,8 +2461,21 @@ impl ActiveDialog {
                     *checked = !*checked;
                 }
             }
+            ActiveDialog::BrowserBatchLinks(d) => {
+                if action_id == "blinks_check_all" {
+                    d.check_all_visible();
+                } else if action_id == "blinks_uncheck_all" {
+                    d.uncheck_all_visible();
+                } else if let Some(idx_str) = action_id.strip_prefix("blinks_row:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                {
+                    d.toggle_row(idx);
+                }
+            }
             ActiveDialog::TorrentInspector(d) => {
-                if let Some(idx_str) = action_id.strip_prefix("tor_file:")
+                if action_id == "tor_browse" {
+                    out.browse_folder_target = Some("tor_save");
+                } else if let Some(idx_str) = action_id.strip_prefix("tor_file:")
                     && let Ok(idx) = idx_str.parse::<usize>()
                     && let Some(file) = d.files.get_mut(idx)
                 {
@@ -2305,6 +2507,7 @@ impl ActiveDialog {
             }
             _ => {}
         }
+        out
     }
 }
 
@@ -2448,21 +2651,13 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
         ..Default::default()
     };
 
-    let mut main_win = MainWindow::new(win_cfg, &cfg, palette)?;
+    let mut main_win = MainWindow::new(win_cfg, &cfg, palette.clone())?;
     main_win.set_paths(&cfg, options.base_dir.as_deref());
+    main_win.set_standalone_progress_popups(true);
     let hwnd = main_win.hwnd();
 
-    if let Some(ref url) = options.initial_url
-        && !url.trim().is_empty()
-    {
-        main_win.open_add_url_with_overrides(
-            url.trim(),
-            options.initial_save_dir.as_deref(),
-            options.initial_file_name.as_deref(),
-            &cfg,
-            options.base_dir.as_deref(),
-        );
-    }
+    let mut popup_mgr =
+        StandalonePopupManager::new(options.prefer_warp, palette, &cfg, options.base_dir.clone())?;
 
     let snap = kernel.snapshot();
     main_win.sync_snapshot_state(&snap, &cfg);
@@ -2472,6 +2667,18 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
 
     let mut events_rx = kernel.subscribe_events();
     kernel.set_snapshot_wakeup_hook(Some(main_win.snapshot_wakeup_hook()));
+
+    if let Some(ref url) = options.initial_url
+        && !url.trim().is_empty()
+    {
+        let _ = kernel.request_browser_capture(AddDownloadRequest {
+            url: url.trim().to_string(),
+            file_name: options.initial_file_name.clone(),
+            save_directory: options.initial_save_dir.clone(),
+            start_immediately: true,
+            ..Default::default()
+        });
+    }
 
     let stop_event_pump = Arc::new(AtomicBool::new(false));
     let event_pump_handle = if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
@@ -2528,8 +2735,26 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
 
     let mut msg = MSG::default();
     let mut last_gen = snap.generation;
+    let mut popup_coalesce_timer_running = false;
+
+    // Drain any startup events (such as `options.initial_url`) before entering GetMessageW wait.
+    pump_desktop_cycle(
+        &kernel,
+        &mut main_win,
+        &mut popup_mgr,
+        &mut events_rx,
+        &registry,
+        &mut active_theme,
+        &mut active_scale,
+        &mut last_gen,
+        hwnd,
+        &mut popup_coalesce_timer_running,
+    );
 
     loop {
+        if main_win.is_exit_requested() {
+            break;
+        }
         let get_res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if get_res.0 <= 0 {
             break;
@@ -2541,9 +2766,14 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
             }
             continue;
         }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
+        if msg.message == WM_TIMER && msg.wParam.0 == POPUP_COALESCE_TIMER_ID {
+            let current_cfg = kernel.config_snapshot();
+            popup_mgr.poll_completion_coalesce(&current_cfg, Instant::now());
+        } else {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
         }
 
         // Drain any remaining queued messages cleanly before running a single coalesced frame/event sync.
@@ -2560,9 +2790,14 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
                 main_win.request_exit();
                 break;
             }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
+            if msg.message == WM_TIMER && msg.wParam.0 == POPUP_COALESCE_TIMER_ID {
+                let current_cfg = kernel.config_snapshot();
+                popup_mgr.poll_completion_coalesce(&current_cfg, Instant::now());
+            } else {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
             }
         }
 
@@ -2576,61 +2811,21 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
             let _ = kernel.dispatch(cmd);
         }
 
-        loop {
-            match events_rx.try_recv() {
-                Ok(UiEvent::ShowMainWindowRequested) => {
-                    main_win.show_and_activate();
-                }
-                Ok(UiEvent::OpenUpdaterRequested) => {
-                    let latest_cfg = kernel.config_snapshot();
-                    if let Some(info) = kernel.latest_update_result() {
-                        main_win.open_updater(info);
-                    } else {
-                        main_win.open_dialog(DialogId::AutoUpdater, &latest_cfg, None);
-                    }
-                    for cmd in main_win.drain_engine_commands() {
-                        if matches!(cmd, EngineCommand::Shutdown) {
-                            main_win.request_exit();
-                        }
-                        let _ = kernel.dispatch(cmd);
-                    }
-                    main_win.show_and_activate();
-                }
-                Ok(UiEvent::DownloadCompleted { id, .. }) => {
-                    let current = kernel.snapshot();
-                    if let Some(row) = current.items.iter().find(|r| r.id == id).cloned() {
-                        main_win.on_download_completed(row, Instant::now());
-                    }
-                }
-                Ok(UiEvent::ShutdownRequested) | Err(TryRecvError::Closed) => {
-                    main_win.request_exit();
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
-                    break;
-                }
-                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
-                Err(TryRecvError::Empty) => break,
-            }
-        }
+        pump_desktop_cycle(
+            &kernel,
+            &mut main_win,
+            &mut popup_mgr,
+            &mut events_rx,
+            &registry,
+            &mut active_theme,
+            &mut active_scale,
+            &mut last_gen,
+            hwnd,
+            &mut popup_coalesce_timer_running,
+        );
 
         if main_win.is_exit_requested() {
             break;
-        }
-
-        let current_cfg = kernel.config_snapshot();
-        if current_cfg.theme_name != active_theme || current_cfg.ui_scale_percent != active_scale {
-            active_theme = current_cfg.theme_name.clone();
-            active_scale = current_cfg.ui_scale_percent;
-            let next_palette =
-                ThemePaletteRuntime::from_registry(&registry, &active_theme, active_scale);
-            main_win.apply_theme(next_palette);
-        }
-
-        let current_snap = kernel.snapshot();
-        if current_snap.generation != last_gen {
-            last_gen = current_snap.generation;
-            main_win.sync_snapshot_state(&current_snap, &current_cfg);
         }
         if main_win.should_present_frame() {
             let _ = main_win.render_latest();
@@ -2642,13 +2837,149 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
         handle.abort();
     }
     kernel.set_snapshot_wakeup_hook(None);
+    if popup_coalesce_timer_running && !hwnd.is_invalid() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), POPUP_COALESCE_TIMER_ID);
+        }
+    }
     if options.auto_close_ms > 0 && !hwnd.is_invalid() {
         unsafe {
             let _ = KillTimer(Some(hwnd), AUTO_CLOSE_TIMER_ID);
         }
     }
+    popup_mgr.close_all();
+    drop(popup_mgr);
     drop(main_win);
     Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_desktop_cycle(
+    kernel: &Arc<AppKernel>,
+    main_win: &mut MainWindow,
+    popup_mgr: &mut StandalonePopupManager,
+    events_rx: &mut tokio::sync::broadcast::Receiver<UiEvent>,
+    registry: &ThemeRegistry,
+    active_theme: &mut String,
+    active_scale: &mut i32,
+    last_gen: &mut u64,
+    hwnd: HWND,
+    popup_coalesce_timer_running: &mut bool,
+) {
+    loop {
+        match events_rx.try_recv() {
+            Ok(UiEvent::ShowMainWindowRequested) => {
+                main_win.show_and_activate();
+            }
+            Ok(UiEvent::OpenUpdaterRequested) => {
+                let latest_cfg = kernel.config_snapshot();
+                if let Some(info) = kernel.latest_update_result() {
+                    main_win.open_updater(info);
+                } else {
+                    main_win.open_dialog(DialogId::AutoUpdater, &latest_cfg, None);
+                }
+                for cmd in main_win.drain_engine_commands() {
+                    if matches!(cmd, EngineCommand::Shutdown) {
+                        main_win.request_exit();
+                    }
+                    let _ = kernel.dispatch(cmd);
+                }
+                main_win.show_and_activate();
+            }
+            Ok(UiEvent::CaptureDialogRequested(req)) => {
+                let latest_cfg = kernel.config_snapshot();
+                popup_mgr.enqueue_capture(*req, &latest_cfg);
+            }
+            Ok(UiEvent::BatchCaptureDialogRequested(req)) => {
+                let latest_cfg = kernel.config_snapshot();
+                popup_mgr.open_batch_capture(*req, &latest_cfg);
+            }
+            Ok(UiEvent::ProgressPopupRequested { id }) => {
+                let latest_cfg = kernel.config_snapshot();
+                let current = kernel.snapshot();
+                if let Some(row) = current.items.iter().find(|r| r.id == id) {
+                    popup_mgr.open_or_focus_progress(row, &latest_cfg);
+                }
+            }
+            Ok(UiEvent::ProbeUrlResult {
+                request_id,
+                total_bytes,
+                resume_supported,
+                suggested_file_name,
+                error,
+            }) => {
+                popup_mgr.apply_probe_result(
+                    request_id,
+                    total_bytes,
+                    resume_supported,
+                    suggested_file_name.as_deref(),
+                    error.as_deref(),
+                );
+            }
+            Ok(UiEvent::DownloadCompleted { id, .. }) => {
+                let latest_cfg = kernel.config_snapshot();
+                let current = kernel.snapshot();
+                if let Some(row) = current.items.iter().find(|r| r.id == id).cloned() {
+                    popup_mgr.on_download_completed(row, &latest_cfg, Instant::now());
+                }
+            }
+            Ok(UiEvent::ShutdownRequested) | Err(TryRecvError::Closed) => {
+                main_win.request_exit();
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                break;
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+
+    if main_win.is_exit_requested() {
+        return;
+    }
+
+    let current_cfg = kernel.config_snapshot();
+    if current_cfg.theme_name != *active_theme || current_cfg.ui_scale_percent != *active_scale {
+        *active_theme = current_cfg.theme_name.clone();
+        *active_scale = current_cfg.ui_scale_percent;
+        let next_palette =
+            ThemePaletteRuntime::from_registry(registry, active_theme, *active_scale);
+        main_win.apply_theme(next_palette.clone());
+        popup_mgr.apply_theme(next_palette);
+    }
+
+    let current_snap = kernel.snapshot();
+    if current_snap.generation != *last_gen {
+        *last_gen = current_snap.generation;
+        main_win.sync_snapshot_state(&current_snap, &current_cfg);
+        popup_mgr.sync_snapshot(&current_snap, &current_cfg);
+    }
+
+    popup_mgr.poll_completion_coalesce(&current_cfg, Instant::now());
+    let (popup_cmds, popup_shells) = popup_mgr.pump_events_and_render(&current_cfg);
+    for cmd in popup_cmds {
+        if matches!(cmd, EngineCommand::Shutdown) {
+            main_win.request_exit();
+        }
+        let _ = kernel.dispatch(cmd);
+    }
+    for shell_action in popup_shells {
+        execute_shell_action_unlocked(&shell_action);
+    }
+
+    let need_coalesce = popup_mgr.has_pending_coalesce();
+    if need_coalesce && !*popup_coalesce_timer_running && !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), POPUP_COALESCE_TIMER_ID, 620, None);
+        }
+        *popup_coalesce_timer_running = true;
+    } else if !need_coalesce && *popup_coalesce_timer_running && !hwnd.is_invalid() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), POPUP_COALESCE_TIMER_ID);
+        }
+        *popup_coalesce_timer_running = false;
+    }
 }
 
 // ============================================================================
@@ -2682,7 +3013,10 @@ pub struct ModalInteractionOutcome {
     pub closed: bool,
     pub commands: Vec<EngineCommand>,
     pub open_file_request: Option<PathBuf>,
+    pub open_with_request: Option<PathBuf>,
     pub open_folder_request: Option<PathBuf>,
+    pub browse_folder_target: Option<&'static str>,
+    pub resized_client: Option<(f32, f32)>,
 }
 
 pub(crate) fn record_hit(
@@ -3045,7 +3379,7 @@ pub(crate) fn encode_qr_2d(payload: &str) -> Vec<Vec<bool>> {
     }
 }
 
-fn effective_downloads_root(cfg: &AppConfig, fallback: &Path) -> PathBuf {
+pub(crate) fn effective_downloads_root(cfg: &AppConfig, fallback: &Path) -> PathBuf {
     if let Some(cat) = cfg
         .categories
         .iter()

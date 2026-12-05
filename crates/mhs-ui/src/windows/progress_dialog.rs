@@ -3,17 +3,22 @@ use mhs_core::error::MhsResult;
 use mhs_core::format::{format_eta, format_speed};
 use mhs_core::models::{DownloadStatus, SegmentChunk};
 
+use crate::chrome_window::DEFAULT_CAPTION_HEIGHT_DIP;
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
-    Button, ButtonVariant, Checkbox, DrawList, ModalDialogFrame, PieceState, RectF, SegmentMapBar,
-    Slider, SpeedSparkline, SpeedUnit, TabItem, TabStrip, TextDrawStyle, TextInput,
+    Button, ButtonVariant, Checkbox, DrawList, ModalDialogFrame, PieceState, PointF, RectF,
+    SegmentMapBar, Slider, SpeedSparkline, SpeedUnit, TabItem, TabStrip, TextDrawStyle, TextInput,
 };
 
 use super::{
     DialogHit, draw_kv_row, format_bytes_compact, render_action_button, render_checkbox,
     render_modal_frame_with_hits, render_slider, render_tab_strip, render_text_input,
 };
+
+pub const PROGRESS_WINDOW_WIDTH_DIP: f32 = 596.0;
+pub const PROGRESS_WINDOW_HEIGHT_EXPANDED_DIP: f32 = 474.0;
+pub const PROGRESS_WINDOW_HEIGHT_COLLAPSED_DIP: f32 = 318.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProgressTab {
@@ -40,6 +45,7 @@ impl ProgressTab {
 
 #[derive(Debug)]
 pub struct ProgressDialog {
+    pub standalone: bool,
     pub download_id: String,
     pub url: String,
     pub file_name: String,
@@ -103,6 +109,7 @@ impl ProgressDialog {
         sparkline.push_sample(row.speed_bps);
 
         Self {
+            standalone: false,
             download_id: row.id.clone(),
             url: row.url.clone(),
             file_name: row.file_name.clone(),
@@ -159,6 +166,63 @@ impl ProgressDialog {
             torrent_files: Vec::new(),
             torrent_peers: Vec::new(),
             torrent_trackers: Vec::new(),
+        }
+    }
+
+    /// Creates a standalone v1.2.4 `ShihabDownloadProgressForm` (`596×474` expanded / `596×318` collapsed).
+    pub fn new_standalone(row: &DownloadRowView, default_speed_unit: SpeedUnit) -> Self {
+        let mut dlg = Self::new(row, default_speed_unit);
+        dlg.standalone = true;
+        let mut tab_items = vec![
+            TabItem::new("transfer", "Download status"),
+            TabItem::new("speed_limit", "Speed Limiter"),
+            TabItem::new("completion", "Options on completion"),
+        ];
+        if row.is_torrent {
+            tab_items.push(TabItem::new("files", "Files"));
+            tab_items.push(TabItem::new("peers", "Peers"));
+            tab_items.push(TabItem::new("trackers", "Trackers"));
+        }
+        dlg.tabs = TabStrip::new(tab_items);
+        dlg
+    }
+
+    pub fn window_title(&self) -> String {
+        format!("{:.1}% \u{2014} {}", self.percent, self.file_name)
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            DownloadStatus::Downloading
+                | DownloadStatus::Connecting
+                | DownloadStatus::Queued
+                | DownloadStatus::Rebuilding
+        )
+    }
+
+    pub fn toggle_details(&mut self) -> bool {
+        self.details_expanded = !self.details_expanded;
+        self.details_expanded
+    }
+
+    pub fn target_window_size_dip(&self) -> (f32, f32) {
+        (
+            PROGRESS_WINDOW_WIDTH_DIP,
+            if self.details_expanded {
+                PROGRESS_WINDOW_HEIGHT_EXPANDED_DIP
+            } else {
+                PROGRESS_WINDOW_HEIGHT_COLLAPSED_DIP
+            },
+        )
+    }
+
+    /// Standalone `"Cancel"` pauses an active transfer before closing the popup without deleting files.
+    pub fn standalone_cancel_command(&self) -> Option<EngineCommand> {
+        if self.is_active() {
+            Some(self.pause_command())
+        } else {
+            None
         }
     }
 
@@ -240,11 +304,11 @@ impl ProgressDialog {
         draw_list: &mut DrawList,
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
-        let title = format!("{:.1}% — {}", self.percent, self.file_name);
-        let pause_or_resume = if matches!(
-            self.status,
-            DownloadStatus::Downloading | DownloadStatus::Connecting | DownloadStatus::Queued
-        ) {
+        if self.standalone {
+            return self.render_standalone_v124(bounds, palette, draw_list, hits);
+        }
+        let title = self.window_title();
+        let pause_or_resume = if self.is_active() {
             Button::new("prog_pause", "Pause", ButtonVariant::Secondary)
         } else {
             Button::new("prog_resume", "Resume", ButtonVariant::Primary)
@@ -519,5 +583,479 @@ impl ProgressDialog {
             }
         }
         Ok(())
+    }
+
+    /// Exact v1.2.4 `ShihabDownloadProgressForm` (`596×474` expanded / `596×318` collapsed)
+    /// rendered directly beneath `ChromeWindow`'s 32 DIP titlebar.
+    fn render_standalone_v124(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let content = RectF::from_ltrb(
+            bounds.x + 1.0,
+            bounds.y + DEFAULT_CAPTION_HEIGHT_DIP,
+            bounds.right() - 1.0,
+            bounds.bottom() - 1.0,
+        );
+        let tab_rect = RectF::new(
+            content.x + 12.0,
+            content.y + 8.0,
+            content.width - 24.0,
+            32.0,
+        );
+        render_tab_strip(&mut self.tabs, tab_rect, palette, draw_list, &mut hits)?;
+
+        let page_rect = RectF::from_ltrb(
+            content.x + 12.0,
+            tab_rect.bottom(),
+            content.right() - 12.0,
+            content.bottom() - 12.0,
+        );
+        draw_list.fill_rect(page_rect, ColorToken::TabPageSurface);
+        draw_list.stroke_rect(page_rect, 1.0, ColorToken::TabFrameBorder);
+
+        let body = RectF::from_ltrb(
+            page_rect.x + 12.0,
+            page_rect.y + 10.0,
+            page_rect.right() - 12.0,
+            page_rect.bottom() - 10.0,
+        );
+
+        match self.active_tab {
+            ProgressTab::Transfer => {
+                let mut y = body.y;
+                draw_list.draw_text(
+                    RectF::new(body.x, y, body.width, 18.0),
+                    &self.url,
+                    TextDrawStyle::default()
+                        .with_size(11.5)
+                        .with_weight(600)
+                        .with_alignment(TextAlignment::Leading),
+                    ColorToken::AccentCyan,
+                );
+                y += 22.0;
+
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Status:",
+                    &self.status_text,
+                );
+                y += 20.0;
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "File size:",
+                    &format_bytes_compact(self.total_bytes),
+                );
+                y += 20.0;
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Downloaded:",
+                    &format!(
+                        "{} ({:.2}%)",
+                        format_bytes_compact(self.downloaded_bytes),
+                        self.percent
+                    ),
+                );
+                y += 20.0;
+
+                let speed_txt =
+                    format_speed(self.speed_bps, self.sparkline.unit().as_mhs_unit_str());
+                let speed_key_w = (body.width * 0.34).clamp(90.0, 210.0);
+                draw_list.draw_text(
+                    RectF::new(body.x, y, speed_key_w, 20.0),
+                    "Transfer rate:",
+                    TextDrawStyle::default()
+                        .with_size(12.0)
+                        .with_weight(600)
+                        .with_alignment(TextAlignment::Leading),
+                    ColorToken::TextSecondary,
+                );
+                draw_list.draw_text(
+                    RectF::new(
+                        body.x + speed_key_w + 8.0,
+                        y,
+                        (body.width - speed_key_w - 92.0).max(20.0),
+                        20.0,
+                    ),
+                    if speed_txt.is_empty() {
+                        "0 B/sec"
+                    } else {
+                        &speed_txt
+                    },
+                    TextDrawStyle::default()
+                        .with_size(12.0)
+                        .with_alignment(TextAlignment::Leading),
+                    ColorToken::TextPrimary,
+                );
+                render_action_button(
+                    "prog_unit_toggle",
+                    self.sparkline.unit().as_mhs_unit_str(),
+                    ButtonVariant::Secondary,
+                    RectF::new((body.right() - 74.0).max(body.x), y - 1.0, 74.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+                y += 20.0;
+
+                let eta_txt = format_eta(self.eta_seconds);
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Time left:",
+                    if eta_txt.is_empty() { "--" } else { &eta_txt },
+                );
+                y += 20.0;
+
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Resume capability:",
+                    if self.resume_supported { "Yes" } else { "No" },
+                );
+                y += 24.0;
+
+                let bar_rect = RectF::new(body.x, y, body.width, 22.0);
+                if self.is_torrent && !self.torrent_pieces.is_empty() {
+                    self.segment_bar.build_torrent_draw_list(
+                        bar_rect,
+                        &self.torrent_pieces,
+                        palette,
+                        draw_list,
+                    );
+                } else {
+                    self.segment_bar.build_http_draw_list(
+                        bar_rect,
+                        self.total_bytes,
+                        &self.segments,
+                        palette,
+                        draw_list,
+                    );
+                }
+                y += 30.0;
+
+                // Controls strip: "<< Hide details" / "Show details >>" on left; Stop/Pause/Resume + Cancel on right
+                let toggle_lbl = if self.details_expanded {
+                    "<< Hide details"
+                } else {
+                    "Show details >>"
+                };
+                render_action_button(
+                    "prog_toggle_details",
+                    toggle_lbl,
+                    ButtonVariant::Secondary,
+                    RectF::new(body.x, y, 130.0, 28.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+
+                let cancel_rect = RectF::new(body.right() - 92.0, y, 92.0, 28.0);
+                Button::new("prog_cancel", "Cancel", ButtonVariant::Danger).build_draw_list(
+                    cancel_rect,
+                    palette,
+                    draw_list,
+                );
+                super::record_hit(
+                    &mut hits,
+                    cancel_rect,
+                    super::DialogHitTarget::FooterButton("prog_cancel".to_string()),
+                );
+
+                let (pause_id, pause_lbl, pause_variant) = if self.is_active() {
+                    ("prog_pause", "Pause", ButtonVariant::Secondary)
+                } else {
+                    ("prog_resume", "Resume", ButtonVariant::Primary)
+                };
+                let pause_rect = RectF::new(cancel_rect.x - 8.0 - 92.0, y, 92.0, 28.0);
+                Button::new(pause_id, pause_lbl, pause_variant)
+                    .build_draw_list(pause_rect, palette, draw_list);
+                super::record_hit(
+                    &mut hits,
+                    pause_rect,
+                    super::DialogHitTarget::FooterButton(pause_id.to_string()),
+                );
+
+                if self.is_ytdlp && self.is_active() {
+                    let live_rect = RectF::new(pause_rect.x - 8.0 - 134.0, y, 134.0, 28.0);
+                    Button::new("prog_stop_live", "Stop & Save MP4", ButtonVariant::Success)
+                        .build_draw_list(live_rect, palette, draw_list);
+                    super::record_hit(
+                        &mut hits,
+                        live_rect,
+                        super::DialogHitTarget::FooterButton("prog_stop_live".to_string()),
+                    );
+                }
+                y += 36.0;
+
+                if self.details_expanded && body.bottom() - y > 40.0 {
+                    let avail_h = body.bottom() - y;
+                    let spark_h = (avail_h * 0.42).clamp(40.0, 58.0);
+                    let spark_rect = RectF::new(body.x, y, body.width, spark_h);
+                    self.sparkline
+                        .build_draw_list(spark_rect, palette, draw_list);
+                    let table_y = spark_rect.bottom() + 6.0;
+                    if body.bottom() - table_y >= 34.0 {
+                        self.draw_connections_table(
+                            RectF::from_ltrb(body.x, table_y, body.right(), body.bottom()),
+                            draw_list,
+                        );
+                    }
+                }
+            }
+            ProgressTab::SpeedLimiter => {
+                let mut y = body.y + 8.0;
+                render_checkbox(
+                    &self.use_item_speed_limit,
+                    "prog_limit_enable",
+                    RectF::new(body.x, y, body.width, 24.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+                y += 32.0;
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Per-Item Cap:",
+                    &format!("{} KB/s", self.item_speed_limit_kbps),
+                );
+                y += 28.0;
+                render_slider(
+                    &self.speed_slider,
+                    "prog_speed_slider",
+                    RectF::new(body.x, y, body.width, 24.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+            }
+            ProgressTab::OptionsOnCompletion => {
+                let mut y = body.y + 6.0;
+                for (id, cb) in [
+                    ("prog_show_done", &self.show_complete_dialog),
+                    ("prog_open_done", &self.open_when_complete),
+                    ("prog_exit_done", &self.exit_app_on_complete),
+                    ("prog_auto_extract", &self.auto_extract),
+                ] {
+                    render_checkbox(
+                        cb,
+                        id,
+                        RectF::new(body.x, y, body.width, 24.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    y += 28.0;
+                }
+                y += 4.0;
+                render_text_input(
+                    &self.deferred_rename_input,
+                    "prog_deferred_rename",
+                    RectF::new(body.x, y, body.width, 26.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+                y += 34.0;
+                render_text_input(
+                    &self.item_checksum_input,
+                    "prog_checksum",
+                    RectF::new(body.x, y, body.width, 26.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
+            }
+            ProgressTab::Files => {
+                let mut y = body.y + 4.0;
+                if self.torrent_files.is_empty() {
+                    draw_list.draw_text(
+                        RectF::new(body.x, y, body.width, 24.0),
+                        "Magnet metadata pending or single-file payload",
+                        TextDrawStyle::default().with_size(12.0),
+                        ColorToken::TextSecondary,
+                    );
+                } else {
+                    for (path, len, selected) in self.torrent_files.iter().take(12) {
+                        let mark = if *selected { "[x]" } else { "[ ]" };
+                        draw_kv_row(
+                            draw_list,
+                            body.x,
+                            y,
+                            body.width,
+                            mark,
+                            &format!("{path} ({})", format_bytes_compact(*len)),
+                        );
+                        y += 20.0;
+                    }
+                }
+            }
+            ProgressTab::Peers => {
+                let mut y = body.y + 4.0;
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Active Peers / Port:",
+                    &format!(
+                        "{} peers | Port {}",
+                        self.torrent_active_peers, self.torrent_listen_port
+                    ),
+                );
+                y += 24.0;
+                draw_kv_row(
+                    draw_list,
+                    body.x,
+                    y,
+                    body.width,
+                    "Uploaded:",
+                    &format_bytes_compact(self.torrent_uploaded_bytes),
+                );
+                y += 24.0;
+                for (ip, client, rate) in self.torrent_peers.iter().take(10) {
+                    draw_kv_row(
+                        draw_list,
+                        body.x,
+                        y,
+                        body.width,
+                        ip,
+                        &format!("{client} ({rate:.1} KB/s)"),
+                    );
+                    y += 18.0;
+                }
+            }
+            ProgressTab::Trackers => {
+                let mut y = body.y + 4.0;
+                let bar_rect = RectF::new(body.x, y, body.width, 26.0);
+                self.segment_bar.build_torrent_draw_list(
+                    bar_rect,
+                    &self.torrent_pieces,
+                    palette,
+                    draw_list,
+                );
+                y += 34.0;
+                for (url, status) in self.torrent_trackers.iter().take(10) {
+                    draw_kv_row(draw_list, body.x, y, body.width, status, url);
+                    y += 20.0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_connections_table(&self, rect: RectF, draw_list: &mut DrawList) {
+        draw_list.fill_rect(rect, ColorToken::BackgroundMain);
+        draw_list.stroke_rect(rect, 1.0, ColorToken::Border);
+
+        let hdr_rect = RectF::new(rect.x, rect.y, rect.width, 20.0);
+        draw_list.fill_rect(hdr_rect, ColorToken::GridHeaderBackground);
+        draw_list.draw_line(
+            PointF::new(rect.x, hdr_rect.bottom()),
+            PointF::new(rect.right(), hdr_rect.bottom()),
+            1.0,
+            ColorToken::GridHeaderBorder,
+        );
+
+        let col_n_w = 34.0;
+        let col_range_w = (rect.width * 0.34).clamp(110.0, 200.0);
+        let col_dl_w = (rect.width * 0.24).clamp(80.0, 140.0);
+        let col_info_w = (rect.width - col_n_w - col_range_w - col_dl_w).max(60.0);
+
+        let hdr_style = TextDrawStyle::default()
+            .with_size(11.0)
+            .with_weight(600)
+            .with_alignment(TextAlignment::Leading);
+        let mut cx = rect.x + 6.0;
+        for (w, label) in [
+            (col_n_w, "N."),
+            (col_range_w, "Byte Range"),
+            (col_dl_w, "Downloaded"),
+            (col_info_w - 8.0, "Info"),
+        ] {
+            draw_list.draw_text(
+                RectF::new(cx, hdr_rect.y, w, hdr_rect.height),
+                label,
+                hdr_style,
+                ColorToken::GridHeaderText,
+            );
+            cx += w;
+        }
+
+        let row_h = 18.0;
+        let max_rows = ((rect.height - hdr_rect.height - 2.0).max(0.0) / row_h).floor() as usize;
+        let row_style = TextDrawStyle::default()
+            .with_size(11.0)
+            .with_alignment(TextAlignment::Leading);
+
+        if self.segments.is_empty() {
+            draw_list.draw_text(
+                RectF::new(
+                    rect.x + 8.0,
+                    hdr_rect.bottom() + 4.0,
+                    rect.width - 16.0,
+                    row_h,
+                ),
+                &self.status_text,
+                row_style,
+                ColorToken::TextSecondary,
+            );
+            return;
+        }
+
+        for (i, seg) in self.segments.iter().take(max_rows.max(1)).enumerate() {
+            let ry = hdr_rect.bottom() + (i as f32) * row_h;
+            if ry + row_h > rect.bottom() {
+                break;
+            }
+            if i % 2 == 1 {
+                draw_list.fill_rect(
+                    RectF::new(rect.x + 1.0, ry, rect.width - 2.0, row_h),
+                    ColorToken::GridAlternate,
+                );
+            }
+            let num_txt = format!("{}", seg.segment_index + 1);
+            let range_txt = if seg.end_byte >= seg.start_byte {
+                format!("{}-{}", seg.start_byte, seg.end_byte)
+            } else {
+                format!("{}-...", seg.start_byte)
+            };
+            let dl_txt = format_bytes_compact(seg.downloaded_bytes);
+            let info_txt = if seg.segment_state.is_empty() {
+                &self.status_text
+            } else {
+                &seg.segment_state
+            };
+
+            let mut rx = rect.x + 6.0;
+            for (w, val, tok) in [
+                (col_n_w, num_txt.as_str(), ColorToken::TextSecondary),
+                (col_range_w, range_txt.as_str(), ColorToken::TextPrimary),
+                (col_dl_w, dl_txt.as_str(), ColorToken::TextPrimary),
+                (col_info_w - 8.0, info_txt, ColorToken::AccentCyan),
+            ] {
+                draw_list.draw_text(RectF::new(rx, ry, w, row_h), val, row_style, tok);
+                rx += w;
+            }
+        }
     }
 }

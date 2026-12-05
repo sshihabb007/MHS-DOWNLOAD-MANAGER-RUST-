@@ -1982,3 +1982,159 @@ async fn round1_native_host_strict_chunked_trailers_and_truncation_oversize_reje
         "expected 4 MiB chunked error, got {chunk_over_err}"
     );
 }
+
+#[tokio::test]
+async fn bridge_capture_hooks_preserve_extension_metadata_and_headless_fallback_remains_intact() {
+    use mhs_servers::bridge_http::{batch_capture_to_request, captured_link_to_add_request};
+
+    // 1. GUI mode hooks route /shihab/capture & /shihab/capture-batch through AppKernel dialogs
+    let tmp = TempDir::new().expect("temp dir");
+    let (_, kernel) = make_test_kernel(&tmp);
+    let token = kernel.store().load_or_create_bridge_token().expect("token");
+    let mut ev_rx = kernel.subscribe_events();
+
+    let cap_kernel = kernel.clone();
+    let batch_kernel = kernel.clone();
+    let handle = start_isolated_bridge(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            hooks: BridgeHooks {
+                on_capture: Some(Arc::new(move |dto| {
+                    let req = captured_link_to_add_request(&dto);
+                    let _ = cap_kernel.request_browser_capture(req);
+                })),
+                on_batch_capture: Some(Arc::new(move |dto| {
+                    let req = batch_capture_to_request(&dto);
+                    batch_kernel.request_browser_batch_capture(req);
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = make_http_client();
+    let cap_resp = client
+        .post(format!("http://127.0.0.1:{}/shihab/capture", handle.port()))
+        .header("X-MHS-Bridge-Token", &token)
+        .json(&json!({
+            "url": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137",
+            "audioUrl": "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140",
+            "audioSize": 321000,
+            "fileName": "yt_1080p.mp4",
+            "fileSize": 4560000,
+            "mimeType": "video/mp4",
+            "tabTitle": "Demo Video",
+            "origin": "https://www.youtube.com",
+            "omitCookies": false,
+            "qualityLabel": "1080p",
+            "referrer": "https://www.youtube.com/watch?v=123",
+            "cookies": "PREF=xyz",
+            "userAgent": "Mozilla/5.0 Test",
+            "tabId": 7,
+            "incognito": false,
+            "postBody": "foo=bar",
+            "silentMode": false
+        }))
+        .send()
+        .await
+        .expect("POST /shihab/capture");
+    assert_eq!(cap_resp.status().as_u16(), 200);
+    assert!(
+        kernel.snapshot().items.is_empty(),
+        "interactive capture with on_capture hook must NOT start downloading until confirmed"
+    );
+
+    let mut saw_capture = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let UiEvent::CaptureDialogRequested(req) = ev {
+            assert_eq!(
+                req.url,
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=137"
+            );
+            assert_eq!(
+                req.audio_url.as_deref(),
+                Some("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140")
+            );
+            assert_eq!(req.audio_size, Some(321_000));
+            assert_eq!(req.file_size, Some(4_560_000));
+            assert_eq!(req.mime_type.as_deref(), Some("video/mp4"));
+            assert_eq!(req.tab_title.as_deref(), Some("Demo Video"));
+            assert_eq!(req.origin.as_deref(), Some("https://www.youtube.com"));
+            assert_eq!(req.quality_label.as_deref(), Some("1080p"));
+            assert_eq!(
+                req.referer.as_deref(),
+                Some("https://www.youtube.com/watch?v=123")
+            );
+            assert_eq!(req.cookies.as_deref(), Some("PREF=xyz"));
+            assert_eq!(req.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
+            assert_eq!(req.tab_id, 7);
+            assert_eq!(req.post_body.as_deref(), Some("foo=bar"));
+            saw_capture = true;
+        }
+    }
+    assert!(saw_capture, "expected CaptureDialogRequested from hook");
+
+    let batch_resp = client
+        .post(format!(
+            "http://127.0.0.1:{}/shihab/capture-batch",
+            handle.port()
+        ))
+        .header("X-MHS-Bridge-Token", &token)
+        .json(&json!({
+            "pageUrl": "https://example.com/files",
+            "pageTitle": "Downloads",
+            "cookies": "a=b",
+            "userAgent": "TestUA",
+            "links": [
+                { "url": "https://example.com/a.zip", "text": "Archive A", "fileType": "zip", "referer": "https://example.com" }
+            ],
+            "startImmediately": false
+        }))
+        .send()
+        .await
+        .expect("POST /shihab/capture-batch");
+    assert_eq!(batch_resp.status().as_u16(), 200);
+    let mut saw_batch = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let UiEvent::BatchCaptureDialogRequested(batch) = ev {
+            assert_eq!(batch.page_title, "Downloads");
+            assert_eq!(batch.links.len(), 1);
+            saw_batch = true;
+        }
+    }
+    assert!(saw_batch, "expected BatchCaptureDialogRequested from hook");
+    handle.shutdown_wait().await;
+
+    // 2. Headless mode (on_capture = None) still calls kernel.add_capture directly
+    let tmp_headless = TempDir::new().expect("temp dir headless");
+    let (_, headless_kernel) = make_test_kernel(&tmp_headless);
+    let h_token = headless_kernel
+        .store()
+        .load_or_create_bridge_token()
+        .expect("headless token");
+    let h_srv = start_isolated_bridge(
+        headless_kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let h_resp = client
+        .post(format!("http://127.0.0.1:{}/shihab/capture", h_srv.port()))
+        .header("X-MHS-Bridge-Token", &h_token)
+        .json(&json!({
+            "url": "https://cdn.example.org/headless.zip",
+            "addToQueueOnly": true,
+            "silentMode": false
+        }))
+        .send()
+        .await
+        .expect("headless capture");
+    assert_eq!(h_resp.status().as_u16(), 200);
+    assert_eq!(headless_kernel.snapshot().items.len(), 1);
+    h_srv.shutdown_wait().await;
+}

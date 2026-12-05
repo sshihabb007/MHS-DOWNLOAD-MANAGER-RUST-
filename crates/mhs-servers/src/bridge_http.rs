@@ -1428,6 +1428,66 @@ async fn route_start_queue(State(state): State<Arc<BridgeState>>) -> impl IntoRe
     json_status_reply(StatusCode::OK, &reply)
 }
 
+/// Converts a sanitized `/shihab/capture` wire payload into an [`AddDownloadRequest`].
+pub fn captured_link_to_add_request(dto: &CapturedLinkPayload) -> AddDownloadRequest {
+    AddDownloadRequest {
+        url: dto.url.as_deref().unwrap_or("").trim().to_string(),
+        file_name: dto.file_name.clone(),
+        save_directory: dto.save_directory.clone(),
+        referer: dto.referrer.clone(),
+        cookies: dto.cookies.clone(),
+        user_agent: dto.user_agent.clone(),
+        origin: dto.origin.clone(),
+        omit_cookies: dto.omit_cookies.unwrap_or(false),
+        mime_type: dto.mime_type.clone(),
+        file_size: dto.file_size,
+        tab_title: dto.tab_title.clone(),
+        audio_url: dto.audio_url.clone(),
+        audio_size: dto.audio_size,
+        tab_id: dto.tab_id.unwrap_or(-1),
+        quality_label: dto.quality_label.clone(),
+        post_body: dto.post_body.clone(),
+        expected_checksum: dto.expected_checksum.clone(),
+        incognito: dto.incognito.unwrap_or(false),
+        kind: dto.kind.clone(),
+        format_selector: dto.format.clone(),
+        audio_only: dto.audio_only.unwrap_or(false),
+        start_immediately: !dto.add_to_queue_only.unwrap_or(false),
+        silent_mode: dto.silent_mode.unwrap_or(false),
+        exit_when_done: dto.exit_when_done.unwrap_or(false),
+        ..Default::default()
+    }
+}
+
+/// Converts a `/shihab/capture-batch` wire payload into a [`BatchCaptureRequest`].
+pub fn batch_capture_to_request(dto: &BatchCapturePayload) -> BatchCaptureRequest {
+    BatchCaptureRequest {
+        page_url: dto.page_url.clone().unwrap_or_default(),
+        page_title: dto.page_title.clone().unwrap_or_default(),
+        cookies: dto.cookies.clone().unwrap_or_default(),
+        user_agent: dto.user_agent.clone().unwrap_or_default(),
+        links: dto
+            .links
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|l| {
+                let url = l.url.as_deref().unwrap_or("").trim();
+                if url.is_empty() {
+                    return None;
+                }
+                Some(BatchLinkEntry {
+                    url: url.to_string(),
+                    text: l.text.clone().unwrap_or_default(),
+                    file_type: l.file_type.clone().unwrap_or_default(),
+                    referer: l.referer.clone().unwrap_or_default(),
+                })
+            })
+            .collect(),
+        start_immediately: dto.start_immediately.unwrap_or(false),
+    }
+}
+
 async fn route_capture(State(state): State<Arc<BridgeState>>, body: Bytes) -> impl IntoResponse {
     let Some(dto) = parse_json_body::<CapturedLinkPayload>(&body) else {
         let reply = state
@@ -1452,39 +1512,14 @@ async fn route_capture(State(state): State<Arc<BridgeState>>, body: Bytes) -> im
         mhs_app::normalize_safe_capture_save_directory(d, state.kernel.store().base_dir())
     });
 
+    let mut sanitized_dto = dto;
+    sanitized_dto.url = Some(normalized_url);
+    sanitized_dto.save_directory = sanitized_save_dir;
+
     if let Some(ref cb) = state.hooks.on_capture {
-        let mut sanitized_dto = dto;
-        sanitized_dto.url = Some(normalized_url);
-        sanitized_dto.save_directory = sanitized_save_dir;
         cb(sanitized_dto);
     } else {
-        let req = AddDownloadRequest {
-            url: normalized_url,
-            file_name: dto.file_name,
-            save_directory: sanitized_save_dir,
-            referer: dto.referrer,
-            cookies: dto.cookies,
-            user_agent: dto.user_agent,
-            origin: dto.origin,
-            omit_cookies: dto.omit_cookies.unwrap_or(false),
-            mime_type: dto.mime_type,
-            file_size: dto.file_size,
-            tab_title: dto.tab_title,
-            audio_url: dto.audio_url,
-            audio_size: dto.audio_size,
-            tab_id: dto.tab_id.unwrap_or(-1),
-            quality_label: dto.quality_label,
-            post_body: dto.post_body,
-            expected_checksum: dto.expected_checksum,
-            incognito: dto.incognito.unwrap_or(false),
-            kind: dto.kind,
-            format_selector: dto.format,
-            audio_only: dto.audio_only.unwrap_or(false),
-            start_immediately: !dto.add_to_queue_only.unwrap_or(false),
-            silent_mode: dto.silent_mode.unwrap_or(false),
-            exit_when_done: dto.exit_when_done.unwrap_or(false),
-            ..Default::default()
-        };
+        let req = captured_link_to_add_request(&sanitized_dto);
         if state.kernel.add_capture(req).is_err() {
             let reply = state
                 .kernel
@@ -1532,27 +1567,12 @@ async fn route_capture_batch(
     }
 
     let count = filtered_links.len();
-    dto.links = Some(filtered_links.clone());
+    dto.links = Some(filtered_links);
 
     if let Some(ref cb) = state.hooks.on_batch_capture {
         cb(dto);
     } else {
-        let batch_req = BatchCaptureRequest {
-            page_url: dto.page_url.unwrap_or_default(),
-            page_title: dto.page_title.unwrap_or_default(),
-            cookies: dto.cookies.unwrap_or_default(),
-            user_agent: dto.user_agent.unwrap_or_default(),
-            links: filtered_links
-                .into_iter()
-                .map(|l| BatchLinkEntry {
-                    url: l.url.unwrap_or_default(),
-                    text: l.text.unwrap_or_default(),
-                    file_type: l.file_type.unwrap_or_default(),
-                    referer: l.referer.unwrap_or_default(),
-                })
-                .collect(),
-            start_immediately: dto.start_immediately.unwrap_or(false),
-        };
+        let batch_req = batch_capture_to_request(&dto);
         if state.kernel.add_batch(batch_req).is_err() {
             let reply = state
                 .kernel
