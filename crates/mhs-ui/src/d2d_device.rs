@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::ptr;
 use std::sync::OnceLock;
 
 use mhs_core::error::{MhsError, MhsResult};
 use windows::Win32::Foundation::{
-    D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, RPC_E_CHANGED_MODE, S_OK,
+    D2DERR_RECREATE_TARGET, E_FAIL, FreeLibrary, GlobalFree, HMODULE, HWND, RPC_E_CHANGED_MODE,
+    S_OK,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -41,10 +44,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::core::{Error as WinError, HRESULT, Interface, Result as WinResult};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::core::{Error as WinError, HRESULT, Interface, PCSTR, Result as WinResult, w};
 
 use crate::font_cache::FontCache;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
@@ -102,6 +108,9 @@ pub fn f32_rgba_to_u32(rgba: [f32; 4]) -> u32 {
 
 static APP_LOGO_PREMULTIPLIED_BGRA: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
 const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../../assets/mdm.ico");
+static AUTHOR_AVATAR_PREMULTIPLIED_BGRA: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+const EMBEDDED_AUTHOR_JPG: &[u8] = include_bytes!("../../../assets/author_shihab.jpg");
+const AUTHOR_AVATAR_TARGET_DIM: u32 = 192;
 
 fn decoded_app_logo_bgra() -> MhsResult<&'static (u32, u32, Vec<u8>)> {
     if let Some(cached) = APP_LOGO_PREMULTIPLIED_BGRA.get() {
@@ -109,6 +118,269 @@ fn decoded_app_logo_bgra() -> MhsResult<&'static (u32, u32, Vec<u8>)> {
     }
     let decoded = decode_ico_best_dib_bgra(EMBEDDED_APP_ICO)?;
     Ok(APP_LOGO_PREMULTIPLIED_BGRA.get_or_init(|| decoded))
+}
+
+/// Decodes the embedded developer portrait (`assets/author_shihab.jpg`) once into a centered,
+/// circularly masked, anti-aliased `192×192` premultiplied BGRA bitmap for Direct2D 1.1.
+pub fn decoded_author_avatar_bgra() -> Option<&'static (u32, u32, Vec<u8>)> {
+    AUTHOR_AVATAR_PREMULTIPLIED_BGRA
+        .get_or_init(|| {
+            decode_jpeg_circular_avatar_bgra(EMBEDDED_AUTHOR_JPG, AUTHOR_AVATAR_TARGET_DIM)
+        })
+        .as_ref()
+}
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: usize,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+#[repr(C)]
+struct GpRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[repr(C)]
+struct GpBitmapData {
+    width: u32,
+    height: u32,
+    stride: i32,
+    pixel_format: i32,
+    scan0: *mut u8,
+    reserved: usize,
+}
+
+struct LibraryGuard(HMODULE);
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was loaded by `LoadLibraryW` and is freed exactly once.
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+}
+
+/// Decodes an in-memory JPEG/PNG byte slice via built-in Windows `gdiplus.dll` into a centered
+/// square `target_dim × target_dim` circularly alpha-masked premultiplied BGRA buffer.
+pub fn decode_jpeg_circular_avatar_bgra(
+    image_bytes: &[u8],
+    target_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if image_bytes.is_empty() || target_dim == 0 || target_dim > 512 {
+        return None;
+    }
+
+    type FnStartup =
+        unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut c_void) -> i32;
+    type FnShutdown = unsafe extern "system" fn(usize);
+    type FnCreateBitmapFromStream = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type FnDisposeImage = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnGetImageDim = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type FnBitmapLockBits =
+        unsafe extern "system" fn(*mut c_void, *const GpRect, u32, i32, *mut GpBitmapData) -> i32;
+    type FnBitmapUnlockBits = unsafe extern "system" fn(*mut c_void, *mut GpBitmapData) -> i32;
+
+    const IMAGE_LOCK_MODE_READ: u32 = 1;
+    const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+
+    // SAFETY: Loads the system `gdiplus.dll` and resolves well-known C ABI exports.
+    let module = unsafe { LoadLibraryW(w!("gdiplus.dll")) }.ok()?;
+    let _lib_guard = LibraryGuard(module);
+
+    macro_rules! load_gp_fn {
+        ($name:literal, $ty:ty) => {{
+            let sym = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) }?;
+            // SAFETY: Export matches the exact GDI+ Flat API signature on x86_64 Windows.
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(sym) }
+        }};
+    }
+
+    let gp_startup = load_gp_fn!("GdiplusStartup", FnStartup);
+    let gp_shutdown = load_gp_fn!("GdiplusShutdown", FnShutdown);
+    let gp_from_stream = load_gp_fn!("GdipCreateBitmapFromStream", FnCreateBitmapFromStream);
+    let gp_dispose = load_gp_fn!("GdipDisposeImage", FnDisposeImage);
+    let gp_width = load_gp_fn!("GdipGetImageWidth", FnGetImageDim);
+    let gp_height = load_gp_fn!("GdipGetImageHeight", FnGetImageDim);
+    let gp_lock = load_gp_fn!("GdipBitmapLockBits", FnBitmapLockBits);
+    let gp_unlock = load_gp_fn!("GdipBitmapUnlockBits", FnBitmapUnlockBits);
+
+    // Copy encoded JPEG bytes into an HGLOBAL-backed COM IStream owned by the stream.
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, image_bytes.len()) }.ok()?;
+    let locked = unsafe { GlobalLock(hmem) };
+    if locked.is_null() {
+        let _ = unsafe { GlobalFree(Some(hmem)) };
+        return None;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(image_bytes.as_ptr(), locked.cast::<u8>(), image_bytes.len());
+        let _ = GlobalUnlock(hmem);
+    }
+    let stream = match unsafe { CreateStreamOnHGlobal(hmem, true) } {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return None;
+        }
+    };
+
+    let mut token: usize = 0;
+    let startup_input = GdiplusStartupInput {
+        gdiplus_version: 1,
+        debug_event_callback: 0,
+        suppress_background_thread: 0,
+        suppress_external_codecs: 0,
+    };
+    if unsafe { gp_startup(&mut token, &startup_input, ptr::null_mut()) } != 0 || token == 0 {
+        return None;
+    }
+
+    struct GdiplusGuard {
+        token: usize,
+        shutdown: FnShutdown,
+    }
+    impl Drop for GdiplusGuard {
+        fn drop(&mut self) {
+            unsafe { (self.shutdown)(self.token) };
+        }
+    }
+    let _gp_guard = GdiplusGuard {
+        token,
+        shutdown: gp_shutdown,
+    };
+
+    let mut gp_bitmap: *mut c_void = ptr::null_mut();
+    if unsafe { gp_from_stream(stream.as_raw(), &mut gp_bitmap) } != 0 || gp_bitmap.is_null() {
+        return None;
+    }
+
+    struct GpBitmapGuard {
+        bmp: *mut c_void,
+        dispose: FnDisposeImage,
+    }
+    impl Drop for GpBitmapGuard {
+        fn drop(&mut self) {
+            if !self.bmp.is_null() {
+                let _ = unsafe { (self.dispose)(self.bmp) };
+            }
+        }
+    }
+    let _bmp_guard = GpBitmapGuard {
+        bmp: gp_bitmap,
+        dispose: gp_dispose,
+    };
+
+    let mut src_w: u32 = 0;
+    let mut src_h: u32 = 0;
+    if unsafe { gp_width(gp_bitmap, &mut src_w) } != 0
+        || unsafe { gp_height(gp_bitmap, &mut src_h) } != 0
+        || src_w == 0
+        || src_h == 0
+    {
+        return None;
+    }
+
+    let rect = GpRect {
+        x: 0,
+        y: 0,
+        width: i32::try_from(src_w).ok()?,
+        height: i32::try_from(src_h).ok()?,
+    };
+    let mut data = GpBitmapData {
+        width: 0,
+        height: 0,
+        stride: 0,
+        pixel_format: 0,
+        scan0: ptr::null_mut(),
+        reserved: 0,
+    };
+    if unsafe {
+        gp_lock(
+            gp_bitmap,
+            &rect,
+            IMAGE_LOCK_MODE_READ,
+            PIXEL_FORMAT_32BPP_PARGB,
+            &mut data,
+        )
+    } != 0
+        || data.scan0.is_null()
+        || data.stride == 0
+    {
+        return None;
+    }
+
+    // Center-crop square region and area-average downsample to `target_dim × target_dim` with
+    // smooth anti-aliased circular masking.
+    let crop_side = src_w.min(src_h) as usize;
+    let crop_x0 = (src_w as usize - crop_side) / 2;
+    let crop_y0 = (src_h as usize - crop_side) / 2;
+    let dst_dim = target_dim as usize;
+    let mut out = vec![0u8; dst_dim * dst_dim * 4];
+    let center = (dst_dim as f32) * 0.5;
+    let radius = center - 0.75;
+    let stride = data.stride as isize;
+    let src_h_isize = src_h as isize;
+
+    for dy in 0..dst_dim {
+        let sy0 = crop_y0 + (dy * crop_side) / dst_dim;
+        let sy1 = (crop_y0 + ((dy + 1) * crop_side) / dst_dim).max(sy0 + 1);
+        let py = (dy as f32) + 0.5 - center;
+
+        for dx in 0..dst_dim {
+            let px = (dx as f32) + 0.5 - center;
+            let dist = (px * px + py * py).sqrt();
+            let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let sx0 = crop_x0 + (dx * crop_side) / dst_dim;
+            let sx1 = (crop_x0 + ((dx + 1) * crop_side) / dst_dim).max(sx0 + 1);
+            let mut sum_b = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_r = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+
+            for sy in sy0..sy1.min(src_h as usize) {
+                let row_ptr = if stride >= 0 {
+                    unsafe { data.scan0.offset((sy as isize) * stride) }
+                } else {
+                    unsafe {
+                        data.scan0
+                            .offset((src_h_isize - 1 - sy as isize) * (-stride))
+                    }
+                };
+                for sx in sx0..sx1.min(src_w as usize) {
+                    let px_ptr = unsafe { row_ptr.add(sx * 4) };
+                    sum_b += u64::from(unsafe { *px_ptr });
+                    sum_g += u64::from(unsafe { *px_ptr.add(1) });
+                    sum_r += u64::from(unsafe { *px_ptr.add(2) });
+                    sum_a += u64::from(unsafe { *px_ptr.add(3) });
+                    count += 1;
+                }
+            }
+
+            if count > 0 {
+                let scale = cov / (count as f32);
+                let idx = (dy * dst_dim + dx) * 4;
+                // Output is premultiplied BGRA scaled by circular edge coverage.
+                out[idx] = (sum_b as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (sum_g as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (sum_r as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = (sum_a as f32 * scale).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    let _ = unsafe { gp_unlock(gp_bitmap, &mut data) };
+    Some((target_dim, target_dim, out))
 }
 
 /// Decodes the highest-resolution uncompressed 32bpp BGRA DIB image (`<= 64x64`, preferring
@@ -231,6 +503,7 @@ pub struct BrushCache {
     linear_gradients: HashMap<(u64, u32, u32, u32), ID2D1LinearGradientBrush>,
     horizontal_gradients: HashMap<(u64, u32, u32), ID2D1LinearGradientBrush>,
     app_logo_bitmap: Option<(u64, ID2D1Bitmap1)>,
+    author_avatar_bitmap: Option<(u64, ID2D1Bitmap1)>,
     round_stroke_style: Option<(usize, ID2D1StrokeStyle)>,
     cache_hits: u64,
 }
@@ -267,6 +540,7 @@ impl BrushCache {
         self.linear_gradients.clear();
         self.horizontal_gradients.clear();
         self.app_logo_bitmap = None;
+        self.author_avatar_bitmap = None;
         self.last_dc_raw = 0;
     }
 
@@ -276,6 +550,7 @@ impl BrushCache {
             self.linear_gradients.clear();
             self.horizontal_gradients.clear();
             self.app_logo_bitmap = None;
+            self.author_avatar_bitmap = None;
             self.current_epoch = epoch;
         }
         self.last_dc_raw = dc_raw;
@@ -288,6 +563,7 @@ impl BrushCache {
             self.linear_gradients.clear();
             self.horizontal_gradients.clear();
             self.app_logo_bitmap = None;
+            self.author_avatar_bitmap = None;
             self.current_epoch = self.current_epoch.wrapping_add(1);
         }
         self.last_dc_raw = dc_raw;
@@ -370,6 +646,43 @@ impl BrushCache {
             .map_err(|e| MhsError::Internal(format!("CreateBitmap(app logo) failed: {e}")))?;
         self.app_logo_bitmap = Some((epoch, bmp));
         Ok(&self.app_logo_bitmap.as_ref().expect("inserted logo").1)
+    }
+
+    /// Returns a cached premultiplied circular `ID2D1Bitmap1` decoded from `assets/author_shihab.jpg`.
+    pub fn get_or_create_author_avatar_on_context(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+    ) -> MhsResult<Option<&ID2D1Bitmap1>> {
+        self.sync_context(dc);
+        let epoch = self.current_epoch;
+        if let Some((bmp_epoch, _)) = self.author_avatar_bitmap
+            && bmp_epoch == epoch
+        {
+            return Ok(self.author_avatar_bitmap.as_ref().map(|(_, b)| b));
+        }
+
+        let Some((w, h, bgra_pm)) = decoded_author_avatar_bgra() else {
+            return Ok(None);
+        };
+        let size = D2D_SIZE_U {
+            width: *w,
+            height: *h,
+        };
+        let pitch = w * 4;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: DEFAULT_DPI,
+            dpiY: DEFAULT_DPI,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let bmp = unsafe { dc.CreateBitmap(size, Some(bgra_pm.as_ptr().cast()), pitch, &props) }
+            .map_err(|e| MhsError::Internal(format!("CreateBitmap(author avatar) failed: {e}")))?;
+        self.author_avatar_bitmap = Some((epoch, bmp));
+        Ok(self.author_avatar_bitmap.as_ref().map(|(_, b)| b))
     }
 
     /// Returns a cached 3-stop vertical [`ID2D1LinearGradientBrush`] (`0.0`, `0.52`, `1.0`)
@@ -461,6 +774,7 @@ impl BrushCache {
             self.linear_gradients.clear();
             self.horizontal_gradients.clear();
             self.app_logo_bitmap = None;
+            self.author_avatar_bitmap = None;
             self.current_epoch = if dc_changed && self.current_epoch == device_epoch {
                 device_epoch.wrapping_add(1)
             } else {

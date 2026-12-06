@@ -379,6 +379,9 @@ pub enum DrawCommand {
     DrawAppLogo {
         rect: RectF,
     },
+    DrawAuthorAvatar {
+        rect: RectF,
+    },
     DrawText {
         rect: RectF,
         text: TextRange,
@@ -686,6 +689,14 @@ impl DrawList {
             return;
         }
         self.commands.push(DrawCommand::DrawAppLogo { rect });
+    }
+
+    #[inline]
+    pub fn draw_author_avatar(&mut self, rect: RectF) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::DrawAuthorAvatar { rect });
     }
 
     /// Parses WinForms-style `&Mnemonic` markers (`&Tasks` -> `"Tasks"`, `underline_char: Some(0)`,
@@ -1070,6 +1081,36 @@ pub fn render_draw_list(
                         None,
                         None,
                     );
+                }
+            }
+            DrawCommand::DrawAuthorAvatar { rect } => {
+                if let Some(bmp1) = brushes.get_or_create_author_avatar_on_context(dc)? {
+                    let base_bmp: &ID2D1Bitmap = bmp1;
+                    let dst = rect.to_d2d();
+                    unsafe {
+                        dc.DrawBitmap(
+                            base_bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    let cx = rect.x + rect.width * 0.5;
+                    let cy = rect.y + rect.height * 0.5;
+                    let ellipse = D2D1_ELLIPSE {
+                        point: to_d2d_vec2(cx, cy),
+                        radiusX: rect.width * 0.5,
+                        radiusY: rect.height * 0.5,
+                    };
+                    let fill_brush: &ID2D1Brush = brushes
+                        .get_or_create_on_context(dc, palette.color(ColorToken::AccentPrimary))?
+                        .into();
+                    unsafe {
+                        dc.FillEllipse(&ellipse, fill_brush);
+                    }
                 }
             }
             DrawCommand::DrawText {

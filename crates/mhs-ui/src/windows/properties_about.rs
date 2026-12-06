@@ -23,6 +23,27 @@ pub const COMPLETION_SINGLE_WIDTH_DIP: f32 = 590.0;
 pub const COMPLETION_SINGLE_HEIGHT_DIP: f32 = 285.0;
 pub const COMPLETION_BATCH_WIDTH_DIP: f32 = 490.0;
 pub const COMPLETION_BATCH_HEIGHT_DIP: f32 = 260.0;
+pub const ABOUT_DIALOG_WIDTH_DIP: f32 = 660.0;
+pub const ABOUT_DIALOG_HEIGHT_DIP: f32 = 556.0;
+
+pub const DEVELOPER_NAME: &str = "Mehedi Hasan Shihab";
+pub const DEVELOPER_ROLE_TITLE: &str =
+    "Sr. Software Engineer  \u{2022}  Full-Stack Developer  \u{2022}  BERI";
+pub const DEVELOPER_EDUCATION_BADGE: &str =
+    "M.Sc. & B.Sc. in CSE (AIUB)  \u{2022}  5\u{00D7} Google Certified";
+pub const DEVELOPER_LOCATION: &str = "Dhaka, Bangladesh";
+pub const DEVELOPER_EXPERIENCE_SUMMARY: &str =
+    "Sr. Software Engineer @ BERI  \u{2022}  Web Developer (Remote) @ MAC Technology Australia";
+pub const DEVELOPER_PORTFOLIO_URL: &str = "https://sshihabb007.github.io/";
+pub const DEVELOPER_GITHUB_URL: &str = "https://github.com/sshihabb007";
+pub const DEVELOPER_LINKEDIN_URL: &str = "https://www.linkedin.com/in/mehedi-hasan-shihab";
+pub const DEVELOPER_FACEBOOK_URL: &str = "https://www.facebook.com/sshihabb007/";
+pub const DEVELOPER_EMAIL: &str = "sshihabb007@gmail.com";
+pub const DEVELOPER_EMAIL_MAILTO: &str =
+    "mailto:sshihabb007@gmail.com?subject=MHS%20Download%20Manager";
+pub const DEVELOPER_ACCREDIBLE_URL: &str =
+    "https://edu.google.accredible.com/profile/mehedihasanshihab922213/wallet";
+pub const PROJECT_REPO_URL: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER";
 
 use super::{
     DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
@@ -299,6 +320,18 @@ impl PropertiesDialog {
 pub struct AboutDialog {
     pub version: String,
     pub author: String,
+    pub role_title: String,
+    pub education_badge: String,
+    pub location: String,
+    pub experience_summary: String,
+    pub portfolio_url: String,
+    pub github_url: String,
+    pub linkedin_url: String,
+    pub facebook_url: String,
+    pub email: String,
+    pub email_mailto: String,
+    pub repo_url: String,
+    pub accredible_url: String,
     pub license: String,
     pub theme_name: String,
     pub adapter_mode: String,
@@ -308,9 +341,31 @@ pub struct AboutDialog {
 
 impl AboutDialog {
     pub fn new(cfg: &AppConfig, is_warp: bool, total_items: usize) -> Self {
+        let slug = if cfg.update_repo_slug.trim().is_empty() {
+            "sshihabb007/MHS-DOWNLOAD-MANAGER"
+        } else {
+            cfg.update_repo_slug.trim()
+        };
+        let repo_url = if slug.eq_ignore_ascii_case("sshihabb007/MHS-DOWNLOAD-MANAGER") {
+            PROJECT_REPO_URL.to_string()
+        } else {
+            format!("https://github.com/{slug}")
+        };
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            author: "Mehedi Hasan Shihab".to_string(),
+            author: DEVELOPER_NAME.to_string(),
+            role_title: DEVELOPER_ROLE_TITLE.to_string(),
+            education_badge: DEVELOPER_EDUCATION_BADGE.to_string(),
+            location: DEVELOPER_LOCATION.to_string(),
+            experience_summary: DEVELOPER_EXPERIENCE_SUMMARY.to_string(),
+            portfolio_url: DEVELOPER_PORTFOLIO_URL.to_string(),
+            github_url: DEVELOPER_GITHUB_URL.to_string(),
+            linkedin_url: DEVELOPER_LINKEDIN_URL.to_string(),
+            facebook_url: DEVELOPER_FACEBOOK_URL.to_string(),
+            email: DEVELOPER_EMAIL.to_string(),
+            email_mailto: DEVELOPER_EMAIL_MAILTO.to_string(),
+            repo_url,
+            accredible_url: DEVELOPER_ACCREDIBLE_URL.to_string(),
             license: "MIT Open-Source License".to_string(),
             theme_name: cfg.theme_name.clone(),
             adapter_mode: if is_warp {
@@ -320,6 +375,20 @@ impl AboutDialog {
             },
             bridge_port: cfg.local_bridge_port,
             total_items,
+        }
+    }
+
+    /// Maps an About dialog button or inline link action ID to its validated external URI.
+    pub fn external_url_for_action(&self, action_id: &str) -> Option<&str> {
+        match action_id {
+            "about_portfolio" => Some(self.portfolio_url.as_str()),
+            "about_github" => Some(self.github_url.as_str()),
+            "about_linkedin" => Some(self.linkedin_url.as_str()),
+            "about_facebook" => Some(self.facebook_url.as_str()),
+            "about_email" => Some(self.email_mailto.as_str()),
+            "about_repo" => Some(self.repo_url.as_str()),
+            "about_accredible" => Some(self.accredible_url.as_str()),
+            _ => None,
         }
     }
 
@@ -340,47 +409,268 @@ impl AboutDialog {
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
-            "About — MHS Download Manager",
-            vec![Button::new(
-                "about_close",
-                "Close",
-                ButtonVariant::Secondary,
-            )],
-        );
+            format!(
+                "About \u{2014} MHS Download Manager {} ({})",
+                self.version, self.author
+            ),
+            vec![
+                Button::new("about_portfolio", "Visit Portfolio", ButtonVariant::Primary)
+                    .with_width(132.0),
+                Button::new("about_github", "GitHub", ButtonVariant::Secondary).with_width(92.0),
+                Button::new("about_linkedin", "LinkedIn", ButtonVariant::Secondary)
+                    .with_width(96.0),
+                Button::new("about_email", "Email Me", ButtonVariant::Secondary).with_width(98.0),
+                Button::new("about_close", "Close", ButtonVariant::Secondary).with_width(92.0),
+            ],
+        )
+        .with_preferred_size(ABOUT_DIALOG_WIDTH_DIP, ABOUT_DIALOG_HEIGHT_DIP);
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
-        let x = content.x + 18.0;
-        let w = content.width - 36.0;
-        let mut y = content.y + 16.0;
+
+        // 1. Hero Banner (circular developer portrait + name + role + credentials/build)
+        let hero_h = 184.0f32.min((content.height * 0.40).max(140.0));
+        let hero_rect = RectF::new(content.x, content.y, content.width, hero_h);
+        draw_list.fill_rect(hero_rect, ColorToken::BackgroundSidebar);
+        draw_list.draw_line(
+            PointF::new(hero_rect.x, hero_rect.bottom()),
+            PointF::new(hero_rect.right(), hero_rect.bottom()),
+            1.0,
+            ColorToken::Border,
+        );
+
+        let avatar_size = 94.0f32.min((hero_h - 84.0).max(60.0));
+        let avatar_x = hero_rect.x + (hero_rect.width - avatar_size) * 0.5;
+        let avatar_y = hero_rect.y + 12.0;
+        let avatar_rect = RectF::new(avatar_x, avatar_y, avatar_size, avatar_size);
+        let ring_rect = RectF::new(
+            avatar_x - 2.0,
+            avatar_y - 2.0,
+            avatar_size + 4.0,
+            avatar_size + 4.0,
+        );
+        draw_list.draw_author_avatar(avatar_rect);
+        draw_list.stroke_rounded_rect(
+            ring_rect,
+            (avatar_size + 4.0) * 0.5,
+            2.0,
+            ColorToken::AccentPrimary,
+        );
+        super::record_action_hit(&mut hits, avatar_rect, "about_portfolio");
+
+        let hero_text_x = hero_rect.x + 18.0;
+        let hero_text_w = (hero_rect.width - 36.0).max(160.0);
+        let name_y = avatar_rect.bottom() + 6.0;
+        draw_list.draw_text(
+            RectF::new(hero_text_x, name_y, hero_text_w, 24.0),
+            &self.author,
+            TextDrawStyle::default()
+                .with_size(17.5)
+                .with_weight(700)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::TextPrimary,
+        );
+        draw_list.draw_text(
+            RectF::new(hero_text_x, name_y + 25.0, hero_text_w, 20.0),
+            &self.role_title,
+            TextDrawStyle::default()
+                .with_size(12.2)
+                .with_weight(600)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::AccentPrimary,
+        );
+        let cred_rect = RectF::new(hero_text_x, name_y + 46.0, hero_text_w, 18.0);
+        draw_list.draw_text(
+            cred_rect,
+            &format!(
+                "{}  \u{2022}  mdm.exe v{} (Rust x64)",
+                self.education_badge, self.version
+            ),
+            TextDrawStyle::default()
+                .with_size(11.0)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::TextSecondary,
+        );
+        super::record_action_hit(&mut hits, cred_rect, "about_accredible");
+
+        // 2. Developer Profile & Official Links Card
+        let card_x = content.x + 16.0;
+        let card_y = hero_rect.bottom() + 10.0;
+        let card_w = (content.width - 32.0).max(240.0);
+        let card_h = (content.bottom() - card_y - 10.0).max(200.0);
+        let card_rect = RectF::new(card_x, card_y, card_w, card_h);
+        draw_list.fill_rounded_rect(card_rect, 10.0, ColorToken::BackgroundCard);
+        draw_list.stroke_rounded_rect(card_rect, 10.0, 1.0, ColorToken::Border);
+
+        let ix = card_rect.x + 16.0;
+        let iw = (card_rect.width - 32.0).max(180.0);
+        let label_w = 96.0;
+        let val_x = ix + label_w + 6.0;
+        let val_w = (iw - label_w - 6.0).max(120.0);
 
         draw_list.draw_text(
-            RectF::new(x, y, w, 26.0),
-            &format!("MHS Download Manager v{}", self.version),
+            RectF::new(ix, card_rect.y + 10.0, iw, 18.0),
+            "DEVELOPER PROFILE & OFFICIAL LINKS",
             TextDrawStyle::default()
-                .with_size(16.0)
+                .with_size(10.8)
                 .with_weight(700)
                 .with_alignment(TextAlignment::Leading),
             ColorToken::AccentPrimary,
         );
-        y += 34.0;
-        draw_kv_row(draw_list, x, y, w, "Developer:", &self.author);
-        y += 24.0;
-        draw_kv_row(draw_list, x, y, w, "License:", &self.license);
-        y += 24.0;
-        draw_kv_row(draw_list, x, y, w, "Render Backend:", &self.adapter_mode);
-        y += 24.0;
-        draw_kv_row(draw_list, x, y, w, "Active Theme:", &self.theme_name);
-        y += 24.0;
-        draw_kv_row(
+
+        let mut y = card_rect.y + 32.0;
+        let step = 22.0;
+
+        let draw_about_row = |dl: &mut DrawList,
+                              hits_opt: &mut Option<&mut Vec<DialogHit>>,
+                              row_y: f32,
+                              label: &str,
+                              value: &str,
+                              action_id: Option<&str>,
+                              bold_value: bool| {
+            dl.draw_text(
+                RectF::new(ix, row_y, label_w, 20.0),
+                label,
+                TextDrawStyle::default()
+                    .with_size(11.8)
+                    .with_weight(600)
+                    .with_alignment(TextAlignment::Leading),
+                ColorToken::TextSecondary,
+            );
+            let val_rect = RectF::new(val_x, row_y, val_w, 20.0);
+            let is_link = action_id.is_some();
+            dl.draw_text(
+                val_rect,
+                value,
+                TextDrawStyle::default()
+                    .with_size(11.8)
+                    .with_weight(if is_link || bold_value { 600 } else { 400 })
+                    .with_alignment(TextAlignment::Leading),
+                if is_link {
+                    ColorToken::AccentPrimary
+                } else {
+                    ColorToken::TextPrimary
+                },
+            );
+            if let Some(aid) = action_id {
+                super::record_action_hit(hits_opt, val_rect, aid);
+            }
+        };
+
+        let dev_line = format!(
+            "{}  (Software & Systems Engineer \u{00B7} {})",
+            self.author, self.location
+        );
+        draw_about_row(draw_list, &mut hits, y, "Developer:", &dev_line, None, true);
+        y += step;
+
+        draw_about_row(
             draw_list,
-            x,
+            &mut hits,
             y,
-            w,
-            "Bridge / Queue:",
+            "Experience:",
+            &self.experience_summary,
+            None,
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "Portfolio:",
+            &self.portfolio_url,
+            Some("about_portfolio"),
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "GitHub:",
+            &self.github_url,
+            Some("about_github"),
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "LinkedIn:",
+            &self.linkedin_url,
+            Some("about_linkedin"),
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "Facebook:",
+            &self.facebook_url,
+            Some("about_facebook"),
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "Email Me:",
+            &self.email,
+            Some("about_email"),
+            false,
+        );
+        y += step;
+
+        draw_about_row(
+            draw_list,
+            &mut hits,
+            y,
+            "Repository:",
+            &self.repo_url,
+            Some("about_repo"),
+            false,
+        );
+        y += step + 4.0;
+
+        draw_list.draw_line(
+            PointF::new(ix, y),
+            PointF::new(ix + iw, y),
+            1.0,
+            ColorToken::Border,
+        );
+        y += 6.0;
+
+        draw_list.draw_text(
+            RectF::new(ix, y, iw, 18.0),
             &format!(
-                "127.0.0.1:{} | {} items",
-                self.bridge_port, self.total_items
+                "Runtime: {}  \u{2022}  Theme: {}  \u{2022}  Bridge: 127.0.0.1:{} ({} items)",
+                self.adapter_mode, self.theme_name, self.bridge_port, self.total_items
             ),
+            TextDrawStyle::default()
+                .with_size(10.6)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextSecondary,
+        );
+        y += 19.0;
+
+        draw_list.draw_text(
+            RectF::new(ix, y, iw, 18.0),
+            &format!(
+                "Copyright \u{00A9} 2026 {} (sshihabb007)  \u{2022}  {}",
+                self.author, self.license
+            ),
+            TextDrawStyle::default()
+                .with_size(10.6)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextSecondary,
         );
         Ok(())
     }
@@ -1124,6 +1414,14 @@ impl RegistrationDialog {
             draw_list,
             content.x + 14.0,
             content.y + 74.0,
+            content.width - 28.0,
+            "Developer:",
+            &format!("{DEVELOPER_NAME} ({DEVELOPER_PORTFOLIO_URL})"),
+        );
+        draw_kv_row(
+            draw_list,
+            content.x + 14.0,
+            content.y + 102.0,
             content.width - 28.0,
             "Repository:",
             &self.repo_url,

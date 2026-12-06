@@ -590,7 +590,9 @@ impl MainWindowController {
             }
             self.pending_commands.extend(out.commands);
         }
-        if let Some(req) = out.open_with_request {
+        if let Some(url) = out.open_url_request {
+            self.pending_shell_action = Some(ShellActionRequest::OpenExternalUrl(url));
+        } else if let Some(req) = out.open_with_request {
             self.pending_shell_action = Some(ShellActionRequest::OpenWith(req));
         } else if let Some(req) = out.open_file_request.or(out.open_folder_request) {
             self.last_shell_open_request = Some(req.clone());
@@ -674,6 +676,7 @@ impl MainWindowController {
         self.update_available = snapshot.update_status.update_available;
         self.latest_version = snapshot.update_status.latest_version.clone();
         self.total_count = snapshot.total_count;
+        self.router.set_about_total_items(snapshot.total_count);
         self.speed_limit_enabled = snapshot.speed_limit_enabled;
         self.speed_limit_kbps = snapshot.speed_limit_kbps;
 
@@ -4451,6 +4454,9 @@ impl MainWindow {
         rollback.armed = false;
         let live_hwnd = Arc::new(Mutex::new(hwnd.0 as isize));
 
+        controller
+            .router
+            .set_about_runtime_info(device.is_warp(), 0);
         let inner = Rc::new(RefCell::new(MainWindowInner {
             hwnd,
             live_hwnd,

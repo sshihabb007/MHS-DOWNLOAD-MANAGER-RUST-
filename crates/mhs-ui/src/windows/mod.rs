@@ -136,6 +136,7 @@ pub(crate) enum ActiveDialog {
 struct ActiveActionOutcome {
     browse_folder_target: Option<&'static str>,
     resized_client: Option<(f32, f32)>,
+    open_url_request: Option<String>,
 }
 
 /// Centralized modal dialog router owning the currently visible dialog state and rendering pass.
@@ -152,6 +153,8 @@ pub struct UiRouter {
     base_dir: Option<PathBuf>,
     latest_update_status: UpdateStatusView,
     pending_commands: Vec<EngineCommand>,
+    about_is_warp: bool,
+    about_total_items: usize,
     pub(crate) standalone_mode: bool,
 }
 
@@ -177,6 +180,8 @@ impl UiRouter {
             base_dir: None,
             latest_update_status: UpdateStatusView::default(),
             pending_commands: Vec::new(),
+            about_is_warp: false,
+            about_total_items: 0,
             standalone_mode: false,
         }
     }
@@ -213,6 +218,8 @@ impl UiRouter {
             base_dir,
             latest_update_status: UpdateStatusView::default(),
             pending_commands: Vec::new(),
+            about_is_warp: false,
+            about_total_items: 0,
             standalone_mode: true,
         };
         router.after_dialog_opened();
@@ -301,10 +308,20 @@ impl UiRouter {
         self.last_bounds
     }
 
+    pub fn set_about_runtime_info(&mut self, is_warp: bool, total_items: usize) {
+        self.about_is_warp = is_warp;
+        self.about_total_items = total_items;
+    }
+
+    pub fn set_about_total_items(&mut self, total_items: usize) {
+        self.about_total_items = total_items;
+    }
+
     #[inline]
     pub fn preferred_size(&self) -> Option<(f32, f32)> {
         match self.active.as_ref()? {
             ActiveDialog::Options(_) => Some((OPTIONS_DIALOG_WIDTH_DIP, OPTIONS_DIALOG_HEIGHT_DIP)),
+            ActiveDialog::About(_) => Some((ABOUT_DIALOG_WIDTH_DIP, ABOUT_DIALOG_HEIGHT_DIP)),
             _ => None,
         }
     }
@@ -432,7 +449,11 @@ impl UiRouter {
                 let row = selected_row.unwrap_or(&fallback);
                 ActiveDialog::Properties(Box::new(PropertiesDialog::new(row, cfg)))
             }
-            DialogId::About => ActiveDialog::About(Box::new(AboutDialog::new(cfg, false, 0))),
+            DialogId::About => ActiveDialog::About(Box::new(AboutDialog::new(
+                cfg,
+                self.about_is_warp,
+                self.about_total_items,
+            ))),
             DialogId::QuickAdd => ActiveDialog::QuickAdd(Box::default()),
             DialogId::SpeedLimiter => {
                 ActiveDialog::SpeedLimiter(Box::new(SpeedLimiterDialog::new(
@@ -893,6 +914,7 @@ impl UiRouter {
                     let act_out = active.handle_action(&action_id, cfg);
                     outcome.browse_folder_target = act_out.browse_folder_target;
                     outcome.resized_client = act_out.resized_client;
+                    outcome.open_url_request = act_out.open_url_request;
                 }
                 let is_sub = matches!(
                     self.active,
@@ -1105,6 +1127,7 @@ impl UiRouter {
                         let act_out = active.handle_action(fid, cfg);
                         out.browse_folder_target = act_out.browse_folder_target;
                         out.resized_client = act_out.resized_client;
+                        out.open_url_request = act_out.open_url_request;
                     }
                     self.refresh_hits();
                     return out;
@@ -1567,7 +1590,11 @@ impl UiRouter {
                     close_now = true;
                 }
             }
-            ActiveDialog::About(_) => {}
+            ActiveDialog::About(d) => {
+                if let Some(url) = d.external_url_for_action(btn_id) {
+                    outcome.open_url_request = Some(url.to_string());
+                }
+            }
             ActiveDialog::AutoUpdater(d) => match btn_id {
                 "upd_skip" => {
                     let mut updated = cfg.clone();
@@ -2403,6 +2430,11 @@ impl ActiveDialog {
                     d.cycle_snooze();
                 }
             }
+            ActiveDialog::About(d) => {
+                if let Some(url) = d.external_url_for_action(action_id) {
+                    out.open_url_request = Some(url.to_string());
+                }
+            }
             ActiveDialog::Options(d) => {
                 if d.active_sub_modal == Some(OptionsSubModalKind::ProxyBypass)
                     && action_id == "prx_add_host"
@@ -3022,6 +3054,7 @@ pub struct ModalInteractionOutcome {
     pub open_file_request: Option<PathBuf>,
     pub open_with_request: Option<PathBuf>,
     pub open_folder_request: Option<PathBuf>,
+    pub open_url_request: Option<String>,
     pub browse_folder_target: Option<&'static str>,
     pub resized_client: Option<(f32, f32)>,
 }

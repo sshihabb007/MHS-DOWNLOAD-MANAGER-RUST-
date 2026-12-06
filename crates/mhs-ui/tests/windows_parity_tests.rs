@@ -583,11 +583,110 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
     props.build_draw_list(bounds, &palette, &mut dl).unwrap();
     assert!(!dl.commands().is_empty());
 
-    // 4. AboutDialog
+    // 4. AboutDialog (developer profile from https://sshihabb007.github.io/ + circular avatar + clickable links)
     let about = AboutDialog::new(&cfg, false, 12);
     dl.clear();
     about.build_draw_list(bounds, &palette, &mut dl).unwrap();
     assert!(dl.contains_text("Mehedi Hasan Shihab"));
+    assert!(dl.contains_text("Sr. Software Engineer"));
+    assert!(dl.contains_text("BERI"));
+    assert!(dl.contains_text("AIUB"));
+    assert!(dl.contains_text("https://sshihabb007.github.io/"));
+    assert!(dl.contains_text("https://github.com/sshihabb007"));
+    assert!(dl.contains_text("https://www.linkedin.com/in/mehedi-hasan-shihab"));
+    assert!(dl.contains_text("https://www.facebook.com/sshihabb007/"));
+    assert!(dl.contains_text("sshihabb007@gmail.com"));
+    assert!(
+        dl.commands()
+            .iter()
+            .any(|c| matches!(c, mhs_ui::DrawCommand::DrawAuthorAvatar { .. })),
+        "AboutDialog must render circular developer avatar"
+    );
+    for (act, expected) in [
+        ("about_portfolio", "https://sshihabb007.github.io/"),
+        ("about_github", "https://github.com/sshihabb007"),
+        (
+            "about_linkedin",
+            "https://www.linkedin.com/in/mehedi-hasan-shihab",
+        ),
+        ("about_facebook", "https://www.facebook.com/sshihabb007/"),
+        (
+            "about_email",
+            "mailto:sshihabb007@gmail.com?subject=MHS%20Download%20Manager",
+        ),
+        (
+            "about_repo",
+            "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER",
+        ),
+    ] {
+        let got = about
+            .external_url_for_action(act)
+            .expect("known about link");
+        assert_eq!(got, expected);
+        assert!(
+            mhs_core::ssrf::validate_external_uri(got, false).is_ok(),
+            "about link must pass external URI validation: {got}"
+        );
+    }
+
+    // Verify embedded author_shihab.jpg decodes to a circular premultiplied BGRA avatar
+    // (serialize GDI+ init/shutdown against process-wide GetGuiResources soak measurements)
+    let (aw, ah, abgra) = {
+        let _gdi_guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        mhs_ui::decoded_author_avatar_bgra()
+            .expect("embedded assets/author_shihab.jpg must decode cleanly via GDI+")
+    };
+    assert_eq!((*aw, *ah), (192, 192));
+    assert_eq!(abgra.len(), (192 * 192 * 4) as usize);
+    assert_eq!(
+        abgra[3], 0,
+        "top-left corner outside circle must be transparent"
+    );
+    let center_idx = ((96 * 192 + 96) * 4) as usize;
+    assert_eq!(
+        abgra[center_idx + 3],
+        255,
+        "center pixel inside circle must be opaque"
+    );
+
+    // Verify UiRouter sizes AboutDialog cleanly and routes Portfolio link click to open_url_request
+    let mut about_router = UiRouter::new();
+    about_router.set_about_runtime_info(false, 7);
+    about_router.open(DialogId::About, &cfg, None);
+    let (aw_dip, ah_dip) = about_router
+        .preferred_size()
+        .expect("AboutDialog must expose preferred size");
+    assert_eq!(
+        (aw_dip, ah_dip),
+        (
+            mhs_ui::windows::ABOUT_DIALOG_WIDTH_DIP,
+            mhs_ui::windows::ABOUT_DIALOG_HEIGHT_DIP
+        )
+    );
+    let about_bounds = mhs_ui::RectF::new(0.0, 0.0, aw_dip, ah_dip);
+    dl.clear();
+    about_router
+        .build_draw_list(about_bounds, &palette, &mut dl)
+        .unwrap();
+    // Click on the Visit Portfolio footer button (leftmost button in the 5-button FlexEnd row)
+    let mut dummy_clip = MemoryClipboard::default();
+    let click_out = about_router.handle_left_click(160.0, ah_dip - 22.0, &cfg, &mut dummy_clip);
+    assert_eq!(
+        click_out.open_url_request.as_deref(),
+        Some("https://sshihabb007.github.io/")
+    );
+    assert!(
+        !click_out.closed,
+        "opening portfolio link must keep About dialog open"
+    );
+
+    // Click inline Facebook link inside Developer card (header 36 + hero 184 + gap 10 + row6 142 + 10 = y 382)
+    let fb_out = about_router.handle_left_click(260.0, 382.0, &cfg, &mut dummy_clip);
+    assert_eq!(
+        fb_out.open_url_request.as_deref(),
+        Some("https://www.facebook.com/sshihabb007/")
+    );
+    assert!(!fb_out.closed);
 
     // 5. QuickAddDialog
     let mut quick = QuickAddDialog::new();

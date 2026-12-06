@@ -16,7 +16,7 @@ pub use chrome_window::{
 };
 pub use d2d_device::{
     BrushCache, D2dDeviceManager, DEFAULT_DPI, HwndRenderTarget, color_from_rgba_u32,
-    color_to_rgba_u32,
+    color_to_rgba_u32, decoded_author_avatar_bgra,
 };
 pub use font_cache::{
     FONT_FAMILY_SEGOE_UI, FONT_FAMILY_SEGOE_UI_VARIABLE, FontCache, TextAlignment, TextMetrics,

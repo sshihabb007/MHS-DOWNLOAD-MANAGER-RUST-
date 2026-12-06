@@ -131,6 +131,10 @@ impl StandalonePopupInner {
         if !out.commands.is_empty() {
             self.pending_commands.extend(out.commands);
         }
+        if let Some(url) = out.open_url_request {
+            self.pending_shell_actions
+                .push(ShellActionRequest::OpenExternalUrl(url));
+        }
         if let Some(p) = out.open_file_request {
             self.pending_shell_actions
                 .push(ShellActionRequest::OpenPath(p));
