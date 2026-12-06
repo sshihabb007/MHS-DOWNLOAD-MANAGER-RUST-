@@ -964,7 +964,10 @@ impl MhsHttpClient {
                     continue;
                 }
                 if (strip_creds || strip_auth_only)
-                    && matches!(lower.as_str(), "authorization" | "referer" | "origin")
+                    && matches!(
+                        lower.as_str(),
+                        "authorization" | "proxy-authorization" | "referer" | "origin"
+                    )
                 {
                     continue;
                 }
@@ -1762,7 +1765,8 @@ pub fn is_same_http_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// Returns `true` when `next_uri` shares `initial_uri`'s origin OR both are HTTPS under `archive.org` / `*.archive.org`.
+/// Returns `true` when `next_uri` shares `initial_uri`'s origin OR both are HTTPS under
+/// a trusted same-site CDN cluster (`archive.org`, `googlevideo.com`, `fbcdn.net`).
 pub fn is_trusted_same_cluster_cookie_redirect(initial_uri: &Url, next_uri: &Url) -> bool {
     if is_same_http_origin(initial_uri, next_uri) {
         return true;
@@ -1782,9 +1786,16 @@ pub fn is_trusted_same_cluster_cookie_redirect(initial_uri: &Url, next_uri: &Url
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let h1_archive = h1 == "archive.org" || h1.ends_with(".archive.org");
-    let h2_archive = h2 == "archive.org" || h2.ends_with(".archive.org");
-    h1_archive && h2_archive
+    const TRUSTED_HTTPS_CLUSTERS: &[&str] = &["archive.org", "googlevideo.com", "fbcdn.net"];
+    TRUSTED_HTTPS_CLUSTERS.iter().any(|&root| {
+        let in_root = |host: &str| {
+            host == root
+                || (host.len() > root.len()
+                    && host.ends_with(root)
+                    && host.as_bytes()[host.len() - root.len() - 1] == b'.')
+        };
+        in_root(&h1) && in_root(&h2)
+    })
 }
 
 fn merge_cookie_headers(existing: &str, resp_headers: &HeaderMap) -> String {

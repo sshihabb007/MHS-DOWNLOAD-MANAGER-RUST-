@@ -2,7 +2,30 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v1.2.4` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+> **Live GitHub Releases:** [All Releases (`v2.0.0` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+
+---
+
+## [v2.0.0] — 2026-12-06
+
+### Rust Native Edition (Zero .NET Runtime)
+- **Complete 14-Crate Native Rust Rewrite (`mdm.exe`, `Uninstall.exe`, `MHS-Download-Manager-Setup-2.0.0-x64.exe`)**:
+  - Replaced the legacy `.NET Framework 4.8` WinForms runtime with a standalone native Windows x64 Rust architecture (`mhs-core`, `mhs-win32`, `mhs-storage`, `mhs-muxer`, `mhs-net`, `mhs-engine`, `mhs-torrent`, `mhs-media`, `mhs-app`, `mhs-servers`, `mhs-ui`, `mhs-desktop`, `mhs-uninstall`, `mhs-setup`) compiled with Edition 2024, `lto = "fat"`, `panic = "abort"`, and native Direct2D 1.1 / DirectWrite / D3D11 (with automatic WARP fallback) + `taffy` virtualized rendering.
+  - Preserved 100% feature parity across the 1–128 dynamic sparse segment engine, BitTorrent P2P (`BEP-3/5/6/7/9/10/11/12/14/15/19/27/53`), parallel HLS/DASH downloader + native MP4/WebM muxer, managed `yt-dlp`/`ffmpeg`/`gallery-dl`/Deno helpers, 5-provider Debrid cloud + Google Drive unlockers, DPAPI secret vault, local bridge (`:45779`), Click'n'Load 2 (`:9666`), LAN Remote Control (`:8463`), 16-tool MCP stdio server, CLI, headless daemon (`--no-default-features`), 10 built-in themes + custom `.toml`, and 25 native dialogs.
+
+### Security, Memory-Safety, Performance & Footprint Hardening
+- **DLL/Binary Hijack & Native FFI Memory-Safety Fixes (`mhs-ui`, `mhs-win32`, `mhs-servers`, `mhs-engine`)**:
+  - Hardened `gdiplus.dll` loading via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` and resolved `<System32>\rundll32.exe` explicitly via `GetSystemDirectoryW` to eliminate Portable Mode search-order hijacking from `Downloads`.
+  - Fixed a negative-stride heap out-of-bounds read in GDI+ `decode_jpeg_circular_avatar_bgra` by validating `BitmapData` dimensions/pixel format/stride invariants, computing signed `sy * stride` row offsets for both top-down and bottom-up bitmaps, and wrapping `GdipBitmapUnlockBits` in an RAII `Drop` guard.
+  - Hardened Win32 WndProc and window teardown re-entrancy (`MainWindow::drop`, `ChromeWindow`, `FloatingDropTarget`) by dropping `RefCell` guards before synchronous Win32/OLE teardown calls (`KillTimer`, `RevokeDragDrop`, `DestroyWindow`) and using non-panicking `try_borrow`/`try_borrow_mut` across WndProc callbacks.
+  - Wired `UiEvent::DownloadCompleted { exit_app_on_complete: true }` cleanly into desktop shutdown and propagated the `incognito` flag end-to-end through `BrowserBatchLinksDialog` (`BatchCaptureRequest`).
+- **UI Rendering & Allocation Optimization (`MainWindowController`, `FontCache`)**:
+  - Added snapshot-generation + filter/sort state guards in `MainWindowController::sync_from_snapshot` to skip redundant filtering and `O(N log N)` sorting on unchanged frames, plus zero-sort in-place row updates during high-frequency progress/speed ticks when sorted on immutable columns.
+  - Eliminated per-draw heap allocations in `FontCache` via borrowed zero-alloc `HashMap` lookups, a reusable bounded `utf16_scratch` buffer, and per-format cached `IDWriteInlineObject` ellipsis trimming signs.
+- **Lightweight Binary Footprint & CI Alignment (`Cargo.toml`, `d2d_device.rs`, `assets/author_shihab.jpg`, `build.yml`)**:
+  - Switched `[profile.release]` to `opt-level = "s"` while preserving `opt-level = 3` overrides for crypto/checksum/compression hot crates (`sha1`, `sha2`, `aes`, `crc32fast`, `miniz_oxide`, `flate2`).
+  - Loaded the app logo bitmap directly from the executable's `.rsrc` `RT_GROUP_ICON #1` / `RT_ICON` resource in release builds (removing the duplicate `193.5 KiB` `mdm.ico` embedding from `.rdata`) and downscaled `assets/author_shihab.jpg` from `2000×2000` (`158.6 KiB`, `16 MiB` decode RAM) to `384×384` JPEG (`13.0 KiB`, `576 KiB` decode RAM).
+  - Updated GitHub Actions CI triggers to `rust` and added a headless `cargo check --locked -p mhs-desktop --no-default-features` verification gate.
 
 ---
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use mhs_core::error::{MhsError, MhsResult};
@@ -18,9 +18,14 @@ use crate::{ensure_safe_path, map_win32};
 pub const MAX_METADATA_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum total buffered `moof` bytes awaiting `mdat` in fragmented MP4 streams (96 MiB).
 pub const MAX_PENDING_MOOF_TOTAL_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum number of `trak` boxes accepted in a single ISO-BMFF container.
+pub const MAX_MP4_TRACKS: usize = 32;
+/// Maximum cumulative sample records accepted across all tracks and fragments.
+pub const MAX_TOTAL_MUXER_SAMPLES: usize = 5_000_000;
 
 const MAX_STSD_ENTRIES: u32 = 1024;
 const MAX_CHUNK_SAMPLES: usize = 64;
+const MAX_UPFRONT_RESERVE_SAMPLES: usize = 65_536;
 
 /// Zero-heap-pointer compact sample reference for ISO-BMFF (`stbl` and `moof`/`trun`) tracks.
 ///
@@ -216,6 +221,7 @@ pub fn parse_isobmff_tracks(path: &Path) -> MhsResult<IsoParsedMedia> {
     let mut track_idx_by_id: HashMap<u32, usize> = HashMap::new();
     let mut pending_moofs: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut pending_moof_total_bytes: u64 = 0;
+    let mut total_samples: usize = 0;
 
     let mut pos: u64 = 0;
     while pos + 8 <= file_len {
@@ -245,7 +251,14 @@ pub fn parse_isobmff_tracks(path: &Path) -> MhsResult<IsoParsedMedia> {
                     })?;
                 let mut moov_buf = vec![0u8; moov_len];
                 file.read_exact(&mut moov_buf)?;
-                parse_moov_buf(&moov_buf, file_len, &mut media, &mut track_idx_by_id, path)?;
+                parse_moov_buf(
+                    &moov_buf,
+                    file_len,
+                    &mut media,
+                    &mut track_idx_by_id,
+                    &mut total_samples,
+                    path,
+                )?;
             }
             b"moof" => {
                 media.is_fragmented = true;
@@ -288,6 +301,7 @@ pub fn parse_isobmff_tracks(path: &Path) -> MhsResult<IsoParsedMedia> {
                         file_len,
                         &mut media.tracks,
                         &track_idx_by_id,
+                        &mut total_samples,
                     )?;
                 }
                 pending_moof_total_bytes = 0;
@@ -764,6 +778,7 @@ fn parse_moov_buf(
     file_len: u64,
     media: &mut IsoParsedMedia,
     track_idx_by_id: &mut HashMap<u32, usize>,
+    total_samples: &mut usize,
     source_path: &Path,
 ) -> MhsResult<()> {
     let mut deferred_trex = Vec::new();
@@ -779,7 +794,12 @@ fn parse_moov_buf(
                 )));
             }
             b"trak" => {
-                let track = parse_single_trak(payload, file_len, source_path)?;
+                if media.tracks.len() >= MAX_MP4_TRACKS {
+                    return Err(MhsError::MuxerError(format!(
+                        "MP4 track count exceeds MAX_MP4_TRACKS ({MAX_MP4_TRACKS})"
+                    )));
+                }
+                let track = parse_single_trak(payload, file_len, total_samples, source_path)?;
                 let idx = media.tracks.len();
                 if track.track_id > 0 {
                     track_idx_by_id.entry(track.track_id).or_insert(idx);
@@ -838,6 +858,7 @@ fn parse_mvex_buf(
 fn parse_single_trak(
     trak_buf: &[u8],
     file_len: u64,
+    total_samples: &mut usize,
     source_path: &Path,
 ) -> MhsResult<IsoParsedTrack> {
     let mut track = IsoParsedTrack {
@@ -871,7 +892,7 @@ fn parse_single_trak(
                 track.height = read_be_u32(payload, 80).unwrap_or(0) >> 16;
             }
         } else if &box_type == b"mdia" {
-            parse_mdia_buf(payload, file_len, &mut track, source_path)?;
+            parse_mdia_buf(payload, file_len, &mut track, total_samples, source_path)?;
         }
         off += box_len;
     }
@@ -883,6 +904,7 @@ fn parse_mdia_buf(
     mdia_buf: &[u8],
     file_len: u64,
     track: &mut IsoParsedTrack,
+    total_samples: &mut usize,
     source_path: &Path,
 ) -> MhsResult<()> {
     let mut off = 0usize;
@@ -901,7 +923,7 @@ fn parse_mdia_buf(
         } else if &box_type == b"hdlr" && payload.len() >= 12 {
             track.handler_type = String::from_utf8_lossy(&payload[8..12]).into_owned();
         } else if &box_type == b"minf" {
-            parse_minf_buf(payload, file_len, track, source_path)?;
+            parse_minf_buf(payload, file_len, track, total_samples, source_path)?;
         }
         off += box_len;
     }
@@ -912,6 +934,7 @@ fn parse_minf_buf(
     minf_buf: &[u8],
     file_len: u64,
     track: &mut IsoParsedTrack,
+    total_samples: &mut usize,
     source_path: &Path,
 ) -> MhsResult<()> {
     let mut off = 0usize;
@@ -921,6 +944,7 @@ fn parse_minf_buf(
                 &minf_buf[off + hdr_len..off + box_len],
                 file_len,
                 track,
+                total_samples,
                 source_path,
             )?;
         }
@@ -933,6 +957,7 @@ fn parse_stbl_buf(
     stbl_buf: &[u8],
     file_len: u64,
     track: &mut IsoParsedTrack,
+    total_samples: &mut usize,
     source_path: &Path,
 ) -> MhsResult<()> {
     let mut durations: Vec<u32> = Vec::new();
@@ -1003,9 +1028,11 @@ fn parse_stbl_buf(
                         durations.len().checked_add(count as usize).ok_or_else(|| {
                             MhsError::MuxerError("MP4 stts count overflow".to_string())
                         })?;
-                    if next_len > MAX_MUXER_SAMPLES_PER_TRACK {
+                    if next_len > MAX_MUXER_SAMPLES_PER_TRACK
+                        || total_samples.saturating_add(next_len) > MAX_TOTAL_MUXER_SAMPLES
+                    {
                         return Err(MhsError::MuxerError(format!(
-                            "MP4 stts sample count {next_len} exceeds MAX_MUXER_SAMPLES_PER_TRACK ({MAX_MUXER_SAMPLES_PER_TRACK})"
+                            "MP4 stts sample count {next_len} exceeds muxer sample budget ({MAX_TOTAL_MUXER_SAMPLES})"
                         )));
                     }
                     durations.resize(next_len, delta);
@@ -1028,9 +1055,11 @@ fn parse_stbl_buf(
                             .ok_or_else(|| {
                                 MhsError::MuxerError("MP4 ctts count overflow".to_string())
                             })?;
-                    if next_len > MAX_MUXER_SAMPLES_PER_TRACK {
+                    if next_len > MAX_MUXER_SAMPLES_PER_TRACK
+                        || total_samples.saturating_add(next_len) > MAX_TOTAL_MUXER_SAMPLES
+                    {
                         return Err(MhsError::MuxerError(format!(
-                            "MP4 ctts sample count {next_len} exceeds MAX_MUXER_SAMPLES_PER_TRACK ({MAX_MUXER_SAMPLES_PER_TRACK})"
+                            "MP4 ctts sample count {next_len} exceeds muxer sample budget ({MAX_TOTAL_MUXER_SAMPLES})"
                         )));
                     }
                     cts_offsets.resize(next_len, offset);
@@ -1047,7 +1076,8 @@ fn parse_stbl_buf(
                 if u64::from(entry_count) * 4 > (payload.len() - 8) as u64 {
                     return Err(MhsError::MuxerError("truncated MP4 stss table".to_string()));
                 }
-                let mut list = Vec::with_capacity(entry_count as usize);
+                let mut list =
+                    Vec::with_capacity((entry_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
                 let mut cur = 8usize;
                 for _ in 0..entry_count {
                     list.push(read_be_u32(payload, cur).unwrap_or(0));
@@ -1066,13 +1096,33 @@ fn parse_stbl_buf(
                         "MP4 stsz sample count {sample_count} exceeds MAX_MUXER_SAMPLES_PER_TRACK ({MAX_MUXER_SAMPLES_PER_TRACK})"
                     )));
                 }
+                let next_total = total_samples
+                    .checked_add(sample_count as usize)
+                    .ok_or_else(|| {
+                        MhsError::MuxerError("MP4 total sample count overflow".to_string())
+                    })?;
+                if next_total > MAX_TOTAL_MUXER_SAMPLES {
+                    return Err(MhsError::MuxerError(format!(
+                        "MP4 total sample count {next_total} exceeds MAX_TOTAL_MUXER_SAMPLES ({MAX_TOTAL_MUXER_SAMPLES})"
+                    )));
+                }
                 if uniform_size > 0 {
+                    let claimed_bytes = u64::from(sample_count)
+                        .checked_mul(u64::from(uniform_size))
+                        .ok_or_else(|| {
+                            MhsError::MuxerError("MP4 stsz uniform size overflow".to_string())
+                        })?;
+                    if claimed_bytes > file_len {
+                        return Err(MhsError::MuxerError(format!(
+                            "MP4 stsz uniform payload ({claimed_bytes} bytes) exceeds file length ({file_len} bytes)"
+                        )));
+                    }
                     sample_sizes.resize(sample_count as usize, uniform_size);
                 } else {
                     if u64::from(sample_count) * 4 > (payload.len() - 12) as u64 {
                         return Err(MhsError::MuxerError("truncated MP4 stsz table".to_string()));
                     }
-                    sample_sizes.reserve(sample_count as usize);
+                    sample_sizes.reserve((sample_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
                     let mut cur = 12usize;
                     for _ in 0..sample_count {
                         sample_sizes.push(read_be_u32(payload, cur).unwrap_or(0));
@@ -1090,7 +1140,7 @@ fn parse_stbl_buf(
                 if u64::from(entry_count) * 4 > (payload.len() - 8) as u64 {
                     return Err(MhsError::MuxerError("truncated MP4 stco table".to_string()));
                 }
-                chunk_offsets.reserve(entry_count as usize);
+                chunk_offsets.reserve((entry_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
                 let mut cur = 8usize;
                 for _ in 0..entry_count {
                     chunk_offsets.push(u64::from(read_be_u32(payload, cur).unwrap_or(0)));
@@ -1107,7 +1157,7 @@ fn parse_stbl_buf(
                 if u64::from(entry_count) * 8 > (payload.len() - 8) as u64 {
                     return Err(MhsError::MuxerError("truncated MP4 co64 table".to_string()));
                 }
-                chunk_offsets.reserve(entry_count as usize);
+                chunk_offsets.reserve((entry_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
                 let mut cur = 8usize;
                 for _ in 0..entry_count {
                     chunk_offsets.push(read_be_u64(payload, cur).unwrap_or(0));
@@ -1124,7 +1174,7 @@ fn parse_stbl_buf(
                 if u64::from(entry_count) * 12 > (payload.len() - 8) as u64 {
                     return Err(MhsError::MuxerError("truncated MP4 stsc table".to_string()));
                 }
-                stsc_entries.reserve(entry_count as usize);
+                stsc_entries.reserve((entry_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
                 let mut cur = 8usize;
                 for _ in 0..entry_count {
                     let first_chunk = read_be_u32(payload, cur).unwrap_or(0);
@@ -1145,7 +1195,9 @@ fn parse_stbl_buf(
             ));
         }
 
-        track.samples.reserve(sample_sizes.len());
+        track
+            .samples
+            .reserve(sample_sizes.len().min(MAX_UPFRONT_RESERVE_SAMPLES));
         let mut sample_idx = 0usize;
         let mut stsc_ptr = 0usize;
         let mut sync_cursor = 0usize;
@@ -1199,6 +1251,11 @@ fn parse_stbl_buf(
                     }
                 };
 
+                if *total_samples >= MAX_TOTAL_MUXER_SAMPLES {
+                    return Err(MhsError::MuxerError(format!(
+                        "MP4 total sample count exceeds MAX_TOTAL_MUXER_SAMPLES ({MAX_TOTAL_MUXER_SAMPLES})"
+                    )));
+                }
                 track.samples.push(IsoSampleRecord {
                     file_offset: byte_cursor,
                     size: sz,
@@ -1207,6 +1264,7 @@ fn parse_stbl_buf(
                     is_sync,
                     _pad: [0; 3],
                 });
+                *total_samples += 1;
 
                 byte_cursor = end;
                 sample_idx += 1;
@@ -1354,6 +1412,7 @@ fn parse_moof_fragment(
     file_len: u64,
     tracks: &mut [IsoParsedTrack],
     track_idx_by_id: &HashMap<u32, usize>,
+    total_samples: &mut usize,
 ) -> MhsResult<()> {
     let mut implicit_cursor = following_mdat_data_start;
     let mut off = 0usize;
@@ -1367,6 +1426,7 @@ fn parse_moof_fragment(
                 &mut implicit_cursor,
                 tracks,
                 track_idx_by_id,
+                total_samples,
             )?;
         }
         off += box_len;
@@ -1382,6 +1442,7 @@ fn parse_traf_fragment(
     implicit_data_cursor: &mut u64,
     tracks: &mut [IsoParsedTrack],
     track_idx_by_id: &HashMap<u32, usize>,
+    total_samples: &mut usize,
 ) -> MhsResult<()> {
     let mut track_idx: Option<usize> = if tracks.len() == 1 { Some(0) } else { None };
     let mut base_data_offset = moof_start_offset;
@@ -1505,7 +1566,44 @@ fn parse_traf_fragment(
                 ));
             }
 
-            track.samples.reserve(sample_count as usize);
+            let has_sample_size = (trun_flags & 0x000200) != 0;
+            if sample_count > 0 && !has_sample_size {
+                if def_size == 0 {
+                    return Err(MhsError::MuxerError(
+                        "fMP4 trun declares zero-size samples with no sample_size_present flag"
+                            .to_string(),
+                    ));
+                }
+                let next_total = total_samples
+                    .checked_add(sample_count as usize)
+                    .ok_or_else(|| {
+                        MhsError::MuxerError("fMP4 total sample count overflow".to_string())
+                    })?;
+                if next_total > MAX_TOTAL_MUXER_SAMPLES {
+                    return Err(MhsError::MuxerError(format!(
+                        "fMP4 total sample count {next_total} exceeds MAX_TOTAL_MUXER_SAMPLES ({MAX_TOTAL_MUXER_SAMPLES})"
+                    )));
+                }
+                let claimed_bytes = u64::from(sample_count)
+                    .checked_mul(u64::from(def_size))
+                    .ok_or_else(|| {
+                        MhsError::MuxerError("fMP4 trun default sample bytes overflow".to_string())
+                    })?;
+                let end = sample_byte_cursor
+                    .checked_add(claimed_bytes)
+                    .ok_or_else(|| {
+                        MhsError::MuxerError("fMP4 sample byte offset overflow".to_string())
+                    })?;
+                if end > file_len {
+                    return Err(MhsError::MuxerError(format!(
+                        "fMP4 sample range {sample_byte_cursor}..{end} exceeds file length {file_len}"
+                    )));
+                }
+            }
+
+            track
+                .samples
+                .reserve((sample_count as usize).min(MAX_UPFRONT_RESERVE_SAMPLES));
             for i in 0..sample_count {
                 let mut dur = def_dur;
                 let mut sz = def_size;
@@ -1536,6 +1634,11 @@ fn parse_traf_fragment(
                 let is_sync =
                     u8::from(((smp_flags & 0x0001_0000) == 0) && (((smp_flags >> 24) & 0x3) != 1));
                 if sz > 0 {
+                    if *total_samples >= MAX_TOTAL_MUXER_SAMPLES {
+                        return Err(MhsError::MuxerError(format!(
+                            "fMP4 total sample count exceeds MAX_TOTAL_MUXER_SAMPLES ({MAX_TOTAL_MUXER_SAMPLES})"
+                        )));
+                    }
                     let end = sample_byte_cursor
                         .checked_add(u64::from(sz))
                         .ok_or_else(|| {
@@ -1554,6 +1657,7 @@ fn parse_traf_fragment(
                         is_sync,
                         _pad: [0; 3],
                     });
+                    *total_samples += 1;
                     sample_byte_cursor = end;
                 }
             }
@@ -2195,10 +2299,12 @@ fn write_faststart_dual_track_mp4(
         ensure_safe_path(src0_path)?;
         ensure_safe_path(src1_path)?;
 
-        let mut src_files = [File::open(src0_path)?, File::open(src1_path)?];
-        let src_lens = [
-            src_files[0].metadata()?.len(),
-            src_files[1].metadata()?.len(),
+        let src0 = File::open(src0_path)?;
+        let src1 = File::open(src1_path)?;
+        let src_lens = [src0.metadata()?.len(), src1.metadata()?.len()];
+        let mut src_readers = [
+            BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, src0),
+            BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, src1),
         ];
 
         for (si, samples) in [&vid_track.samples, &aud_track.samples]
@@ -2255,7 +2361,7 @@ fn write_faststart_dual_track_mp4(
                 }
             };
             copy_chunk_samples(
-                &mut src_files[si],
+                &mut src_readers[si],
                 &mut src_cursors[si],
                 chunk_samples,
                 &mut writer,
@@ -2270,8 +2376,28 @@ fn write_faststart_dual_track_mp4(
     })
 }
 
+fn seek_buffered(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    target_offset: u64,
+) -> io::Result<()> {
+    if *pos == target_offset {
+        return Ok(());
+    }
+    let delta = i128::from(target_offset) - i128::from(*pos);
+    if let Ok(rel) = i64::try_from(delta)
+        && rel != i64::MIN
+    {
+        reader.seek_relative(rel)?;
+    } else {
+        reader.seek(SeekFrom::Start(target_offset))?;
+    }
+    *pos = target_offset;
+    Ok(())
+}
+
 fn copy_chunk_samples<W: Write>(
-    src_file: &mut File,
+    src_reader: &mut BufReader<File>,
     src_cursor: &mut u64,
     samples: &[IsoSampleRecord],
     writer: &mut W,
@@ -2281,14 +2407,11 @@ fn copy_chunk_samples<W: Write>(
         if smp.size == 0 {
             continue;
         }
-        if *src_cursor != smp.file_offset {
-            src_file.seek(SeekFrom::Start(smp.file_offset))?;
-            *src_cursor = smp.file_offset;
-        }
+        seek_buffered(src_reader, src_cursor, smp.file_offset)?;
         let mut remaining = smp.size as usize;
         while remaining > 0 {
             let ask = remaining.min(copy_buf.len());
-            match src_file.read(&mut copy_buf[..ask]) {
+            match src_reader.read(&mut copy_buf[..ask]) {
                 Ok(0) => {
                     return Err(MhsError::MuxerError(
                         "unexpected EOF while streaming ISO-BMFF sample payload".to_string(),
@@ -2305,4 +2428,111 @@ fn copy_chunk_samples<W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_wrap(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_trak(track_id: u32) -> Vec<u8> {
+        let mut tkhd = vec![0u8; 84];
+        tkhd[12..16].copy_from_slice(&track_id.to_be_bytes());
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mdia = box_wrap(b"mdia", &box_wrap(b"hdlr", &hdlr));
+        let mut trak_pay = box_wrap(b"tkhd", &tkhd);
+        trak_pay.extend_from_slice(&mdia);
+        box_wrap(b"trak", &trak_pay)
+    }
+
+    #[test]
+    fn rejects_fmp4_trun_zero_flags_zero_def_size_oom_bomb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trun_bomb.mp4");
+
+        // trex with track_id = 1, default_size = 0
+        let mut trex = vec![0u8; 24];
+        trex[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mvex = box_wrap(b"mvex", &box_wrap(b"trex", &trex));
+
+        let mut moov_pay = minimal_trak(1);
+        moov_pay.extend_from_slice(&mvex);
+        let moov = box_wrap(b"moov", &moov_pay);
+
+        // tfhd: flags = 0, track_id = 1
+        let mut tfhd = vec![0u8; 8];
+        tfhd[4..8].copy_from_slice(&1u32.to_be_bytes());
+
+        // trun: flags = 0 (no per-sample fields), sample_count = 5_000_000 (16-byte box OOM bomb!)
+        let mut trun = vec![0u8; 8];
+        trun[4..8].copy_from_slice(&5_000_000u32.to_be_bytes());
+
+        let mut traf_pay = box_wrap(b"tfhd", &tfhd);
+        traf_pay.extend_from_slice(&box_wrap(b"trun", &trun));
+        let moof = box_wrap(b"moof", &box_wrap(b"traf", &traf_pay));
+        let mdat = box_wrap(b"mdat", &[0u8; 16]);
+
+        let mut raw = build_standard_mp4_ftyp_box().to_vec();
+        raw.extend_from_slice(&moov);
+        raw.extend_from_slice(&moof);
+        raw.extend_from_slice(&mdat);
+        fs::write(&path, &raw).unwrap();
+
+        let err = parse_isobmff_tracks(&path).expect_err("zero-size trun bomb must be rejected");
+        assert!(
+            matches!(err, MhsError::MuxerError(_)),
+            "expected MuxerError, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_mp4_exceeding_max_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("too_many_tracks.mp4");
+
+        let mut moov_pay = Vec::new();
+        for tid in 1..=(MAX_MP4_TRACKS as u32 + 1) {
+            moov_pay.extend_from_slice(&minimal_trak(tid));
+        }
+        let mut raw = build_standard_mp4_ftyp_box().to_vec();
+        raw.extend_from_slice(&box_wrap(b"moov", &moov_pay));
+        fs::write(&path, &raw).unwrap();
+
+        let err = parse_isobmff_tracks(&path).expect_err(">32 tracks must be rejected");
+        assert!(
+            matches!(err, MhsError::MuxerError(ref m) if m.contains("MAX_MP4_TRACKS")),
+            "expected MAX_MP4_TRACKS MuxerError, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn seek_buffered_preserves_exact_positions_across_jumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seek_test.bin");
+        let data: Vec<u8> = (0..(600 * 1024usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        fs::write(&path, &data).unwrap();
+
+        let mut reader =
+            BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, File::open(&path).unwrap());
+        let mut pos = 0u64;
+        let offsets = [0usize, 1024, 4096, 2048, 300_000, 304_096, 512, 599_000];
+        let mut buf = [0u8; 256];
+        for off in offsets {
+            seek_buffered(&mut reader, &mut pos, off as u64).unwrap();
+            reader.read_exact(&mut buf).unwrap();
+            pos += buf.len() as u64;
+            assert_eq!(&buf[..], &data[off..off + buf.len()]);
+        }
+    }
 }

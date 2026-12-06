@@ -480,12 +480,17 @@ async fn handle_proxy_request(
         }
     };
 
-    let mut out_req = Request::builder()
+    let mut out_req = match Request::builder()
         .method(parts.method)
         .uri(forward_uri)
         .version(http::Version::HTTP_11)
         .body(ProxyBody::Incoming(body))
-        .expect("valid hyper request");
+    {
+        Ok(req) => req,
+        Err(_) => {
+            return response_with_status(StatusCode::BAD_REQUEST, "invalid forwarded HTTP request");
+        }
+    };
 
     for (name, val) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();

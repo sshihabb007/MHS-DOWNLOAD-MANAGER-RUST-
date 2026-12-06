@@ -83,7 +83,6 @@ impl UpstreamDialer for SubprocessDialer {
 /// (`mhs_<16hex>:<32hex>`), caps concurrency via semaphore across full `CONNECT` tunnel lifetimes,
 /// and enforces SSRF + fail-closed VPN NIC binding (`IP_UNICAST_IF` / `IPV6_UNICAST_IF` + `bind`).
 pub struct SubprocessLoopbackProxy {
-    deps: ProxyDeps,
     relay: LoopbackRelay,
 }
 
@@ -130,12 +129,9 @@ impl SubprocessLoopbackProxy {
         direct_only: bool,
         rt: &tokio::runtime::Handle,
     ) -> MhsResult<Self> {
-        let dialer = Arc::new(SubprocessDialer {
-            deps: deps.clone(),
-            direct_only,
-        });
+        let dialer = Arc::new(SubprocessDialer { deps, direct_only });
         let relay = LoopbackRelay::start_with_handle(dialer, max_connections, rt)?;
-        Ok(Self { deps, relay })
+        Ok(Self { relay })
     }
 
     /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
@@ -172,38 +168,10 @@ impl SubprocessLoopbackProxy {
         self.relay.proxy_url()
     }
 
-    /// Returns either the loopback relay URL (if needed) or direct Manual HTTP proxy URL.
+    /// Returns the authenticated loopback relay URL so subprocess traffic always stays inside
+    /// Rust's SSRF, VPN NIC binding, and upstream proxy enforcement without leaking credentials.
     pub fn effective_subprocess_proxy_url(&self) -> Zeroizing<String> {
-        let cfg = self
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if Self::needs_local_relay(&cfg) {
-            return self.proxy_url();
-        }
-        if (cfg.proxy_mode.trim().eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
-            && !cfg.proxy_address.trim().is_empty()
-            && let Some(clean_host) = sanitize_host_token(&cfg.proxy_address)
-        {
-            let port = if cfg.proxy_port > 0 && cfg.proxy_port <= 65535 {
-                cfg.proxy_port as u16
-            } else {
-                8080
-            };
-            if !cfg.proxy_user.trim().is_empty() {
-                let u: String =
-                    url::form_urlencoded::byte_serialize(cfg.proxy_user.trim().as_bytes())
-                        .collect();
-                let p: String =
-                    url::form_urlencoded::byte_serialize(cfg.proxy_password.expose().as_bytes())
-                        .collect();
-                return Zeroizing::new(format!("http://{u}:{p}@{clean_host}:{port}"));
-            }
-            return Zeroizing::new(format!("http://{clean_host}:{port}"));
-        }
-        Zeroizing::new(String::new())
+        self.proxy_url()
     }
 
     /// Signals the accept loop to stop immediately.

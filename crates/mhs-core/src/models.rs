@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use bitflags::bitflags;
@@ -1121,7 +1122,7 @@ impl Default for RssFeedConfig {
 }
 
 /// Persisted LAN remote paired device matching `ShihabPairedRemoteDevice`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedRemoteDevice {
     #[serde(
         rename = "ShihabDeviceId",
@@ -1170,6 +1171,19 @@ impl Default for PairedRemoteDevice {
     }
 }
 
+impl fmt::Debug for PairedRemoteDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedRemoteDevice")
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("token_hash", &"[REDACTED]")
+            .field("paired_date", &self.paired_date)
+            .field("last_seen_ip", &self.last_seen_ip)
+            .field("extra", &self.extra)
+            .finish()
+    }
+}
+
 /// Persisted hourly quota ledger entry matching `ShihabQuotaBucketEntry`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaBucketEntry {
@@ -1182,7 +1196,7 @@ pub struct QuotaBucketEntry {
 }
 
 /// Complete `v1.2.4`-compatible `shihab_config.json` model (all 124 `[DataMember]` fields).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(rename = "ShihabDarkMode", default = "default_true")]
     pub dark_mode: bool,
@@ -1769,6 +1783,192 @@ impl Default for AppConfig {
             rss_feeds: Vec::new(),
             extra: BTreeMap::new(),
         }
+    }
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("dark_mode", &self.dark_mode)
+            .field("show_categories_panel", &self.show_categories_panel)
+            .field("launch_on_startup", &self.launch_on_startup)
+            .field("monitor_clipboard", &self.monitor_clipboard)
+            .field(
+                "browser_integration_enabled",
+                &self.browser_integration_enabled,
+            )
+            .field("enabled_browsers_csv", &self.enabled_browsers_csv)
+            .field("custom_browser_paths", &self.custom_browser_paths)
+            .field("prevent_key_name", &self.prevent_key_name)
+            .field("force_key_name", &self.force_key_name)
+            .field("context_menu_items_csv", &self.context_menu_items_csv)
+            .field("show_video_floating_panel", &self.show_video_floating_panel)
+            .field("panel_mini_mode", &self.panel_mini_mode)
+            .field("panel_skip_auto_start", &self.panel_skip_auto_start)
+            .field("min_video_size_kb", &self.min_video_size_kb)
+            .field(
+                "show_start_download_dialog",
+                &self.show_start_download_dialog,
+            )
+            .field(
+                "show_download_progress_dialog",
+                &self.show_download_progress_dialog,
+            )
+            .field(
+                "show_download_complete_dialog",
+                &self.show_download_complete_dialog,
+            )
+            .field("show_floating_drop_target", &self.show_floating_drop_target)
+            .field("duplicate_file_mode", &self.duplicate_file_mode)
+            .field("enable_virus_check", &self.enable_virus_check)
+            .field("virus_scanner_exe", &self.virus_scanner_exe)
+            .field("virus_scanner_args", &self.virus_scanner_args)
+            .field("connection_profile", &self.connection_profile)
+            .field("default_max_connections", &self.default_max_connections)
+            .field(
+                "allow_more_than_32_connections",
+                &self.allow_more_than_32_connections,
+            )
+            .field("shed_slow_connections", &self.shed_slow_connections)
+            .field("verify_resume_overlap", &self.verify_resume_overlap)
+            .field("enable_sparse_files", &self.enable_sparse_files)
+            .field("write_zone_identifier", &self.write_zone_identifier)
+            .field("prevent_system_sleep", &self.prevent_system_sleep)
+            .field("ftp_use_passive_mode", &self.ftp_use_passive_mode)
+            .field("ftp_enable_tls", &self.ftp_enable_tls)
+            .field("auto_retry_interval_sec", &self.auto_retry_interval_sec)
+            .field("max_retry_attempts", &self.max_retry_attempts)
+            .field(
+                "global_speed_limiter_enabled",
+                &self.global_speed_limiter_enabled,
+            )
+            .field("global_speed_limit_kb", &self.global_speed_limit_kb)
+            .field("auto_capture_extensions", &self.auto_capture_extensions)
+            .field(
+                "excluded_sites_space_separated",
+                &self.excluded_sites_space_separated,
+            )
+            .field(
+                "excluded_addresses_space_separated",
+                &self.excluded_addresses_space_separated,
+            )
+            .field("temporary_directory", &self.temporary_directory)
+            .field("default_user_agent", &self.default_user_agent)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("pac_script_url", &self.pac_script_url)
+            .field("use_http_proxy", &self.use_http_proxy)
+            .field("proxy_address", &self.proxy_address)
+            .field("proxy_port", &self.proxy_port)
+            .field("proxy_user", &self.proxy_user)
+            .field("proxy_password", &self.proxy_password)
+            .field("use_socks_proxy", &self.use_socks_proxy)
+            .field("socks_host", &self.socks_host)
+            .field("socks_port", &self.socks_port)
+            .field("dns_mode", &self.dns_mode)
+            .field("dns_provider", &self.dns_provider)
+            .field("custom_doh_url", &self.custom_doh_url)
+            .field("dns_fallback_to_system", &self.dns_fallback_to_system)
+            .field("bound_network_adapter", &self.bound_network_adapter)
+            .field(
+                "auto_resume_on_network_restore",
+                &self.auto_resume_on_network_restore,
+            )
+            .field("auto_extract_archives", &self.auto_extract_archives)
+            .field("extract_subfolder_mode", &self.extract_subfolder_mode)
+            .field(
+                "delete_archive_after_extract",
+                &self.delete_archive_after_extract,
+            )
+            .field(
+                "torrent_sequential_default",
+                &self.torrent_sequential_default,
+            )
+            .field(
+                "torrent_keep_seeding_default",
+                &self.torrent_keep_seeding_default,
+            )
+            .field("torrent_blocklist_url", &self.torrent_blocklist_url)
+            .field("torrent_listen_port", &self.torrent_listen_port)
+            .field("torrent_enable_dht", &self.torrent_enable_dht)
+            .field("torrent_enable_pex", &self.torrent_enable_pex)
+            .field("torrent_enable_lsd", &self.torrent_enable_lsd)
+            .field(
+                "torrent_default_share_ratio",
+                &self.torrent_default_share_ratio,
+            )
+            .field(
+                "torrent_default_seed_minutes",
+                &self.torrent_default_seed_minutes,
+            )
+            .field("remote_web_enabled", &self.remote_web_enabled)
+            .field("remote_web_port", &self.remote_web_port)
+            .field("remote_pairing_code", &"[REDACTED]")
+            .field("paired_remote_devices", &self.paired_remote_devices)
+            .field("automation_api_enabled", &self.automation_api_enabled)
+            .field("quota_enabled", &self.quota_enabled)
+            .field("quota_limit_megabytes", &self.quota_limit_megabytes)
+            .field("quota_window_hours", &self.quota_window_hours)
+            .field("quota_history", &self.quota_history)
+            .field("theme_name", &self.theme_name)
+            .field("ui_scale_percent", &self.ui_scale_percent)
+            .field("language_code", &self.language_code)
+            .field("default_speed_unit", &self.default_speed_unit)
+            .field("capture_opened_files", &self.capture_opened_files)
+            .field("capture_min_size_kb", &self.capture_min_size_kb)
+            .field("crash_monitor_enabled", &self.crash_monitor_enabled)
+            .field("dial_up_connection_name", &self.dial_up_connection_name)
+            .field("redial_if_disconnected", &self.redial_if_disconnected)
+            .field("hang_up_when_done", &self.hang_up_when_done)
+            .field("play_sound_complete", &self.play_sound_complete)
+            .field("sound_complete_wav", &self.sound_complete_wav)
+            .field("play_sound_error", &self.play_sound_error)
+            .field("sound_error_wav", &self.sound_error_wav)
+            .field("set_server_file_timestamp", &self.set_server_file_timestamp)
+            .field("set_server_creation_date", &self.set_server_creation_date)
+            .field("local_bridge_port", &self.local_bridge_port)
+            .field("local_bridge_token", &self.local_bridge_token)
+            .field("auto_check_updates", &self.auto_check_updates)
+            .field(
+                "update_include_prereleases",
+                &self.update_include_prereleases,
+            )
+            .field("update_repo_slug", &self.update_repo_slug)
+            .field("update_api_override_url", &self.update_api_override_url)
+            .field("skipped_update_version", &self.skipped_update_version)
+            .field("last_update_check_utc", &self.last_update_check_utc)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("minimize_to_tray", &self.minimize_to_tray)
+            .field("drop_target_x", &self.drop_target_x)
+            .field("drop_target_y", &self.drop_target_y)
+            .field("plain_dns_server", &self.plain_dns_server)
+            .field("nextdns_config_id", &self.nextdns_config_id)
+            .field(
+                "remote_pairing_expires_utc",
+                &self.remote_pairing_expires_utc,
+            )
+            .field(
+                "auto_detect_browser_user_agent",
+                &self.auto_detect_browser_user_agent,
+            )
+            .field("saved_archive_passwords", &self.saved_archive_passwords)
+            .field("use_hatch_zip_in_place", &self.use_hatch_zip_in_place)
+            .field("use_user_ytdlp_config", &self.use_user_ytdlp_config)
+            .field("enable_click_n_load", &self.enable_click_n_load)
+            .field("click_n_load_port", &self.click_n_load_port)
+            .field("keep_private_downloads", &self.keep_private_downloads)
+            .field("global_hotkey_spec", &self.global_hotkey_spec)
+            .field(
+                "complete_dialog_snooze_until_utc",
+                &self.complete_dialog_snooze_until_utc,
+            )
+            .field("categories", &self.categories)
+            .field("queues", &self.queues)
+            .field("site_logins", &self.site_logins)
+            .field("host_connection_limits", &self.host_connection_limits)
+            .field("debrid_accounts", &self.debrid_accounts)
+            .field("rss_feeds", &self.rss_feeds)
+            .field("extra", &self.extra)
+            .finish()
     }
 }
 

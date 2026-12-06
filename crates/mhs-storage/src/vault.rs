@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -24,7 +23,9 @@ use mhs_win32::acl::{
     get_windows_user_name,
 };
 use mhs_win32::dpapi::{dpapi_protect, dpapi_unprotect};
-use mhs_win32::fs_ops::{has_reparse_point_in_path, move_file_atomic};
+use mhs_win32::fs_ops::{
+    has_reparse_point_in_path, move_file_atomic, open_pinned_read_only_no_inherit,
+};
 
 use crate::state_store::StateStore;
 
@@ -42,9 +43,21 @@ const MIN_AES_ENVELOPE_LEN: usize = 32 + 16 + 16; // 32B HMAC + 16B IV + >=16B P
 
 static VAULT_KEY_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) fn is_win32_not_found(err: &Win32Error) -> bool {
+    match err {
+        Win32Error::Io { source, .. } => source.kind() == ErrorKind::NotFound,
+        // Win32 ERROR_FILE_NOT_FOUND (2) and ERROR_PATH_NOT_FOUND (3)
+        Win32Error::Win32 { code, .. } => *code == 2 || *code == 3,
+        _ => false,
+    }
+}
+
 pub(crate) fn map_win32(err: Win32Error) -> MhsError {
     match err {
         Win32Error::Io { source, .. } => MhsError::Io(source),
+        Win32Error::Win32 { code, .. } => {
+            MhsError::Io(std::io::Error::from_raw_os_error(code as i32))
+        }
         Win32Error::ReparsePointDetected(p) => MhsError::PathUnsafe(format!(
             "unsafe NTFS reparse point or junction detected: {p}"
         )),
@@ -284,7 +297,7 @@ impl SecretsVault {
             )));
         }
 
-        match File::open(&self.vault_key_path) {
+        match open_pinned_read_only_no_inherit(&self.vault_key_path) {
             Ok(file) => {
                 let mut raw = Zeroizing::new(Vec::with_capacity(VAULT_KEY_LEN));
                 file.take((VAULT_KEY_LEN as u64) + 1)
@@ -299,7 +312,7 @@ impl SecretsVault {
                 key.copy_from_slice(&raw);
                 Ok(key)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(err) if is_win32_not_found(&err) => {
                 if !create_if_missing {
                     return Err(MhsError::VaultError(format!(
                         "vault.key missing at {}",
@@ -345,7 +358,7 @@ impl SecretsVault {
 
                 Ok(fresh)
             }
-            Err(e) => Err(MhsError::Io(e)),
+            Err(err) => Err(map_win32(err)),
         }
     }
 

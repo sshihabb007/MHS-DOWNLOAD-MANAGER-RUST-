@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Write};
+use std::fmt;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
 use serde::Serialize;
 use serde::ser::SerializeSeq;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::normalize_speed_unit;
@@ -16,11 +19,14 @@ use mhs_core::models::{
 use mhs_core::secret::SecretString;
 use mhs_core::serde_compat::strip_utf8_bom;
 use mhs_win32::acl::create_restricted_file;
-use mhs_win32::fs_ops::{has_reparse_point_in_path, move_file_atomic, strip_verbatim_prefix};
+use mhs_win32::fs_ops::{
+    has_reparse_point_in_path, move_file_atomic, open_pinned_read_only_no_inherit,
+    strip_verbatim_prefix,
+};
 
 use crate::vault::{
     SecretsVault, generate_random_eight_digit_code, generate_secure_random_hex_token,
-    is_modern_sealed_prefix, map_win32, temp_sibling_path,
+    is_modern_sealed_prefix, is_win32_not_found, map_win32, temp_sibling_path,
 };
 
 const BRIDGE_TOKEN_FILE: &str = "bridge.token";
@@ -90,7 +96,6 @@ impl Serialize for DownloadItemsSeq<'_> {
 }
 
 /// Thread-safe, atomic `v1.2.4`-compatible JSON persistence store for `%LOCALAPPDATA%\ShihabMehediIDM\`.
-#[derive(Debug)]
 pub struct StateStore {
     base_dir: PathBuf,
     config_path: PathBuf,
@@ -98,7 +103,20 @@ pub struct StateStore {
     bridge_token_path: PathBuf,
     vault: SecretsVault,
     sync_lock: Mutex<()>,
-    last_persisted_bridge_token: Mutex<Option<String>>,
+    last_persisted_bridge_token: Mutex<Option<Zeroizing<String>>>,
+}
+
+impl fmt::Debug for StateStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateStore")
+            .field("base_dir", &self.base_dir)
+            .field("config_path", &self.config_path)
+            .field("downloads_path", &self.downloads_path)
+            .field("bridge_token_path", &self.bridge_token_path)
+            .field("vault", &self.vault)
+            .field("last_persisted_bridge_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl StateStore {
@@ -170,22 +188,20 @@ impl StateStore {
             )));
         }
 
-        match std::fs::read(&self.config_path) {
-            Ok(raw_bytes) => {
-                let trimmed = strip_utf8_bom(&raw_bytes);
-                if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(trimmed) {
-                    self.normalize_loaded_config(&mut cfg)?;
-                    return Ok(cfg);
-                }
-                backup_corrupt_file_restricted(&self.config_path, &raw_bytes)?;
+        if let Some(raw_bytes) = read_pinned_file_optional(&self.config_path)? {
+            let trimmed = strip_utf8_bom(&raw_bytes);
+            if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(trimmed) {
+                self.normalize_loaded_config(&mut cfg)?;
+                return Ok(cfg);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(MhsError::Io(e)),
+            backup_corrupt_file_restricted(&self.config_path, &raw_bytes)?;
         }
 
         let mut fresh = self.create_default_config();
         if let Some(existing_tok) = self.try_read_existing_bridge_token() {
-            fresh.local_bridge_token.set_plain(existing_tok);
+            fresh
+                .local_bridge_token
+                .set_plain(existing_tok.as_str().to_string());
         } else {
             fresh
                 .local_bridge_token
@@ -365,7 +381,8 @@ impl StateStore {
         if cfg.local_bridge_token.expose().trim().is_empty()
             && let Some(existing_tok) = self.try_read_existing_bridge_token()
         {
-            cfg.local_bridge_token.set_plain(existing_tok);
+            cfg.local_bridge_token
+                .set_plain(existing_tok.as_str().to_string());
         }
         Ok(())
     }
@@ -384,10 +401,13 @@ impl StateStore {
         to_save.default_speed_unit = normalize_speed_unit(&to_save.default_speed_unit).to_string();
 
         let plain_bridge_token = self.resolve_bridge_token_for_save(&to_save);
-        if to_save.local_bridge_token.expose().trim() != plain_bridge_token {
+        if !ct_eq_str(
+            to_save.local_bridge_token.expose().trim(),
+            plain_bridge_token.as_str(),
+        ) {
             to_save
                 .local_bridge_token
-                .set_plain(plain_bridge_token.clone());
+                .set_plain(plain_bridge_token.as_str().to_string());
         }
 
         self.vault.seal_config_in_place(&mut to_save)?;
@@ -399,37 +419,42 @@ impl StateStore {
                 .unwrap_or_else(|e| e.into_inner());
             if !self.bridge_token_path.exists() {
                 true
-            } else if last.as_deref() == Some(plain_bridge_token.as_str()) {
+            } else if last
+                .as_deref()
+                .is_some_and(|cached| ct_eq_str(cached.as_str(), plain_bridge_token.as_str()))
+            {
                 false
             } else {
-                self.try_read_existing_bridge_token().as_deref()
-                    != Some(plain_bridge_token.as_str())
+                let disk_tok = self.try_read_existing_bridge_token();
+                !disk_tok
+                    .as_deref()
+                    .is_some_and(|on_disk| ct_eq_str(on_disk.as_str(), plain_bridge_token.as_str()))
             }
         };
         if should_persist_token {
-            self.persist_bridge_token_atomically(&plain_bridge_token)?;
+            self.persist_bridge_token_atomically(plain_bridge_token.as_str())?;
         }
 
         atomic_write_json_restricted(&self.config_path, &to_save)
     }
 
-    fn resolve_bridge_token_for_save(&self, cfg: &AppConfig) -> String {
+    fn resolve_bridge_token_for_save(&self, cfg: &AppConfig) -> Zeroizing<String> {
         let exposed = cfg.local_bridge_token.expose().trim();
         if !exposed.is_empty() {
-            return exposed.to_string();
+            return Zeroizing::new(exposed.to_string());
         }
         if let Some(raw) = cfg.local_bridge_token.raw_persisted()
             && let Ok(plain) = self.vault.unprotect(raw)
         {
             let trimmed = plain.expose().trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return Zeroizing::new(trimmed.to_string());
             }
         }
         if let Some(existing) = self.try_read_existing_bridge_token() {
             return existing;
         }
-        generate_secure_random_hex_token(32)
+        Zeroizing::new(generate_secure_random_hex_token(32))
     }
 
     /// Loads `mehedi_downloads.json`, stripping BOM, unsealing secrets, and normalizing transient
@@ -446,10 +471,8 @@ impl StateStore {
             )));
         }
 
-        let raw_bytes = match std::fs::read(&self.downloads_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(MhsError::Io(e)),
+        let Some(raw_bytes) = read_pinned_file_optional(&self.downloads_path)? else {
+            return Ok(Vec::new());
         };
 
         let trimmed = strip_utf8_bom(&raw_bytes);
@@ -511,35 +534,34 @@ impl StateStore {
                     .unwrap_or_else(|e| e.into_inner());
                 *last = Some(existing.clone());
             }
-            return Ok(existing);
+            return Ok(existing.as_str().to_string());
         }
 
         ensure_safe_dir_all(&self.base_dir)?;
         let mut cfg = self.load_config_locked()?;
         let token = if !cfg.local_bridge_token.expose().trim().is_empty() {
-            let tok = cfg.local_bridge_token.expose().trim().to_string();
-            self.persist_bridge_token_atomically(&tok)?;
+            let tok = Zeroizing::new(cfg.local_bridge_token.expose().trim().to_string());
+            self.persist_bridge_token_atomically(tok.as_str())?;
             tok
         } else {
-            let tok = generate_secure_random_hex_token(32);
-            cfg.local_bridge_token.set_plain(tok.clone());
+            let tok = Zeroizing::new(generate_secure_random_hex_token(32));
+            cfg.local_bridge_token.set_plain(tok.as_str().to_string());
             self.save_config_locked(&cfg)?;
             tok
         };
-        Ok(token)
+        Ok(token.as_str().to_string())
     }
 
-    fn try_read_existing_bridge_token(&self) -> Option<String> {
-        if has_reparse_point_in_path(&self.bridge_token_path) {
-            return None;
-        }
-        let bytes = std::fs::read(&self.bridge_token_path).ok()?;
+    fn try_read_existing_bridge_token(&self) -> Option<Zeroizing<String>> {
+        let mut file = open_pinned_read_only_no_inherit(&self.bridge_token_path).ok()?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.read_to_end(&mut bytes).ok()?;
         let s = std::str::from_utf8(strip_utf8_bom(&bytes)).ok()?;
         let trimmed = s.trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(Zeroizing::new(trimmed.to_string()))
         }
     }
 
@@ -567,9 +589,28 @@ impl StateStore {
             .last_persisted_bridge_token
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *last = Some(token.to_string());
+        *last = Some(Zeroizing::new(token.to_string()));
         Ok(())
     }
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
+}
+
+fn read_pinned_file_optional(path: &Path) -> MhsResult<Option<Vec<u8>>> {
+    let mut file = match open_pinned_read_only_no_inherit(path) {
+        Ok(f) => f,
+        Err(err) if is_win32_not_found(&err) => {
+            return Ok(None);
+        }
+        Err(err) => return Err(map_win32(err)),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 fn resolve_base_dir(custom_dir: Option<&Path>) -> MhsResult<PathBuf> {

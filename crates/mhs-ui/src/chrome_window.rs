@@ -1244,14 +1244,12 @@ impl ChromeWindow {
 
 impl Drop for ChromeWindow {
     fn drop(&mut self) {
-        let hwnd = {
-            let st = self.inner.borrow();
-            if st.destroyed || st.hwnd.is_invalid() {
-                HWND::default()
-            } else {
-                st.hwnd
-            }
-        };
+        let hwnd = self
+            .inner
+            .try_borrow()
+            .ok()
+            .filter(|st| !st.destroyed && !st.hwnd.is_invalid())
+            .map_or_else(HWND::default, |st| st.hwnd);
         if !hwnd.is_invalid() {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1503,8 +1501,7 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         if !raw_ptr.is_null() {
             unsafe {
                 let inner_ref = &*raw_ptr;
-                {
-                    let mut st = inner_ref.borrow_mut();
+                if let Ok(mut st) = inner_ref.try_borrow_mut() {
                     st.hwnd = hwnd;
                     st.attached_to_hwnd.store(true, Ordering::Release);
                 }
@@ -1522,8 +1519,7 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let rc = Rc::from_raw(inner_ptr);
-                {
-                    let mut st = rc.borrow_mut();
+                if let Ok(mut st) = rc.try_borrow_mut() {
                     st.destroyed = true;
                     st.hwnd = HWND::default();
                 }
@@ -1556,14 +1552,14 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_NCPAINT => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
         WM_NCACTIVATE => {
-            {
-                inner.borrow_mut().is_active = wparam.0 != 0;
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.is_active = wparam.0 != 0;
             }
             LRESULT(1)
         }
         WM_ACTIVATE => {
-            {
-                inner.borrow_mut().is_active = (wparam.0 & 0xFFFF) != 0;
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.is_active = (wparam.0 & 0xFFFF) != 0;
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1579,13 +1575,11 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 mmi.ptMaxSize.x = work.width();
                 mmi.ptMaxSize.y = work.height();
             }
-            let (dpi, min_width_dip, min_height_dip) = {
-                let st = inner.borrow();
-                (st.dpi, st.config.min_width_dip, st.config.min_height_dip)
-            };
-            let scale = dpi / DEFAULT_DPI;
-            mmi.ptMinTrackSize.x = (min_width_dip * scale).round().max(160.0) as i32;
-            mmi.ptMinTrackSize.y = (min_height_dip * scale).round().max(120.0) as i32;
+            if let Ok(st) = inner.try_borrow() {
+                let scale = st.dpi / DEFAULT_DPI;
+                mmi.ptMinTrackSize.x = (st.config.min_width_dip * scale).round().max(160.0) as i32;
+                mmi.ptMinTrackSize.y = (st.config.min_height_dip * scale).round().max(120.0) as i32;
+            }
             res
         }
         WM_NCHITTEST => {
@@ -1597,14 +1591,17 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 return LRESULT(HTCLIENT as isize);
             };
             let is_max = unsafe { IsZoomed(hwnd).as_bool() };
-            let (dpi, caption_height_dip, resize_border_dip, buttons) = {
-                let st = inner.borrow();
-                (
-                    st.dpi,
-                    st.config.caption_height_dip,
-                    st.config.resize_border_dip,
-                    CaptionButtonConfig::from_window_config(&st.config),
-                )
+            let Ok((dpi, caption_height_dip, resize_border_dip, buttons)) =
+                inner.try_borrow().map(|st| {
+                    (
+                        st.dpi,
+                        st.config.caption_height_dip,
+                        st.config.resize_border_dip,
+                        CaptionButtonConfig::from_window_config(&st.config),
+                    )
+                })
+            else {
+                return LRESULT(HTCLIENT as isize);
             };
             let resize_dip = if buttons.maximize_enabled {
                 resize_border_dip
@@ -1623,7 +1620,7 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             LRESULT(zone.to_wm_nchittest())
         }
         WM_NCLBUTTONDBLCLK => {
-            if !inner.borrow().config.resizable {
+            if inner.try_borrow().is_ok_and(|st| !st.config.resizable) {
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1631,14 +1628,13 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_DPICHANGED => {
             let new_dpi = sanitize_dpi((wparam.0 & 0xFFFF) as f32);
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            let dwm_colors = {
-                let mut st = inner.borrow_mut();
+            let dwm_colors = inner.try_borrow_mut().ok().map(|mut st| {
                 st.dpi = new_dpi;
                 st.pending_actions.push(ChromeAction::DpiChanged {
                     dpi: new_dpi.round() as u32,
                 });
                 DwmPaletteColors::from_palette(&st.palette)
-            };
+            });
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -1650,7 +1646,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            apply_dwm_chrome_attributes(hwnd, dwm_colors);
+            if let Some(colors) = dwm_colors {
+                apply_dwm_chrome_attributes(hwnd, colors);
+            }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1660,11 +1658,13 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             LRESULT(0)
         }
         WM_THEMECHANGED | WM_SETTINGCHANGE => {
-            let dwm_colors = {
-                let st = inner.borrow();
-                DwmPaletteColors::from_palette(&st.palette)
-            };
-            apply_dwm_chrome_attributes(hwnd, dwm_colors);
+            let dwm_colors = inner
+                .try_borrow()
+                .ok()
+                .map(|st| DwmPaletteColors::from_palette(&st.palette));
+            if let Some(colors) = dwm_colors {
+                apply_dwm_chrome_attributes(hwnd, colors);
+            }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -1678,14 +1678,13 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             const SIZE_MINIMIZED: usize = 1;
             let w = (lparam.0 as usize & 0xFFFF) as u32;
             let h = ((lparam.0 as usize >> 16) & 0xFFFF) as u32;
-            let top_most = {
-                let mut st = inner.borrow_mut();
+            let top_most = inner.try_borrow_mut().ok().is_some_and(|mut st| {
                 st.pending_actions.push(ChromeAction::Resized {
                     width: w,
                     height: h,
                 });
                 st.config.top_most
-            };
+            });
             if top_most && !hwnd.is_invalid() {
                 if wparam.0 == SIZE_MINIMIZED {
                     unsafe {
@@ -1721,20 +1720,20 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_MOUSEMOVE => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let (dpi, cap_h_dip, buttons) = {
-                let st = inner.borrow();
+            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
                     st.dpi,
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
+            }) else {
+                return LRESULT(0);
             };
             let hit =
                 hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
             let mut changed = false;
-            let need_track;
-            {
-                let mut st = inner.borrow_mut();
+            let mut need_track = false;
+            if let Ok(mut st) = inner.try_borrow_mut() {
                 if st.hover_button != hit {
                     st.hover_button = hit;
                     changed = true;
@@ -1767,8 +1766,7 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         }
         WM_MOUSELEAVE => {
             let mut changed = false;
-            {
-                let mut st = inner.borrow_mut();
+            if let Ok(mut st) = inner.try_borrow_mut() {
                 st.tracking_mouse_leave = false;
                 if st.hover_button.is_some() || st.pressed_button.is_some() {
                     st.hover_button = None;
@@ -1789,19 +1787,20 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_LBUTTONDOWN => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let (dpi, cap_h_dip, buttons) = {
-                let st = inner.borrow();
+            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
                     st.dpi,
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
+            }) else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             };
             let hit =
                 hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
             if hit.is_some() {
-                {
-                    inner.borrow_mut().pressed_button = hit;
+                if let Ok(mut st) = inner.try_borrow_mut() {
+                    st.pressed_button = hit;
                 }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1816,17 +1815,21 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_LBUTTONUP => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let (dpi, cap_h_dip, buttons) = {
-                let st = inner.borrow();
+            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
                     st.dpi,
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
+            }) else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             };
             let released_on =
                 hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
-            let down_btn = { inner.borrow_mut().pressed_button.take() };
+            let down_btn = inner
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut st| st.pressed_button.take());
             if down_btn.is_some() {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1854,11 +1857,8 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 is_vk_down(VK_SHIFT),
                 is_vk_down(VK_MENU),
             ) {
-                {
-                    inner
-                        .borrow_mut()
-                        .pending_actions
-                        .push(ChromeAction::BackgroundMinimize);
+                if let Ok(mut st) = inner.try_borrow_mut() {
+                    st.pending_actions.push(ChromeAction::BackgroundMinimize);
                 }
                 if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
                     return res;
@@ -1871,12 +1871,14 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
-            let intercept = inner.borrow().config.intercept_close;
+            let intercept = inner.try_borrow().is_ok_and(|st| st.config.intercept_close);
             if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
                 return res;
             }
             if intercept {
-                inner.borrow_mut().pending_actions.push(ChromeAction::Close);
+                if let Ok(mut st) = inner.try_borrow_mut() {
+                    st.pending_actions.push(ChromeAction::Close);
+                }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1898,7 +1900,10 @@ fn invoke_message_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    let hook = { inner.borrow().message_hook.clone() };
+    let hook = inner
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.message_hook.clone());
     hook.and_then(|h| h(hwnd, msg, wparam, lparam))
 }
 
@@ -1933,17 +1938,15 @@ fn dispatch_caption_button_click(
 ) {
     match btn {
         CaptionButton::BackgroundMinimize => {
-            inner
-                .borrow_mut()
-                .pending_actions
-                .push(ChromeAction::BackgroundMinimize);
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.pending_actions.push(ChromeAction::BackgroundMinimize);
+            }
         }
         CaptionButton::Minimize => {
-            let intercept = {
-                let mut st = inner.borrow_mut();
+            let intercept = inner.try_borrow_mut().ok().is_some_and(|mut st| {
                 st.pending_actions.push(ChromeAction::Minimize);
                 st.config.intercept_minimize
-            };
+            });
             if !intercept {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -1951,15 +1954,14 @@ fn dispatch_caption_button_click(
             }
         }
         CaptionButton::MaximizeRestore => {
-            let can_resize = {
-                let mut st = inner.borrow_mut();
+            let can_resize = inner.try_borrow_mut().ok().is_some_and(|mut st| {
                 if st.config.resizable {
                     st.pending_actions.push(ChromeAction::MaximizeRestore);
                     true
                 } else {
                     false
                 }
-            };
+            });
             if can_resize {
                 let is_max = unsafe { IsZoomed(hwnd).as_bool() };
                 unsafe {
@@ -1968,8 +1970,8 @@ fn dispatch_caption_button_click(
             }
         }
         CaptionButton::Close => {
-            {
-                inner.borrow_mut().pending_actions.push(ChromeAction::Close);
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.pending_actions.push(ChromeAction::Close);
             }
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));

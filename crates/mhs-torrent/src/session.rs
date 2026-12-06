@@ -30,7 +30,7 @@ use sha1::{Digest as _, Sha1};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore, broadcast, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -59,6 +59,9 @@ const MAX_REQUEST_BLOCK_SIZE: usize = 128 * 1024;
 const MAX_PIPELINE_BLOCKS: usize = 16;
 const MAX_WIRE_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACKED_PEERS: usize = 500;
+const MAX_BANNED_PEERS: usize = 2048;
+const MAX_PEER_CLIENT_NAME_BYTES: usize = 128;
+const MAX_GLOBAL_PIECE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DISK_CACHE_HANDLES: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WIRE_IO_TIMEOUT: Duration = Duration::from_secs(25);
@@ -275,7 +278,8 @@ struct TorrentServiceInner {
     config: RwLock<AppConfig>,
     config_tx: watch::Sender<u64>,
     policy: Arc<NetworkPolicyManager>,
-    blocklist: RwLock<PeerBlocklist>,
+    blocklist: RwLock<Arc<PeerBlocklist>>,
+    piece_mem_semaphore: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
     dht_bootstrap_override: RwLock<Vec<SocketAddr>>,
     udp_sockets_opened: AtomicU64,
@@ -283,6 +287,10 @@ struct TorrentServiceInner {
 }
 
 impl TorrentServiceInner {
+    fn blocklist_snapshot(&self) -> Arc<PeerBlocklist> {
+        Arc::clone(&self.blocklist.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn cancel_all_sessions(&self) {
         self.shutdown_token.cancel();
         let entries: Vec<Arc<SessionEntry>> = {
@@ -319,7 +327,8 @@ impl TorrentService {
             config: RwLock::new(config),
             config_tx,
             policy,
-            blocklist: RwLock::new(PeerBlocklist::new()),
+            blocklist: RwLock::new(Arc::new(PeerBlocklist::new())),
+            piece_mem_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_PIECE_MEMORY_BYTES)),
             sessions: Mutex::new(HashMap::new()),
             dht_bootstrap_override: RwLock::new(Vec::new()),
             udp_sockets_opened: AtomicU64::new(0),
@@ -361,7 +370,7 @@ impl TorrentService {
             .inner()
             .blocklist
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = blocklist;
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(blocklist);
     }
 
     /// Sets explicit DHT bootstrap endpoints (used for isolated local BEP-5 DHT tests).
@@ -3152,11 +3161,7 @@ async fn announce_all_trackers(
         return (Vec::new(), Vec::new());
     }
 
-    let blocklist = inner
-        .blocklist
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let blocklist = inner.blocklist_snapshot();
 
     let mut handles = Vec::new();
     for tr in trackers.into_iter().take(16) {
@@ -3169,7 +3174,7 @@ async fn announce_all_trackers(
         let event_s = params.event.to_string();
         let inner_c = inner.clone();
         let priv_c = privacy.clone();
-        let bl = blocklist.clone();
+        let bl = Arc::clone(&blocklist);
 
         if tr
             .get(..7)
@@ -3236,6 +3241,7 @@ async fn announce_all_trackers(
 async fn query_dht_peers(
     info_hash: &[u8; 20],
     listen_port: u16,
+    allow_announce: bool,
     inner: &TorrentServiceInner,
     privacy: &SwarmPrivacyPolicy,
     cancel: &CancellationToken,
@@ -3247,11 +3253,7 @@ async fn query_dht_peers(
         return Vec::new();
     };
     let loopback_policy = inner.policy.resolver().loopback_policy();
-    let blocklist = inner
-        .blocklist
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let blocklist = inner.blocklist_snapshot();
 
     let mut frontier: Vec<SocketAddr> = inner
         .dht_bootstrap_override
@@ -3374,7 +3376,7 @@ async fn query_dht_peers(
         frontier = next_frontier;
     }
 
-    if listen_port > 0 && !cancel.is_cancelled() {
+    if allow_announce && listen_port > 0 && !cancel.is_cancelled() {
         for (idx, (ep, tok)) in tokens.into_iter().take(8).enumerate() {
             let tx = [b'a', idx as u8];
             let pkt = build_dht_announce_peer(&tx, &self_node_id, info_hash, listen_port, &tok);
@@ -3492,11 +3494,29 @@ fn validate_peer_handshake(peer_hs: &[u8; 68], expected_info_hash: &[u8; 20]) ->
         && &peer_hs[28..48] == expected_info_hash
 }
 
+fn sanitize_peer_client_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_PEER_CLIENT_NAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn piece_memory_permits(byte_len: usize) -> u32 {
+    byte_len.clamp(1, MAX_GLOBAL_PIECE_MEMORY_BYTES) as u32
+}
+
 fn decode_peer_client_name(peer_hs: &[u8; 68]) -> String {
     if peer_hs[48] == b'-' && peer_hs[55] == b'-' {
         let code = String::from_utf8_lossy(&peer_hs[49..51]);
         let ver = String::from_utf8_lossy(&peer_hs[51..55]);
-        return match code.as_ref() {
+        let raw = match code.as_ref() {
             "qB" => format!("qBittorrent {ver}"),
             "TR" => format!("Transmission {ver}"),
             "UT" => format!("uTorrent {ver}"),
@@ -3505,6 +3525,10 @@ fn decode_peer_client_name(peer_hs: &[u8; 68]) -> String {
             "MH" => format!("MHS Download Manager {ver}"),
             _ => format!("{code} {ver}"),
         };
+        let clean = sanitize_peer_client_name(&raw);
+        if !clean.is_empty() {
+            return clean;
+        }
     }
     "BitTorrent Peer".to_string()
 }
@@ -3951,12 +3975,7 @@ impl SessionRuntime {
         if listen_port > 0 && addr.port() == listen_port && addr.ip().is_loopback() {
             return;
         }
-        let bl = self
-            .inner
-            .blocklist
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let bl = self.inner.blocklist_snapshot();
         if !is_peer_ip_allowed(
             addr.ip(),
             self.inner.policy.resolver().loopback_policy(),
@@ -3993,6 +4012,12 @@ impl SessionRuntime {
 
     fn ban_peer(&self, addr: SocketAddr) {
         let mut pool = self.peer_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.banned.len() >= MAX_BANNED_PEERS
+            && !pool.banned.contains(&addr)
+            && let Some(evict) = pool.banned.iter().next().copied()
+        {
+            pool.banned.remove(&evict);
+        }
         pool.banned.insert(addr);
     }
 
@@ -4033,8 +4058,8 @@ impl SessionRuntime {
         }
     }
 
-    fn flush_btstate(&self, force: bool, seeding_elapsed_secs: u64) {
-        let Some(ref path) = self.state_file_path else {
+    async fn flush_btstate(self: &Arc<Self>, force: bool, seeding_elapsed_secs: u64) {
+        let Some(path) = self.state_file_path.clone() else {
             return;
         };
         if !force {
@@ -4046,33 +4071,45 @@ impl SessionRuntime {
                 return;
             }
         }
-        let _guard = self
-            .state_flush_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *self
-            .last_state_flush
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let rt = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = rt
+                .state_flush_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !force {
+                let last = *rt
+                    .last_state_flush
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if last.elapsed() < Duration::from_secs(2) {
+                    return;
+                }
+            }
+            *rt.last_state_flush
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
 
-        let done = self.tracker.done_snapshot();
-        let (uploaded_bytes, downloaded_bytes) = {
-            let t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            (t.uploaded_bytes, t.downloaded_bytes)
-        };
-        let mut st = TorrentBtState::new(&self.meta.info_hash_hex, self.meta.piece_count);
-        st.piece_bitfield = done;
-        st.selected_files = self
-            .meta
-            .files
-            .iter()
-            .filter(|f| f.selected && !f.is_padding_file)
-            .map(|f| f.index)
-            .collect();
-        st.uploaded_bytes = uploaded_bytes;
-        st.downloaded_bytes = downloaded_bytes;
-        st.seeding_elapsed_secs = seeding_elapsed_secs;
-        let _ = st.save(path);
+            let done = rt.tracker.done_snapshot();
+            let (uploaded_bytes, downloaded_bytes) = {
+                let t = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                (t.uploaded_bytes, t.downloaded_bytes)
+            };
+            let mut st = TorrentBtState::new(&rt.meta.info_hash_hex, rt.meta.piece_count);
+            st.piece_bitfield = done;
+            st.selected_files = rt
+                .meta
+                .files
+                .iter()
+                .filter(|f| f.selected && !f.is_padding_file)
+                .map(|f| f.index)
+                .collect();
+            st.uploaded_bytes = uploaded_bytes;
+            st.downloaded_bytes = downloaded_bytes;
+            st.seeding_elapsed_secs = seeding_elapsed_secs;
+            let _ = st.save(&path);
+        })
+        .await;
     }
 
     fn publish_snapshot(&self) {
@@ -4597,7 +4634,7 @@ async fn run_session_lifecycle(
         {
             drop(initial_listener.take());
             if tracker.has_unfinished() {
-                runtime.flush_btstate(true, 0);
+                runtime.flush_btstate(true, 0).await;
             }
             storage.close_all();
             {
@@ -4615,7 +4652,7 @@ async fn run_session_lifecycle(
             Err(e) => {
                 drop(initial_listener.take());
                 if tracker.has_unfinished() {
-                    runtime.flush_btstate(true, 0);
+                    runtime.flush_btstate(true, 0).await;
                 }
                 storage.close_all();
                 {
@@ -4654,7 +4691,7 @@ async fn run_session_lifecycle(
                     }
                     Err(e) => {
                         if tracker.has_unfinished() {
-                            runtime.flush_btstate(true, 0);
+                            runtime.flush_btstate(true, 0).await;
                         }
                         storage.close_all();
                         {
@@ -4738,9 +4775,12 @@ async fn run_session_lifecycle(
                 let dht_done_c = dht_done.clone();
                 let priv_d = privacy.clone();
                 Some(tokio::spawn(async move {
+                    let allow_announce =
+                        !rt_d.meta.is_private && !rt_d.meta.is_magnet_pending_metadata;
                     let peers = query_dht_peers(
                         &rt_d.meta.info_hash_bytes,
                         listen_port,
+                        allow_announce,
                         &rt_d.inner,
                         &priv_d,
                         &dl_c,
@@ -4874,7 +4914,7 @@ async fn run_session_lifecycle(
                 let _ = ah.await;
             }
             if tracker.has_unfinished() {
-                runtime.flush_btstate(true, 0);
+                runtime.flush_btstate(true, 0).await;
             }
             storage.close_all();
             {
@@ -4892,7 +4932,7 @@ async fn run_session_lifecycle(
             if let Some(ah) = accept_handle {
                 let _ = ah.await;
             }
-            runtime.flush_btstate(true, 0);
+            runtime.flush_btstate(true, 0).await;
             storage.close_all();
             {
                 let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -5119,30 +5159,11 @@ async fn resolve_magnet_metadata(
         }
     }
 
-    if ctx.privacy.dht_enabled {
-        let dht_peers = query_dht_peers(
-            &meta.info_hash_bytes,
-            ctx.listen_port,
-            ctx.inner,
-            ctx.privacy,
-            ctx.cancel,
-        )
-        .await;
-        for ep in dht_peers {
-            if seen.insert(ep) {
-                candidates.push(ep);
-            }
-        }
-    }
-
-    let blocklist = ctx
-        .inner
-        .blocklist
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-
+    let blocklist = ctx.inner.blocklist_snapshot();
     let mut won_info: Option<Vec<u8>> = None;
+
+    // Phase 1: Try explicit `direct_peers`, `x.pe` hints, and `tr=` tracker peers BEFORE touching
+    // public DHT so private torrents resolved via magnet trackers/peers never leak their infohash.
     for ep in candidates {
         if ctx.cancel.is_cancelled() {
             return Err(MhsError::Cancelled);
@@ -5154,6 +5175,38 @@ async fn resolve_magnet_metadata(
             }
             Ok(None) => {}
             Err(e) => return Err(e),
+        }
+    }
+
+    // Phase 2: Fall back to read-only DHT `get_peers` (suppressing `announce_peer` until metadata
+    // is received and confirms `private != 1`) only if trackers and direct/x.pe peers did not yield
+    // metadata.
+    if won_info.is_none() && ctx.privacy.dht_enabled {
+        let dht_peers = query_dht_peers(
+            &meta.info_hash_bytes,
+            ctx.listen_port,
+            false,
+            ctx.inner,
+            ctx.privacy,
+            ctx.cancel,
+        )
+        .await;
+        for ep in dht_peers {
+            if !seen.insert(ep) {
+                continue;
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(MhsError::Cancelled);
+            }
+            match fetch_magnet_metadata_from_peer(ep, &meta.info_hash_bytes, ctx, &blocklist).await
+            {
+                Ok(Some(raw_info)) => {
+                    won_info = Some(raw_info);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -5177,11 +5230,31 @@ async fn run_webseed_worker(
     let mut consecutive_failures = 0usize;
     let sequential = rt.req.sequential || rt.cfg_snapshot().torrent_sequential_default;
 
+    let max_piece_bytes = rt.meta.piece_length.min(rt.meta.total_size_bytes.max(1)) as usize;
+
     while !cancel.is_cancelled() {
+        if !rt.tracker.has_unfinished() {
+            break;
+        }
+        let mem_permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            res = rt
+                .inner
+                .piece_mem_semaphore
+                .clone()
+                .acquire_many_owned(piece_memory_permits(max_piece_bytes)) => {
+                match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            }
+        };
         let Some((p_idx, _)) =
             rt.tracker
                 .claim_piece(None, sequential, rt.req.first_last_piece_priority, 0)
         else {
+            drop(mem_permit);
             break;
         };
 
@@ -5193,11 +5266,12 @@ async fn run_webseed_worker(
                 let storage = rt.storage.clone();
                 let write_res =
                     tokio::task::spawn_blocking(move || storage.write_piece(p_idx, &data)).await;
+                drop(mem_permit);
                 match write_res {
                     Ok(Ok(())) => {
                         rt.tracker.mark_piece_done(p_idx);
                         rt.record_downloaded_bytes(byte_len);
-                        rt.flush_btstate(false, 0);
+                        rt.flush_btstate(false, 0).await;
                         rt.publish_snapshot();
                     }
                     Ok(Err(e)) => {
@@ -5213,10 +5287,12 @@ async fn run_webseed_worker(
             Err(
                 e @ (MhsError::SsrfBlocked(_) | MhsError::VpnKillSwitch(_) | MhsError::Cancelled),
             ) => {
+                drop(mem_permit);
                 rt.tracker.release_in_flight(p_idx);
                 return Err(e);
             }
             Err(e) => {
+                drop(mem_permit);
                 rt.tracker.release_in_flight(p_idx);
                 consecutive_failures += 1;
                 if consecutive_failures >= 3 {
@@ -5287,12 +5363,7 @@ async fn run_outbound_peer_worker(
         };
         idle_since = None;
 
-        let bl = rt
-            .inner
-            .blocklist
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let bl = rt.inner.blocklist_snapshot();
         let cfg = rt.cfg_snapshot();
         let privacy = rt.privacy_snapshot();
         let Ok(stream) = dial_peer_tcp(peer_ep, &cfg, &rt.inner.policy, &privacy, &bl).await else {
@@ -5334,7 +5405,7 @@ async fn run_inbound_accept_loop(
                 let Ok((stream, remote_addr)) = accepted else {
                     break;
                 };
-                let bl = rt.inner.blocklist.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let bl = rt.inner.blocklist_snapshot();
                 if !is_peer_ip_allowed(remote_addr.ip(), rt.inner.policy.resolver().loopback_policy(), &bl) {
                     drop(stream);
                     continue;
@@ -5455,6 +5526,15 @@ async fn handle_peer_stream(
     {
         let mut t = rt.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         t.active_peers = t.active_peers.saturating_sub(1);
+        if rt.tracker.has_unfinished() || t.is_seeding {
+            t.peers.remove(&ep_str);
+        }
+    }
+    {
+        let mut pool = rt.peer_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.banned.contains(&peer_ep) && pool.known.len() >= MAX_TRACKED_PEERS {
+            pool.known.remove(&peer_ep);
+        }
     }
     rt.publish_snapshot();
 }
@@ -5510,12 +5590,17 @@ async fn run_peer_wire_loop(
     let mut peer_down_bytes = 0u64;
     let mut peer_up_bytes = 0u64;
     let mut peer_info_received = false;
+    let mut peer_have_count: usize = 0;
+    let total_pieces = peer_has.len();
+    let mut last_up_emit: Option<Instant> = None;
 
+    let max_piece_bytes = rt.meta.piece_length.min(rt.meta.total_size_bytes.max(1)) as usize;
     let mut claimed_piece: Option<usize> = None;
     let mut claimed_endgame = false;
     let mut piece_size = 0usize;
     let mut block_count = 0usize;
     let mut piece_buf: Vec<u8> = Vec::new();
+    let mut piece_mem_permit: Option<(OwnedSemaphorePermit, usize)> = None;
     let mut block_requested: Vec<bool> = Vec::new();
     let mut block_received: Vec<bool> = Vec::new();
     let mut blocks_done = 0usize;
@@ -5534,12 +5619,11 @@ async fn run_peer_wire_loop(
     let mut rx_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut last_rx = tokio::time::Instant::now();
 
-    let emit_peer = |client: &str, down: u64, up: u64, choking: bool, ph: &[bool]| {
-        let have_cnt = ph.iter().filter(|&&b| b).count();
-        let pct = if ph.is_empty() {
+    let emit_peer = |client: &str, down: u64, up: u64, choking: bool, have_cnt: usize| {
+        let pct = if total_pieces == 0 {
             0.0
         } else {
-            have_cnt as f64 * 100.0 / ph.len() as f64
+            have_cnt as f64 * 100.0 / total_pieces as f64
         };
         rt.upsert_peer_telemetry(TorrentPeerTelemetry {
             endpoint: ep_str.to_string(),
@@ -5558,7 +5642,7 @@ async fn run_peer_wire_loop(
             progress_percent: pct,
         });
     };
-    emit_peer(&peer_client, 0, 0, peer_choking, peer_has);
+    emit_peer(&peer_client, 0, 0, peer_choking, peer_have_count);
 
     let result = 'wire: loop {
         // Parse all complete length-prefixed wire frames currently buffered in `rx_buf`
@@ -5582,14 +5666,15 @@ async fn run_peer_wire_loop(
                             peer_choking = true;
                             if let Some(p_idx) = claimed_piece.take() {
                                 rt.tracker.release_in_flight(p_idx);
-                                piece_buf.clear();
                             }
+                            drop(std::mem::take(&mut piece_buf));
+                            drop(piece_mem_permit.take());
                             emit_peer(
                                 &peer_client,
                                 peer_down_bytes,
                                 peer_up_bytes,
                                 peer_choking,
-                                peer_has,
+                                peer_have_count,
                             );
                         }
                         1 => {
@@ -5599,7 +5684,7 @@ async fn run_peer_wire_loop(
                                 peer_down_bytes,
                                 peer_up_bytes,
                                 peer_choking,
-                                peer_has,
+                                peer_have_count,
                             );
                         }
                         2 => {
@@ -5616,6 +5701,7 @@ async fn run_peer_wire_loop(
                             if p < peer_has.len() {
                                 if !peer_has[p] {
                                     peer_has[p] = true;
+                                    peer_have_count += 1;
                                     rt.tracker.increment_availability(p);
                                 }
                                 peer_info_received = true;
@@ -5641,12 +5727,14 @@ async fn run_peer_wire_loop(
                                 rt.tracker.remove_peer_availability(peer_has);
                                 peer_has.fill(false);
                             }
+                            peer_have_count = 0;
                             for (p, slot) in peer_has.iter_mut().enumerate() {
                                 let byte_idx = p >> 3;
                                 if byte_idx < payload.len()
                                     && ((payload[byte_idx] >> (7 - (p & 7))) & 1) != 0
                                 {
                                     *slot = true;
+                                    peer_have_count += 1;
                                 }
                             }
                             rt.tracker.add_peer_availability(peer_has);
@@ -5672,7 +5760,7 @@ async fn run_peer_wire_loop(
                                 peer_down_bytes,
                                 peer_up_bytes,
                                 peer_choking,
-                                peer_has,
+                                peer_have_count,
                             );
                         }
                         6 if payload.len() >= 12 => {
@@ -5696,30 +5784,34 @@ async fn run_peer_wire_loop(
                                 .and_then(|r| r.ok())
                                 .flatten();
                                 if let Some(slice) = slice_opt {
-                                    let mut p_msg = Vec::with_capacity(8 + slice.len());
-                                    p_msg.extend_from_slice(&(req_p as u32).to_be_bytes());
-                                    p_msg.extend_from_slice(&(req_begin as u32).to_be_bytes());
-                                    p_msg.extend_from_slice(&slice);
-                                    if let Err(e) = write_wire_all(
-                                        &mut tx,
-                                        &frame_wire_message(7, None, &p_msg),
-                                        cancel,
-                                    )
-                                    .await
-                                    {
+                                    let msg_len = (9 + slice.len()) as u32;
+                                    let mut frame = Vec::with_capacity(13 + slice.len());
+                                    frame.extend_from_slice(&msg_len.to_be_bytes());
+                                    frame.push(7);
+                                    frame.extend_from_slice(&(req_p as u32).to_be_bytes());
+                                    frame.extend_from_slice(&(req_begin as u32).to_be_bytes());
+                                    frame.extend_from_slice(&slice);
+                                    if let Err(e) = write_wire_all(&mut tx, &frame, cancel).await {
                                         parse_err = Some(e);
                                         break;
                                     }
                                     peer_up_bytes =
                                         peer_up_bytes.saturating_add(slice.len() as u64);
                                     rt.record_uploaded_bytes(slice.len() as u64);
-                                    emit_peer(
-                                        &peer_client,
-                                        peer_down_bytes,
-                                        peer_up_bytes,
-                                        peer_choking,
-                                        peer_has,
-                                    );
+                                    let now = Instant::now();
+                                    if last_up_emit.is_none_or(|prev| {
+                                        now.saturating_duration_since(prev)
+                                            >= Duration::from_millis(250)
+                                    }) {
+                                        last_up_emit = Some(now);
+                                        emit_peer(
+                                            &peer_client,
+                                            peer_down_bytes,
+                                            peer_up_bytes,
+                                            peer_choking,
+                                            peer_have_count,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -5752,40 +5844,55 @@ async fn run_peer_wire_loop(
                                     if blocks_done >= block_count {
                                         claimed_piece = None;
                                         let completed = std::mem::take(&mut piece_buf);
-                                        if verify_piece_sha1(&rt.meta, p_idx, &completed) {
-                                            let storage = rt.storage.clone();
-                                            match tokio::task::spawn_blocking(move || {
-                                                storage.write_piece(p_idx, &completed)
-                                            })
-                                            .await
-                                            {
-                                                Ok(Ok(())) => {}
-                                                Ok(Err(e)) => {
-                                                    parse_err = Some(e);
-                                                    break;
-                                                }
-                                                Err(e) => {
-                                                    parse_err = Some(MhsError::Internal(format!(
-                                                        "disk write panicked: {e}"
-                                                    )));
-                                                    break;
-                                                }
+                                        let rt_bg = Arc::clone(rt);
+                                        match tokio::task::spawn_blocking(move || {
+                                            if !verify_piece_sha1(&rt_bg.meta, p_idx, &completed) {
+                                                return Ok::<(bool, Vec<u8>), MhsError>((
+                                                    false, completed,
+                                                ));
                                             }
-                                            rt.tracker.mark_piece_done(p_idx);
-                                            rt.flush_btstate(false, 0);
-                                            rt.publish_snapshot();
-                                            emit_peer(
-                                                &peer_client,
-                                                peer_down_bytes,
-                                                peer_up_bytes,
-                                                peer_choking,
-                                                peer_has,
-                                            );
-                                        } else {
-                                            rt.tracker.release_in_flight(p_idx);
-                                            rt.ban_peer(peer_ep);
-                                            graceful_exit = true;
-                                            break;
+                                            rt_bg.storage.write_piece(p_idx, &completed)?;
+                                            Ok((true, completed))
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok((true, returned_buf))) => {
+                                                piece_buf = returned_buf;
+                                                rt.tracker.mark_piece_done(p_idx);
+                                                rt.flush_btstate(false, 0).await;
+                                                rt.publish_snapshot();
+                                                emit_peer(
+                                                    &peer_client,
+                                                    peer_down_bytes,
+                                                    peer_up_bytes,
+                                                    peer_choking,
+                                                    peer_have_count,
+                                                );
+                                            }
+                                            Ok(Ok((false, _))) => {
+                                                drop(std::mem::take(&mut piece_buf));
+                                                drop(piece_mem_permit.take());
+                                                rt.tracker.release_in_flight(p_idx);
+                                                rt.ban_peer(peer_ep);
+                                                graceful_exit = true;
+                                                break;
+                                            }
+                                            Ok(Err(e)) => {
+                                                drop(std::mem::take(&mut piece_buf));
+                                                drop(piece_mem_permit.take());
+                                                rt.tracker.release_in_flight(p_idx);
+                                                parse_err = Some(e);
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                drop(std::mem::take(&mut piece_buf));
+                                                drop(piece_mem_permit.take());
+                                                rt.tracker.release_in_flight(p_idx);
+                                                parse_err = Some(MhsError::Internal(format!(
+                                                    "disk write panicked: {e}"
+                                                )));
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -5796,6 +5903,7 @@ async fn run_peer_wire_loop(
                                 rt.tracker.remove_peer_availability(peer_has);
                             }
                             peer_has.fill(true);
+                            peer_have_count = peer_has.len();
                             rt.tracker.add_peer_availability(peer_has);
                             *peer_has_added_avail = true;
                             peer_info_received = true;
@@ -5819,7 +5927,7 @@ async fn run_peer_wire_loop(
                                 peer_down_bytes,
                                 peer_up_bytes,
                                 peer_choking,
-                                peer_has,
+                                peer_have_count,
                             );
                         }
                         15 => {
@@ -5860,7 +5968,8 @@ async fn run_peer_wire_loop(
                                     if let Some(v) = d
                                         .dict_get_str("v")
                                         .and_then(BencodeNode::as_str_lossy)
-                                        .filter(|s| !s.trim().is_empty())
+                                        .map(|s| sanitize_peer_client_name(&s))
+                                        .filter(|s| !s.is_empty())
                                     {
                                         peer_client = v;
                                     }
@@ -5876,12 +5985,7 @@ async fn run_peer_wire_loop(
                             } else if ext_id == 1 && rt.privacy_snapshot().pex_enabled {
                                 // BEP-11 ut_pex strictly disabled on BEP-27 private torrents!
                                 if let Ok((pex, _)) = parse_bencode_lenient_prefix(rest) {
-                                    let bl = rt
-                                        .inner
-                                        .blocklist
-                                        .read()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone();
+                                    let bl = rt.inner.blocklist_snapshot();
                                     let loopback_policy =
                                         rt.inner.policy.resolver().loopback_policy();
                                     let mut pex_peers = Vec::new();
@@ -5955,39 +6059,78 @@ async fn run_peer_wire_loop(
         // Claim and pipeline block requests when unchoked and peer has advertised pieces.
         if !peer_choking && peer_info_received && rt.tracker.has_unfinished() {
             if claimed_piece.is_none() {
-                if let Some((p_idx, is_endgame)) = rt.tracker.claim_piece(
-                    Some(peer_has),
-                    sequential,
-                    first_last,
-                    usize::from(peer_ep.port()).wrapping_add(worker_slot),
-                ) {
-                    let p_sz = rt.storage.piece_size(p_idx);
-                    if p_sz > 0 {
-                        claimed_piece = Some(p_idx);
-                        claimed_endgame = is_endgame;
-                        piece_size = p_sz;
-                        block_count = p_sz.div_ceil(BLOCK_SIZE);
-                        piece_buf = vec![0u8; p_sz];
-                        block_requested = vec![false; block_count];
-                        block_received = vec![false; block_count];
-                        blocks_done = 0;
-                        outstanding_blocks = 0;
+                if rt.tracker.has_any_needed_for_peer(peer_has) {
+                    let need_permit = piece_mem_permit
+                        .as_ref()
+                        .is_none_or(|(_, covered)| *covered < max_piece_bytes);
+                    if need_permit {
+                        drop(std::mem::take(&mut piece_buf));
+                        drop(piece_mem_permit.take());
+                        let permits = piece_memory_permits(max_piece_bytes);
+                        let permit = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break 'wire Ok(()),
+                            res = rt.inner.piece_mem_semaphore.clone().acquire_many_owned(permits) => {
+                                match res {
+                                    Ok(p) => p,
+                                    Err(_) => break 'wire Ok(()),
+                                }
+                            }
+                        };
+                        piece_mem_permit = Some((permit, max_piece_bytes));
+                    }
+
+                    if let Some((p_idx, is_endgame)) = rt.tracker.claim_piece(
+                        Some(peer_has),
+                        sequential,
+                        first_last,
+                        usize::from(peer_ep.port()).wrapping_add(worker_slot),
+                    ) {
+                        let p_sz = rt.storage.piece_size(p_idx);
+                        if p_sz > 0 {
+                            claimed_piece = Some(p_idx);
+                            claimed_endgame = is_endgame;
+                            piece_size = p_sz;
+                            block_count = p_sz.div_ceil(BLOCK_SIZE);
+                            piece_buf.resize(p_sz, 0);
+                            block_requested.clear();
+                            block_requested.resize(block_count, false);
+                            block_received.clear();
+                            block_received.resize(block_count, false);
+                            blocks_done = 0;
+                            outstanding_blocks = 0;
+                        } else {
+                            rt.tracker.release_in_flight(p_idx);
+                            drop(std::mem::take(&mut piece_buf));
+                            drop(piece_mem_permit.take());
+                        }
                     } else {
-                        rt.tracker.release_in_flight(p_idx);
+                        drop(std::mem::take(&mut piece_buf));
+                        drop(piece_mem_permit.take());
+                        let want = rt.tracker.has_any_needed_for_peer(peer_has);
+                        if want != we_are_interested {
+                            we_are_interested = want;
+                            let id = if want { 2 } else { 3 };
+                            write_wire_all(&mut tx, &frame_wire_message(id, None, &[]), cancel)
+                                .await?;
+                        }
                     }
                 } else {
-                    let want = rt.tracker.has_any_needed_for_peer(peer_has);
-                    if want != we_are_interested {
-                        we_are_interested = want;
-                        let id = if want { 2 } else { 3 };
-                        write_wire_all(&mut tx, &frame_wire_message(id, None, &[]), cancel).await?;
+                    drop(std::mem::take(&mut piece_buf));
+                    drop(piece_mem_permit.take());
+                    if we_are_interested {
+                        we_are_interested = false;
+                        write_wire_all(&mut tx, &frame_wire_message(3, None, &[]), cancel).await?;
                     }
                 }
             }
 
             if let Some(p_idx) = claimed_piece {
+                let mut req_batch = [0u8; MAX_PIPELINE_BLOCKS * 17];
+                let mut batch_len = 0usize;
                 for b_idx in 0..block_count {
-                    if outstanding_blocks >= MAX_PIPELINE_BLOCKS {
+                    if outstanding_blocks >= MAX_PIPELINE_BLOCKS || batch_len + 17 > req_batch.len()
+                    {
                         break;
                     }
                     if block_received[b_idx] || block_requested[b_idx] {
@@ -5995,16 +6138,23 @@ async fn run_peer_wire_loop(
                     }
                     let blk_off = b_idx * BLOCK_SIZE;
                     let blk_len = BLOCK_SIZE.min(piece_size - blk_off);
-                    let mut req_payload = [0u8; 12];
-                    req_payload[0..4].copy_from_slice(&(p_idx as u32).to_be_bytes());
-                    req_payload[4..8].copy_from_slice(&(blk_off as u32).to_be_bytes());
-                    req_payload[8..12].copy_from_slice(&(blk_len as u32).to_be_bytes());
-                    write_wire_all(&mut tx, &frame_wire_message(6, None, &req_payload), cancel)
-                        .await?;
+                    let slot = &mut req_batch[batch_len..batch_len + 17];
+                    slot[0..4].copy_from_slice(&13u32.to_be_bytes());
+                    slot[4] = 6;
+                    slot[5..9].copy_from_slice(&(p_idx as u32).to_be_bytes());
+                    slot[9..13].copy_from_slice(&(blk_off as u32).to_be_bytes());
+                    slot[13..17].copy_from_slice(&(blk_len as u32).to_be_bytes());
+                    batch_len += 17;
                     block_requested[b_idx] = true;
                     outstanding_blocks += 1;
                 }
+                if batch_len > 0 {
+                    write_wire_all(&mut tx, &req_batch[..batch_len], cancel).await?;
+                }
             }
+        } else if claimed_piece.is_none() && piece_mem_permit.is_some() {
+            drop(std::mem::take(&mut piece_buf));
+            drop(piece_mem_permit.take());
         }
 
         let avail = (MAX_WIRE_MESSAGE_BYTES + 4).saturating_sub(rx_buf.len());
@@ -6053,7 +6203,8 @@ async fn run_peer_wire_loop(
                         }
                     }
                     claimed_piece = None;
-                    piece_buf.clear();
+                    drop(std::mem::take(&mut piece_buf));
+                    drop(piece_mem_permit.take());
                 }
             }
             read_res = limited.read_buf(&mut rx_buf) => {
@@ -6072,4 +6223,43 @@ async fn run_peer_wire_loop(
         rt.tracker.release_in_flight(p_idx);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_peer_client_name_strips_controls_and_truncates_to_128_bytes() {
+        let dirty = "  qBittorrent\r\n\x00\x07\x1b[31m/5.0\u{0085}  ";
+        let clean = sanitize_peer_client_name(dirty);
+        assert_eq!(clean, "qBittorrent[31m/5.0");
+        assert!(clean.len() <= MAX_PEER_CLIENT_NAME_BYTES);
+
+        let long_ascii = "A".repeat(512);
+        assert_eq!(
+            sanitize_peer_client_name(&long_ascii).len(),
+            MAX_PEER_CLIENT_NAME_BYTES
+        );
+
+        // 3-byte UTF-8 chars: 43 * 3 = 129 bytes -> must truncate cleanly at 42 * 3 = 126 bytes
+        let long_utf8 = "\u{2603}".repeat(60);
+        let trunc = sanitize_peer_client_name(&long_utf8);
+        assert_eq!(trunc.len(), 126);
+        assert!(trunc.len() <= MAX_PEER_CLIENT_NAME_BYTES);
+    }
+
+    #[test]
+    fn piece_memory_permits_clamps_to_global_64_mib_budget() {
+        assert_eq!(piece_memory_permits(0), 1);
+        assert_eq!(piece_memory_permits(262_144), 262_144);
+        assert_eq!(
+            piece_memory_permits(MAX_GLOBAL_PIECE_MEMORY_BYTES),
+            MAX_GLOBAL_PIECE_MEMORY_BYTES as u32
+        );
+        assert_eq!(
+            piece_memory_permits(MAX_GLOBAL_PIECE_MEMORY_BYTES * 4),
+            MAX_GLOBAL_PIECE_MEMORY_BYTES as u32
+        );
+    }
 }

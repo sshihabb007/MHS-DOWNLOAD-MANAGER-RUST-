@@ -60,6 +60,8 @@ pub const MAX_REMOTE_TORRENT_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CONCURRENT_REMOTE_CONNECTIONS: usize = 32;
 /// Maximum failed `/api/pair` attempts per IP within 60 seconds (`5`).
 pub const MAX_PAIR_ATTEMPTS_PER_MINUTE: usize = 5;
+/// Maximum consecutive failed `/api/pair` attempts across all IPs before invalidating the active pairing code (`20`).
+pub const MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES: usize = 20;
 
 const MAX_TRACKED_RATE_LIMIT_IPS: usize = 2048;
 const MAX_STORED_REMOTE_TORRENTS: usize = 32;
@@ -158,29 +160,23 @@ struct LocalHostsCache {
 
 struct PairRateLimiter {
     failed_by_ip: HashMap<String, Vec<Instant>>,
+    global_consecutive_failures: usize,
+    last_failed_code: String,
 }
 
 impl PairRateLimiter {
     fn new() -> Self {
         Self {
             failed_by_ip: HashMap::new(),
+            global_consecutive_failures: 0,
+            last_failed_code: String::new(),
         }
     }
 
-    fn is_limited(&mut self, ip_key: &str) -> bool {
-        let now = Instant::now();
-        let Some(hits) = self.failed_by_ip.get_mut(ip_key) else {
-            return false;
-        };
-        hits.retain(|&ts| now.saturating_duration_since(ts) <= RATE_LIMIT_WINDOW);
-        if hits.is_empty() {
-            self.failed_by_ip.remove(ip_key);
-            return false;
-        }
-        hits.len() >= MAX_PAIR_ATTEMPTS_PER_MINUTE
-    }
-
-    fn record_failure(&mut self, ip_key: &str) {
+    /// Atomically checks the per-IP rate limit and reserves an attempt slot BEFORE reading the
+    /// request body, preventing concurrent-burst TOCTOU bypasses. Successful pairings call
+    /// [`Self::release_success`] to free their slot and reset global failures.
+    fn try_reserve_attempt(&mut self, ip_key: &str) -> Option<Instant> {
         let now = Instant::now();
         if self.failed_by_ip.len() > 256 {
             self.failed_by_ip.retain(|_, hits| {
@@ -200,7 +196,46 @@ impl PairRateLimiter {
         }
         let hits = self.failed_by_ip.entry(ip_key.to_string()).or_default();
         hits.retain(|&ts| now.saturating_duration_since(ts) <= RATE_LIMIT_WINDOW);
+        if hits.len() >= MAX_PAIR_ATTEMPTS_PER_MINUTE {
+            return None;
+        }
         hits.push(now);
+        Some(now)
+    }
+
+    fn release_success(&mut self, ip_key: &str, reserved_at: Instant) {
+        if let Some(hits) = self.failed_by_ip.get_mut(ip_key) {
+            if let Some(pos) = hits.iter().rposition(|&ts| ts == reserved_at) {
+                hits.remove(pos);
+            }
+            if hits.is_empty() {
+                self.failed_by_ip.remove(ip_key);
+            }
+        }
+        self.global_consecutive_failures = 0;
+        self.last_failed_code.clear();
+    }
+
+    /// Increments the global consecutive failure counter for `active_code` across all IPs.
+    /// Returns `true` when [`MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES`] is reached and the active
+    /// pairing code must be invalidated.
+    fn record_global_failure(&mut self, active_code: &str) -> bool {
+        let code_trimmed = active_code.trim();
+        if code_trimmed.is_empty() {
+            return false;
+        }
+        if !constant_time_str_eq(&self.last_failed_code, code_trimmed) {
+            self.last_failed_code = code_trimmed.to_string();
+            self.global_consecutive_failures = 0;
+        }
+        self.global_consecutive_failures = self.global_consecutive_failures.saturating_add(1);
+        if self.global_consecutive_failures >= MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES {
+            self.global_consecutive_failures = 0;
+            self.last_failed_code.clear();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -507,24 +542,24 @@ async fn handle_remote_request(
     }
 
     if path == "/api/pair" && req.method() == Method::POST {
-        let is_limited = state
+        let reserved_at = state
             .rate_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_limited(&remote_ip);
-        if is_limited {
+            .try_reserve_attempt(&remote_ip);
+        let Some(reserved_at) = reserved_at else {
             return remote_json_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 r#"{"ok":false,"error":"Too many failed pairing attempts. Try again in 60 seconds."}"#,
                 cors_ref,
             );
-        }
+        };
 
         let body_bytes = match read_remote_body(req, MAX_REMOTE_JSON_BODY_BYTES, &state).await {
             Ok(b) => b,
             Err(resp) => return with_cors(resp, cors_ref),
         };
-        return handle_pair(&state, &remote_ip, &body_bytes, cors_ref);
+        return handle_pair(&state, &remote_ip, reserved_at, &body_bytes, cors_ref);
     }
 
     // Validate Bearer token BEFORE allocating or reading any request body bytes.
@@ -644,6 +679,7 @@ struct PairPayload {
 fn handle_pair(
     state: &RemoteState,
     remote_ip: &str,
+    reserved_at: Instant,
     body: &[u8],
     cors: Option<&str>,
 ) -> Response<axum::body::Body> {
@@ -660,7 +696,7 @@ fn handle_pair(
     enum PairOutcome {
         Ok(String),
         Expired,
-        Invalid,
+        Invalid(String),
         SaveFailed(String),
     }
 
@@ -691,7 +727,7 @@ fn handle_pair(
             cfg.remote_pairing_expires_utc = (now + ChronoDuration::minutes(10)).to_rfc3339();
             Ok((true, PairOutcome::Ok(raw_token)))
         } else {
-            Ok((false, PairOutcome::Invalid))
+            Ok((false, PairOutcome::Invalid(cfg.remote_pairing_code.clone())))
         }
     }) {
         Ok(outcome) => outcome,
@@ -699,37 +735,48 @@ fn handle_pair(
     };
 
     match outcome {
-        PairOutcome::Ok(raw_token) => remote_json_response(
-            StatusCode::OK,
-            serialize_json_or_fallback(&json!({ "ok": true, "token": raw_token })),
-            cors,
-        ),
+        PairOutcome::Ok(raw_token) => {
+            state
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_success(remote_ip, reserved_at);
+            remote_json_response(
+                StatusCode::OK,
+                serialize_json_or_fallback(&json!({ "ok": true, "token": raw_token })),
+                cors,
+            )
+        }
         PairOutcome::SaveFailed(err) => remote_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serialize_json_or_fallback(&json!({ "ok": false, "error": err })),
             cors,
         ),
-        PairOutcome::Expired => {
-            state
+        PairOutcome::Expired => remote_json_response(
+            StatusCode::FORBIDDEN,
+            serialize_json_or_fallback(&json!({
+                "ok": false,
+                "error": "Pairing code expired. Refresh Remote Control dialog."
+            })),
+            cors,
+        ),
+        PairOutcome::Invalid(active_code) => {
+            let should_invalidate = state
                 .rate_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_failure(remote_ip);
-            remote_json_response(
-                StatusCode::FORBIDDEN,
-                serialize_json_or_fallback(&json!({
-                    "ok": false,
-                    "error": "Pairing code expired. Refresh Remote Control dialog."
-                })),
-                cors,
-            )
-        }
-        PairOutcome::Invalid => {
-            state
-                .rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_failure(remote_ip);
+                .record_global_failure(&active_code);
+            if should_invalidate {
+                let _ = state.kernel.try_modify_config(|cfg| {
+                    if constant_time_str_eq(cfg.remote_pairing_code.trim(), active_code.trim()) {
+                        cfg.remote_pairing_code.clear();
+                        cfg.remote_pairing_expires_utc.clear();
+                        Ok((true, ()))
+                    } else {
+                        Ok((false, ()))
+                    }
+                });
+            }
             remote_json_response(
                 StatusCode::FORBIDDEN,
                 serialize_json_or_fallback(&json!({
@@ -936,7 +983,7 @@ fn handle_action(
     if act == "start_queue" || act == "stop_queue" {
         return match state
             .kernel
-            .apply_action(&act, "all", Some(MAIN_QUEUE_NAME))
+            .apply_action_scoped(&act, "all", Some(MAIN_QUEUE_NAME), false)
         {
             Ok(_) => remote_json_response(StatusCode::OK, r#"{"ok":true}"#, cors),
             Err(e) => remote_json_response(
@@ -971,7 +1018,10 @@ fn handle_action(
         );
     }
 
-    match state.kernel.apply_action(&act, &id, Some(MAIN_QUEUE_NAME)) {
+    match state
+        .kernel
+        .apply_action_scoped(&act, &id, Some(MAIN_QUEUE_NAME), false)
+    {
         Ok(_) => remote_json_response(StatusCode::OK, r#"{"ok":true}"#, cors),
         Err(e) => remote_json_response(
             StatusCode::BAD_REQUEST,
@@ -1002,7 +1052,9 @@ fn handle_queue(
     } else {
         "start_queue"
     };
-    let _ = state.kernel.apply_action(act, "all", Some(MAIN_QUEUE_NAME));
+    let _ = state
+        .kernel
+        .apply_action_scoped(act, "all", Some(MAIN_QUEUE_NAME), false);
     remote_json_response(StatusCode::OK, r#"{"ok":true}"#, cors)
 }
 
@@ -1502,9 +1554,6 @@ button.danger{{background:#be123c}}
 var tok = localStorage.getItem('mhs_remote_token') || '';
 if (location.hash.indexOf('#pair=') === 0) {{
   document.getElementById('codeInp').value = decodeURIComponent(location.hash.substring(6));
-}} else if (location.search.indexOf('code=') >= 0) {{
-  var m = /[?&]code=([0-9]{{8}})/.exec(location.search);
-  if (m) document.getElementById('codeInp').value = m[1];
 }}
 document.getElementById('pairBtn').addEventListener('click', pairNow);
 document.getElementById('addBtn').addEventListener('click', addUrl);
@@ -1648,4 +1697,58 @@ function refresh() {{
 }}
 </script></body></html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_rate_limiter_reserves_before_body_releases_on_success_and_invalidates_after_20_global_failures()
+     {
+        let mut limiter = PairRateLimiter::new();
+
+        // Reserve up to 5 slots for a single IP; 6th concurrent/sequential attempt is blocked immediately.
+        let mut reserved = Vec::new();
+        for _ in 0..MAX_PAIR_ATTEMPTS_PER_MINUTE {
+            let slot = limiter
+                .try_reserve_attempt("192.168.1.10")
+                .expect("slot within 5/min cap");
+            reserved.push(slot);
+        }
+        assert!(
+            limiter.try_reserve_attempt("192.168.1.10").is_none(),
+            "6th attempt must be rejected immediately before reading body"
+        );
+
+        // Releasing a successful attempt frees its slot and resets global consecutive failures.
+        assert!(!limiter.record_global_failure("12345678"));
+        limiter.release_success("192.168.1.10", reserved.pop().unwrap());
+        assert!(
+            limiter.try_reserve_attempt("192.168.1.10").is_some(),
+            "freed slot must allow another attempt"
+        );
+
+        // 20 consecutive failures across distinct IPs against the same pairing code trigger invalidation.
+        for i in 0..(MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES - 1) {
+            let ip = format!("192.168.1.{}", 20 + i);
+            assert!(limiter.try_reserve_attempt(&ip).is_some());
+            assert!(
+                !limiter.record_global_failure("87654321"),
+                "should not invalidate before threshold at attempt {}",
+                i + 1
+            );
+        }
+        assert!(
+            limiter.record_global_failure("87654321"),
+            "20th consecutive global failure must invalidate active pairing code"
+        );
+
+        // Changing to a newly issued pairing code starts a fresh failure budget.
+        for _ in 0..(MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES - 1) {
+            assert!(!limiter.record_global_failure("99887766"));
+        }
+        // Switching code resets counter cleanly
+        assert!(!limiter.record_global_failure("11223344"));
+    }
 }

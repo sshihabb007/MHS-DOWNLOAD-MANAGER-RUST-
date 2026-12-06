@@ -10,8 +10,11 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::wildcard_matches;
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
-use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
+use mhs_core::path_safety::{
+    resolve_part_file_strictly_under_dir, resolve_path_strictly_under_root, sanitize_file_name,
+};
 use mhs_core::rate_limit::GcraLimiter;
+use mhs_net::is_any_adapter_spec;
 pub use mhs_net::{
     HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
     is_real_googlevideo_domain, is_unexpected_html_error_payload, sanitize_googlevideo_url,
@@ -431,6 +434,7 @@ impl DynamicSegmentEngine {
         }
 
         let cfg = self.policy.config_snapshot();
+        let vpn_nic_bound = !is_any_adapter_spec(&cfg.bound_network_adapter);
         self.set_global_speed_limit_kb(cfg.global_speed_limiter_enabled, cfg.global_speed_limit_kb);
 
         let save_dir_str = item.save_directory.trim().to_string();
@@ -454,16 +458,13 @@ impl DynamicSegmentEngine {
             )));
         }
 
-        let part_path = if !item.part_file_path.trim().is_empty() {
-            let p = Path::new(item.part_file_path.trim());
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                resolve_path_strictly_under_root(&save_dir, item.part_file_path.trim())?
-            }
+        let default_part_name = format!("{safe_name}.mhs.part");
+        let raw_part = if item.part_file_path.trim().is_empty() {
+            default_part_name.as_str()
         } else {
-            PathBuf::from(format!("{}.mhs.part", target_path.display()))
+            item.part_file_path.trim()
         };
+        let part_path = resolve_part_file_strictly_under_dir(&save_dir, raw_part, &safe_name)?;
         if has_reparse_point_in_path(&part_path) {
             return Err(MhsError::PathUnsafe(format!(
                 "unsafe NTFS reparse point in .mhs.part path: {}",
@@ -541,6 +542,12 @@ impl DynamicSegmentEngine {
                 )
             {
                 if item.source_tab_id >= 0 && !is_real_googlevideo_domain(&effective_url) {
+                    if vpn_nic_bound {
+                        return Err(MhsError::VpnKillSwitch(
+                            "VPN kill-switch blocked Browser Relay fallback while a bound network adapter is active"
+                                .into(),
+                        ));
+                    }
                     direct_relay_fallback_status = Some(probe.status_code);
                 } else {
                     return Err(MhsError::Io(io::Error::other(format!(
@@ -654,6 +661,12 @@ impl DynamicSegmentEngine {
                     && !is_direct_mobile_googlevideo_url(&effective_url)
             };
             if relay_eligible_status && item.source_tab_id >= 0 {
+                if vpn_nic_bound {
+                    return Err(MhsError::VpnKillSwitch(
+                        "VPN kill-switch blocked Browser Relay fallback while a bound network adapter is active"
+                            .into(),
+                    ));
+                }
                 direct_relay_fallback_status = Some(probe.status_code);
             }
         }
@@ -903,6 +916,14 @@ impl DynamicSegmentEngine {
                                 || (allow_googlevideo_relay
                                     && !is_direct_mobile_googlevideo_url(&effective_url)));
                         if is_auth_block && can_relay_on_auth {
+                            if vpn_nic_bound {
+                                item.segments = table.to_persisted_segments(&item.part_file_path);
+                                item.downloaded_bytes = table.total_downloaded() as i64;
+                                return Err(MhsError::VpnKillSwitch(
+                                    "VPN kill-switch blocked Browser Relay fallback while a bound network adapter is active"
+                                        .into(),
+                                ));
+                            }
                             self.execute_relay_into_part(
                                 item,
                                 &effective_url,
@@ -1014,6 +1035,12 @@ impl DynamicSegmentEngine {
         cancel: &CancellationToken,
         progress_cb: Option<ProgressCallback>,
     ) -> MhsResult<u64> {
+        if !is_any_adapter_spec(&cfg.bound_network_adapter) {
+            return Err(MhsError::VpnKillSwitch(
+                "VPN kill-switch blocked Browser Relay download while a bound network adapter is active"
+                    .into(),
+            ));
+        }
         let server_ip = (!item.server_ip.is_empty()).then(|| item.server_ip.clone());
         let server_cc =
             (!item.server_country_code.is_empty()).then(|| item.server_country_code.clone());

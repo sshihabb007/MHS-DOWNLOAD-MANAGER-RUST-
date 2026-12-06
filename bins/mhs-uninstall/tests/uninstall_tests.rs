@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use mhs_uninstall::{
     CleanupOutcome, UninstallOptions, cleanup_install_directory,
+    cleanup_install_directory_with_locations_and_scheduler,
     cleanup_install_directory_with_scheduler, cleanup_user_data_directory, execute_uninstall,
-    is_safe_install_dir, parse_args, run_uninstaller, send_graceful_exit_request,
+    is_owned_uninstall_dir_with_locations, is_safe_for_elevated_reboot_delete, is_safe_install_dir,
+    parse_args, run_uninstaller, send_graceful_exit_request,
 };
 
 static JUNCTION_GATE: Mutex<()> = Mutex::new(());
@@ -149,10 +151,8 @@ fn isolated_cleanup_removes_payload_without_following_junction() {
     std::fs::write(ext_dir.join("manifest.json"), b"{}").unwrap();
     std::fs::write(images_dir.join("shihab_logo128.png"), b"png").unwrap();
 
-    // Plant NTFS junctions inside `<install_dir>` pointing outside
-    let root_junc = install_dir.join("evil_root_junction");
+    // Plant an NTFS junction inside allowlisted `extension/` pointing outside
     let ext_junc = ext_dir.join("evil_ext_junction");
-    create_junction(&root_junc, &external_secret);
     create_junction(&ext_junc, &external_secret);
 
     let outcome = cleanup_install_directory(&install_dir, None).expect("cleanup_install_directory");
@@ -223,7 +223,7 @@ fn locked_leaf_and_skipped_self_schedule_bottom_up_reboot_cleanup() {
     std::fs::write(&sentinel, b"untouched").unwrap();
 
     let install_dir = tmp.path().join("MHS_Locked_Install");
-    let sub_dir = install_dir.join("sub");
+    let sub_dir = install_dir.join("extension");
     std::fs::create_dir_all(&sub_dir).unwrap();
 
     let self_exe = install_dir.join("Uninstall.exe");
@@ -519,7 +519,7 @@ fn uninstall_binary_pe_manifest_and_sec11_hygiene() {
     std::fs::create_dir_all(target.join("extension")).unwrap();
     std::fs::write(target.join("mdm.exe"), b"MZ").unwrap();
     std::fs::write(target.join("extension").join("manifest.json"), b"{}").unwrap();
-    create_junction(&target.join("junc"), &external);
+    create_junction(&target.join("extension").join("junc"), &external);
 
     let status = Command::new(exe_path)
         .args([
@@ -613,4 +613,83 @@ fn uninstall_binary_pe_manifest_and_sec11_hygiene() {
         "Uninstall.exe must exit 1 when cleanup fails"
     );
     assert!(not_a_dir.exists(), "regular file must remain intact");
+}
+
+#[test]
+fn ownership_allowlist_and_elevated_reboot_delete_guards_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Unowned directory (no mdm.exe and not in registered InstallLocation) MUST be refused.
+    let unowned = tmp.path().join("PersonalDocs");
+    std::fs::create_dir_all(&unowned).unwrap();
+    let user_pdf = unowned.join("taxes.pdf");
+    std::fs::write(&user_pdf, b"%PDF-1.7").unwrap();
+    assert!(!is_owned_uninstall_dir_with_locations(&unowned, &[]));
+    assert!(cleanup_install_directory(&unowned, None).is_err());
+    assert_eq!(std::fs::read(&user_pdf).unwrap(), b"%PDF-1.7");
+
+    // 2. Owned directory with mixed MHS + unrelated user files deletes ONLY allowlisted MHS entries.
+    let mixed = tmp.path().join("MixedInstallDir");
+    let ext = mixed.join("extension");
+    let custom_sub = mixed.join("my_custom_work");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::create_dir_all(&custom_sub).unwrap();
+    std::fs::write(mixed.join("mdm.exe"), b"MZ-MDM").unwrap();
+    std::fs::write(mixed.join("README.md"), b"readme").unwrap();
+    std::fs::write(ext.join("manifest.json"), b"{}").unwrap();
+    std::fs::write(mixed.join("notes.txt"), b"keep-notes").unwrap();
+    std::fs::write(custom_sub.join("data.bin"), b"keep-data").unwrap();
+
+    assert!(is_owned_uninstall_dir_with_locations(&mixed, &[]));
+    let outcome = cleanup_install_directory(&mixed, None).expect("allowlisted cleanup");
+    assert_eq!(outcome.failures, 0);
+    assert!(!mixed.join("mdm.exe").exists());
+    assert!(!mixed.join("README.md").exists());
+    assert!(!ext.exists());
+    assert!(mixed.exists(), "install dir with user files must remain");
+    assert_eq!(
+        std::fs::read(mixed.join("notes.txt")).unwrap(),
+        b"keep-notes"
+    );
+    assert_eq!(
+        std::fs::read(custom_sub.join("data.bin")).unwrap(),
+        b"keep-data"
+    );
+
+    // 3. Registered InstallLocation without mdm.exe on disk is recognized as owned.
+    let reg_dir = tmp.path().join("RegisteredMhsDir");
+    std::fs::create_dir_all(reg_dir.join("extension")).unwrap();
+    std::fs::write(reg_dir.join("README.md"), b"readme").unwrap();
+    std::fs::write(reg_dir.join("extension").join("manifest.json"), b"{}").unwrap();
+    assert!(is_owned_uninstall_dir_with_locations(
+        &reg_dir,
+        std::slice::from_ref(&reg_dir)
+    ));
+    let reg_outcome = cleanup_install_directory_with_locations_and_scheduler(
+        &reg_dir,
+        std::slice::from_ref(&reg_dir),
+        None,
+        |_| false,
+    )
+    .expect("registered location cleanup");
+    assert_eq!(reg_outcome.failures, 0);
+    assert!(!reg_dir.exists());
+
+    // 4. Elevated MOVEFILE_DELAY_UNTIL_REBOOT guard rejects user-writable paths and accepts Program Files subdirs.
+    assert!(!is_safe_for_elevated_reboot_delete(&tmp.path().join("MHS")));
+    if let Some(localapp) = std::env::var_os("LOCALAPPDATA") {
+        assert!(!is_safe_for_elevated_reboot_delete(
+            &PathBuf::from(localapp)
+                .join("Programs")
+                .join("MHS Download Manager")
+        ));
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        assert!(!is_safe_for_elevated_reboot_delete(Path::new(&pf)));
+        assert!(is_safe_for_elevated_reboot_delete(
+            &PathBuf::from(pf)
+                .join("MHS Download Manager")
+                .join("Uninstall.exe")
+        ));
+    }
 }

@@ -4,13 +4,13 @@ on:
   push:
     branches:
       - main
-      - rust-v2
+      - rust
     tags:
       - "v*"
   pull_request:
     branches:
       - main
-      - rust-v2
+      - rust
   workflow_dispatch:
     inputs:
       publish_release:
@@ -114,6 +114,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) {
             throw "cargo clippy --locked --workspace --all-targets -- -D warnings failed"
+          }
+          cargo check --locked -p mhs-desktop --no-default-features
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo check --locked -p mhs-desktop --no-default-features failed"
           }
           cargo test --locked --workspace
           if ($LASTEXITCODE -ne 0) {

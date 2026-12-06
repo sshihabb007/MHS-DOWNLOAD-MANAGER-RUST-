@@ -62,8 +62,8 @@ use crate::widgets::sidebar::format_sidebar_speed_cap;
 use crate::widgets::{
     ClipboardBackend, DrawList, DroppedTarget, GridColumnId, GridDropTarget, GridHitTarget,
     GridKeyModifiers, GridNavKey, PointF, RectF, RibbonActionId, RibbonBar, RibbonDropdownAction,
-    RibbonHit, SidebarHit, SpeedUnit, TaffyLayoutEngine, TextDrawStyle, TextInput, TextInputKey,
-    ThemeColor, TransfersSidebar, VirtualGrid, Win32Clipboard, render_draw_list,
+    RibbonHit, SidebarFilterId, SidebarHit, SpeedUnit, TaffyLayoutEngine, TextDrawStyle, TextInput,
+    TextInputKey, ThemeColor, TransfersSidebar, VirtualGrid, Win32Clipboard, render_draw_list,
 };
 
 pub const COMPLETION_COALESCE_WINDOW: Duration = Duration::from_millis(600);
@@ -352,6 +352,53 @@ struct MainLayoutNodes {
     footer: NodeId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotQuickSig {
+    generation: u64,
+    item_count: usize,
+    total_count: usize,
+    active_count: usize,
+    queued_count: usize,
+    paused_count: usize,
+    completed_count: usize,
+    error_count: usize,
+    global_speed_bits: u64,
+    active_socket_count: usize,
+    speed_limit_enabled: bool,
+    speed_limit_kbps: i32,
+    update_available: bool,
+    queue_count: usize,
+}
+
+impl SnapshotQuickSig {
+    fn from_snapshot(snapshot: &UiSnapshot) -> Self {
+        Self {
+            generation: snapshot.generation,
+            item_count: snapshot.items.len(),
+            total_count: snapshot.total_count,
+            active_count: snapshot.active_count,
+            queued_count: snapshot.queued_count,
+            paused_count: snapshot.paused_count,
+            completed_count: snapshot.completed_count,
+            error_count: snapshot.error_count,
+            global_speed_bits: snapshot.global_speed_bps.to_bits(),
+            active_socket_count: snapshot.active_socket_count,
+            speed_limit_enabled: snapshot.speed_limit_enabled,
+            speed_limit_kbps: snapshot.speed_limit_kbps,
+            update_available: snapshot.update_status.update_available,
+            queue_count: snapshot.queues.len(),
+        }
+    }
+}
+
+#[inline]
+fn is_sort_column_progress_immutable(col: Option<GridColumnId>) -> bool {
+    matches!(
+        col,
+        None | Some(GridColumnId::Index | GridColumnId::FileName | GridColumnId::Added)
+    )
+}
+
 /// Pure testable state controller for the main desktop window (v1.2.4 menu strip, 11-button ribbon,
 /// 224 DIP sidebar + Local Storage card, 42 DIP workspace header bar + pills + search clear,
 /// O(visible) virtual grid + context menu, 38 DIP 4-pill footer, zero-idle-timer policy, and
@@ -397,6 +444,15 @@ pub struct MainWindowController {
     downloads_root: PathBuf,
     base_dir: Option<PathBuf>,
     cached_all_items: Vec<DownloadRowView>,
+    filtered_source_indices: Vec<usize>,
+    last_applied_snapshot_generation: Option<u64>,
+    last_applied_snapshot_sig: Option<SnapshotQuickSig>,
+    last_filter: SidebarFilterId,
+    last_search_text: String,
+    last_sort_column: Option<GridColumnId>,
+    last_sort_ascending: bool,
+    full_rebuild_count: u64,
+    in_place_update_count: u64,
     cached_cfg: AppConfig,
     last_cfg_show_sidebar: bool,
     last_cfg_speed_unit: String,
@@ -473,6 +529,15 @@ impl MainWindowController {
             downloads_root,
             base_dir: None,
             cached_all_items: Vec::new(),
+            filtered_source_indices: Vec::new(),
+            last_applied_snapshot_generation: None,
+            last_applied_snapshot_sig: None,
+            last_filter: SidebarFilterId::AllDownloads,
+            last_search_text: String::new(),
+            last_sort_column: None,
+            last_sort_ascending: true,
+            full_rebuild_count: 0,
+            in_place_update_count: 0,
             cached_cfg: cfg.clone(),
             last_cfg_show_sidebar: cfg.show_categories_panel,
             last_cfg_speed_unit: cfg.default_speed_unit.clone(),
@@ -524,6 +589,21 @@ impl MainWindowController {
 
     pub fn take_pending_exit(&mut self) -> bool {
         std::mem::take(&mut self.pending_exit)
+    }
+
+    #[inline]
+    pub fn last_applied_snapshot_generation(&self) -> Option<u64> {
+        self.last_applied_snapshot_generation
+    }
+
+    #[inline]
+    pub fn full_rebuild_count(&self) -> u64 {
+        self.full_rebuild_count
+    }
+
+    #[inline]
+    pub fn in_place_update_count(&self) -> u64 {
+        self.in_place_update_count
     }
 
     #[inline]
@@ -661,69 +741,155 @@ impl MainWindowController {
             self.sidebar_visible = cfg.show_categories_panel;
             self.last_layout_bounds = None;
         }
+        let mut speed_unit_changed = false;
         if normalize_speed_unit(&cfg.default_speed_unit)
             != normalize_speed_unit(&self.last_cfg_speed_unit)
         {
             self.last_cfg_speed_unit = cfg.default_speed_unit.clone();
             self.speed_unit = parse_speed_unit(&cfg.default_speed_unit);
             self.grid.set_speed_unit(self.speed_unit);
+            speed_unit_changed = true;
         }
 
-        self.active_count = snapshot.active_count;
-        self.global_speed_bps = snapshot.global_speed_bps;
-        self.active_socket_count = snapshot.active_socket_count;
-        self.free_disk_bytes = snapshot.free_disk_bytes;
-        self.update_available = snapshot.update_status.update_available;
-        self.latest_version = snapshot.update_status.latest_version.clone();
-        self.total_count = snapshot.total_count;
-        self.router.set_about_total_items(snapshot.total_count);
-        self.speed_limit_enabled = snapshot.speed_limit_enabled;
-        self.speed_limit_kbps = snapshot.speed_limit_kbps;
+        let sig = SnapshotQuickSig::from_snapshot(snapshot);
+        let filter_or_sort_changed = self.filter_or_sort_state_changed();
+        let snapshot_unchanged = snapshot.generation > 0
+            && self.last_applied_snapshot_generation == Some(snapshot.generation)
+            && self.last_applied_snapshot_sig == Some(sig);
 
-        let mut known_total = 0i64;
-        let mut known_downloaded = 0i64;
-        for row in &snapshot.items {
-            let row_tot = if row.total_bytes > 0 {
-                row.total_bytes
-            } else {
-                row.downloaded_bytes.max(0)
-            };
-            let row_down = if row.status == DownloadStatus::Completed {
-                row_tot
-            } else {
-                row.downloaded_bytes.max(0)
-            };
-            known_total = known_total.saturating_add(row_tot);
-            known_downloaded = known_downloaded.saturating_add(row_down);
+        if snapshot_unchanged && !filter_or_sort_changed && !speed_unit_changed {
+            if self.visible && !self.minimized {
+                self.refresh_disk_stats_if_due(snapshot.active_count > 0);
+            }
+            self.router.sync_from_snapshot(snapshot, cfg);
+            return self.update_timer_state();
         }
-        self.total_known_bytes = known_total;
-        self.total_downloaded_bytes = known_downloaded;
 
-        self.ribbon.set_queues(&snapshot.queues);
-        let use_bits = self.speed_unit == SpeedUnit::MegaBitsPerSec;
-        self.sidebar
-            .update_from_snapshot_with_unit(snapshot, use_bits);
+        if !snapshot_unchanged || speed_unit_changed {
+            self.active_count = snapshot.active_count;
+            self.global_speed_bps = snapshot.global_speed_bps;
+            self.active_socket_count = snapshot.active_socket_count;
+            self.free_disk_bytes = snapshot.free_disk_bytes;
+            self.update_available = snapshot.update_status.update_available;
+            self.latest_version = snapshot.update_status.latest_version.clone();
+            self.total_count = snapshot.total_count;
+            self.router.set_about_total_items(snapshot.total_count);
+            self.speed_limit_enabled = snapshot.speed_limit_enabled;
+            self.speed_limit_kbps = snapshot.speed_limit_kbps;
 
-        let any_queue_running = snapshot.queues.iter().any(|q| q.is_running);
-        self.last_snapshot_any_running = snapshot.active_count > 0 || any_queue_running;
+            let mut known_total = 0i64;
+            let mut known_downloaded = 0i64;
+            for row in &snapshot.items {
+                let row_tot = if row.total_bytes > 0 {
+                    row.total_bytes
+                } else {
+                    row.downloaded_bytes.max(0)
+                };
+                let row_down = if row.status == DownloadStatus::Completed {
+                    row_tot
+                } else {
+                    row.downloaded_bytes.max(0)
+                };
+                known_total = known_total.saturating_add(row_tot);
+                known_downloaded = known_downloaded.saturating_add(row_down);
+            }
+            self.total_known_bytes = known_total;
+            self.total_downloaded_bytes = known_downloaded;
 
-        if self.cached_all_items != snapshot.items {
-            self.cached_all_items = snapshot.items.clone();
+            self.ribbon.set_queues(&snapshot.queues);
+            let use_bits = self.speed_unit == SpeedUnit::MegaBitsPerSec;
+            self.sidebar
+                .update_from_snapshot_with_unit(snapshot, use_bits);
+
+            let any_queue_running = snapshot.queues.iter().any(|q| q.is_running);
+            self.last_snapshot_any_running = snapshot.active_count > 0 || any_queue_running;
+
+            self.tray_state
+                .update_from_snapshot(snapshot, self.speed_unit);
+            self.drop_target_state
+                .update_from_snapshot(snapshot, self.speed_unit);
         }
-        self.rebuild_filtered_rows_from_cache();
-        self.update_ribbon_action_states();
+
+        if snapshot_unchanged {
+            if filter_or_sort_changed {
+                self.rebuild_filtered_rows_from_cache();
+                self.update_ribbon_action_states();
+            }
+        } else if self.can_update_filtered_rows_in_place(&snapshot.items, filter_or_sort_changed) {
+            self.apply_in_place_snapshot_items(&snapshot.items);
+            self.update_ribbon_action_states();
+        } else {
+            self.cached_all_items.clone_from(&snapshot.items);
+            self.rebuild_filtered_rows_from_cache();
+            self.update_ribbon_action_states();
+        }
+
+        self.last_applied_snapshot_generation = Some(snapshot.generation);
+        self.last_applied_snapshot_sig = Some(sig);
 
         if self.visible && !self.minimized {
             self.refresh_disk_stats_if_due(snapshot.active_count > 0);
         }
 
-        self.tray_state
-            .update_from_snapshot(snapshot, self.speed_unit);
-        self.drop_target_state
-            .update_from_snapshot(snapshot, self.speed_unit);
         self.router.sync_from_snapshot(snapshot, cfg);
 
         self.update_timer_state()
+    }
+
+    fn filter_or_sort_state_changed(&self) -> bool {
+        self.sidebar.active_filter() != self.last_filter
+            || self.search_input.text().trim() != self.last_search_text
+            || self.grid.sort_column() != self.last_sort_column
+            || self.grid.sort_ascending() != self.last_sort_ascending
+    }
+
+    fn can_update_filtered_rows_in_place(
+        &self,
+        incoming: &[DownloadRowView],
+        filter_or_sort_changed: bool,
+    ) -> bool {
+        if filter_or_sort_changed
+            || self.last_applied_snapshot_generation.is_none()
+            || !is_sort_column_progress_immutable(self.grid.sort_column())
+            || self.cached_all_items.len() != incoming.len()
+            || self.filtered_source_indices.len() != self.filtered_rows.len()
+            || self.grid.sort_order().len() != self.filtered_rows.len()
+        {
+            return false;
+        }
+        self.cached_all_items
+            .iter()
+            .zip(incoming.iter())
+            .all(|(old, new)| {
+                old.id == new.id
+                    && old.status == new.status
+                    && old.is_active == new.is_active
+                    && old.category_name == new.category_name
+                    && old.queue_name == new.queue_name
+                    && old.file_name == new.file_name
+                    && old.url == new.url
+                    && old.date_added == new.date_added
+            })
+    }
+
+    fn apply_in_place_snapshot_items(&mut self, incoming: &[DownloadRowView]) {
+        for (dst, src) in self.cached_all_items.iter_mut().zip(incoming.iter()) {
+            if dst != src {
+                dst.clone_from(src);
+            }
+        }
+        for (row_dst, &src_idx) in self
+            .filtered_rows
+            .iter_mut()
+            .zip(self.filtered_source_indices.iter())
+        {
+            if let Some(src) = incoming.get(src_idx)
+                && row_dst != src
+            {
+                row_dst.clone_from(src);
+            }
+        }
+        self.in_place_update_count = self.in_place_update_count.saturating_add(1);
     }
 
     fn update_ribbon_action_states(&mut self) {
@@ -761,9 +927,11 @@ impl MainWindowController {
 
     fn rebuild_filtered_rows_from_cache(&mut self) {
         let active_filter = self.sidebar.active_filter();
-        let needle = self.search_input.text().trim().to_ascii_lowercase();
+        let search_trimmed = self.search_input.text().trim();
+        let needle = search_trimmed.to_ascii_lowercase();
         self.filtered_rows.clear();
-        for row in &self.cached_all_items {
+        self.filtered_source_indices.clear();
+        for (src_idx, row) in self.cached_all_items.iter().enumerate() {
             if !active_filter.matches_row(row) {
                 continue;
             }
@@ -776,8 +944,17 @@ impl MainWindowController {
                 continue;
             }
             self.filtered_rows.push(row.clone());
+            self.filtered_source_indices.push(src_idx);
         }
         self.grid.sync_rows(&self.filtered_rows);
+        self.last_filter = active_filter;
+        if self.last_search_text != search_trimmed {
+            self.last_search_text.clear();
+            self.last_search_text.push_str(search_trimmed);
+        }
+        self.last_sort_column = self.grid.sort_column();
+        self.last_sort_ascending = self.grid.sort_ascending();
+        self.full_rebuild_count = self.full_rebuild_count.saturating_add(1);
     }
 
     pub fn on_download_completed(&mut self, row: DownloadRowView, _cfg: &AppConfig, now: Instant) {
@@ -2026,6 +2203,8 @@ impl MainWindowController {
             match grid_hit {
                 GridHitTarget::Header(col) => {
                     self.grid.toggle_sort(&self.filtered_rows, col);
+                    self.last_sort_column = self.grid.sort_column();
+                    self.last_sort_ascending = self.grid.sort_ascending();
                 }
                 GridHitTarget::Row(vis_row) => {
                     self.grid
@@ -3457,6 +3636,8 @@ impl MainWindowController {
             }
             MenuAction::SortBy(col) => {
                 self.grid.toggle_sort(&self.filtered_rows, col);
+                self.last_sort_column = self.grid.sort_column();
+                self.last_sort_ascending = self.grid.sort_ascending();
             }
             MenuAction::SelectTheme(name) => {
                 let mut updated = cfg.clone();
@@ -4849,47 +5030,73 @@ impl MainWindow {
 impl Drop for MainWindow {
     fn drop(&mut self) {
         self.chrome.set_message_hook(None);
-        let (old_tray, old_drop) = {
-            let mut st = self.inner.borrow_mut();
+        let cleanup = if let Ok(mut st) = self.inner.try_borrow_mut() {
             if let Ok(mut guard) = st.live_hwnd.lock() {
                 *guard = 0;
             }
             let hwnd = st.hwnd;
-            if st.timer_running && !hwnd.is_invalid() {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), REPAINT_TIMER_ID);
-                }
-                st.timer_running = false;
-            }
-            if st.coalesce_timer_running && !hwnd.is_invalid() {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), COMPLETION_COALESCE_TIMER_ID);
-                }
-                st.coalesce_timer_running = false;
-            }
-            if st.clipboard_registered && !hwnd.is_invalid() {
-                unsafe {
-                    let _ = RemoveClipboardFormatListener(hwnd);
-                }
-                st.clipboard_registered = false;
-            }
-            if st.hotkey_registered && !hwnd.is_invalid() {
-                unsafe {
-                    let _ = UnregisterHotKey(Some(hwnd), GLOBAL_HOTKEY_ID);
-                }
-                st.hotkey_registered = false;
-            }
-            if st.ole_drop_registered && !hwnd.is_invalid() {
-                unsafe {
-                    let _ = RevokeDragDrop(hwnd);
-                }
-                st.ole_drop_registered = false;
-            }
+            let timer_running = std::mem::take(&mut st.timer_running);
+            let coalesce_timer_running = std::mem::take(&mut st.coalesce_timer_running);
+            let clipboard_registered = std::mem::take(&mut st.clipboard_registered);
+            let hotkey_registered = std::mem::take(&mut st.hotkey_registered);
+            let ole_drop_registered = std::mem::take(&mut st.ole_drop_registered);
             st.brushes.clear();
-            (st.tray.take(), st.drop_target.take())
+            Some((
+                hwnd,
+                timer_running,
+                coalesce_timer_running,
+                clipboard_registered,
+                hotkey_registered,
+                ole_drop_registered,
+                st.tray.take(),
+                st.drop_target.take(),
+            ))
+        } else {
+            None
         };
-        drop(old_tray);
-        drop(old_drop);
+        // `RefMut<MainWindowInner>` is dropped BEFORE any Win32/OLE teardown calls that could
+        // synchronously re-enter WndProc.
+        if let Some((
+            hwnd,
+            timer_running,
+            coalesce_timer_running,
+            clipboard_registered,
+            hotkey_registered,
+            ole_drop_registered,
+            old_tray,
+            old_drop,
+        )) = cleanup
+        {
+            if !hwnd.is_invalid() {
+                if timer_running {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), REPAINT_TIMER_ID);
+                    }
+                }
+                if coalesce_timer_running {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), COMPLETION_COALESCE_TIMER_ID);
+                    }
+                }
+                if clipboard_registered {
+                    unsafe {
+                        let _ = RemoveClipboardFormatListener(hwnd);
+                    }
+                }
+                if hotkey_registered {
+                    unsafe {
+                        let _ = UnregisterHotKey(Some(hwnd), GLOBAL_HOTKEY_ID);
+                    }
+                }
+                if ole_drop_registered {
+                    unsafe {
+                        let _ = RevokeDragDrop(hwnd);
+                    }
+                }
+            }
+            drop(old_tray);
+            drop(old_drop);
+        }
     }
 }
 
@@ -5463,10 +5670,10 @@ fn execute_deferred_win32_ops(inner: &Rc<RefCell<MainWindowInner>>, ops: Vec<Def
                 show_drop_target_unlocked(hwnd, visible);
             }
             DeferredWin32Op::TrayEnsureAdded => {
-                let snap = {
-                    let st = inner.borrow();
-                    st.tray.as_ref().map(TrayIconController::snapshot)
-                };
+                let snap = inner
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.tray.as_ref().map(TrayIconController::snapshot));
                 if let Some(s) = snap {
                     let added = ensure_tray_added_unlocked(&s);
                     if let Ok(mut st) = inner.try_borrow_mut()
@@ -5534,13 +5741,17 @@ pub(crate) fn execute_shell_action_unlocked(action: &ShellActionRequest) {
             {
                 return;
             }
+            let Some(rundll32_path) = resolve_system32_exe("rundll32.exe") else {
+                return;
+            };
+            let wide_exe = crate::font_cache::to_wide_null(&rundll32_path);
             let args = format!("shell32.dll,OpenAs_RunDLL {s}");
             let wide_args = crate::font_cache::to_wide_null(&args);
             unsafe {
                 let _ = ShellExecuteW(
                     None,
                     w!("open"),
-                    w!("rundll32.exe"),
+                    PCWSTR(wide_exe.as_ptr()),
                     PCWSTR(wide_args.as_ptr()),
                     PCWSTR::null(),
                     SW_SHOWNORMAL,
@@ -5563,6 +5774,33 @@ pub(crate) fn execute_shell_action_unlocked(action: &ShellActionRequest) {
                 );
             }
         }
+    }
+}
+
+fn resolve_system32_exe(exe_name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+                buf.as_mut_ptr(),
+                u32::try_from(buf.len()).ok()?,
+            )
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let dir = String::from_utf16(&buf[..len]).ok()?;
+            let trimmed = dir.trim_end_matches('\\');
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some(format!("{trimmed}\\{exe_name}"));
+        }
+        if len > 32_768 {
+            return None;
+        }
+        buf.resize(len, 0);
     }
 }
 
@@ -5682,4 +5920,230 @@ fn parse_hotkey_spec(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
         }
     }
     vk.map(|k| (mods, k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_row(
+        id: &str,
+        file_name: &str,
+        percent: f64,
+        speed_bps: f64,
+        status: DownloadStatus,
+    ) -> DownloadRowView {
+        DownloadRowView {
+            id: id.to_string(),
+            url: format!("https://example.org/{file_name}"),
+            file_name: file_name.to_string(),
+            save_directory: r"C:\Downloads".to_string(),
+            category_name: "General".to_string(),
+            queue_name: "Main Download Queue".to_string(),
+            status,
+            status_text: format!("{status:?}"),
+            total_bytes: 100_000,
+            downloaded_bytes: (percent * 1_000.0) as i64,
+            percent,
+            speed_bps,
+            eta_seconds: 10,
+            date_added: "2026-12-06T00:00:00Z".to_string(),
+            last_try_date: "2026-12-06T00:00:00Z".to_string(),
+            checksum_status: String::new(),
+            expected_checksum: String::new(),
+            computed_checksum: String::new(),
+            sha256_hex: String::new(),
+            is_active: status == DownloadStatus::Downloading,
+            is_private: false,
+            is_hls: false,
+            is_torrent: false,
+            is_ytdlp: false,
+            is_gallery: false,
+            resume_supported: true,
+            max_connections: 8,
+            use_item_speed_limit: false,
+            item_speed_limit_kb: 0,
+            server_ip: String::new(),
+            server_country_code: String::new(),
+            torrent_uploaded_bytes: 0,
+            torrent_upload_speed_bps: 0.0,
+            torrent_active_peers: 0,
+            torrent_listen_port: 0,
+            active_workers: 4,
+            segments: Vec::new(),
+            torrent_pieces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn controller_skips_redundant_rebuilds_and_updates_immutable_sorts_in_place() {
+        let cfg = AppConfig::default();
+        let mut ctrl = MainWindowController::new(&cfg);
+
+        let snap1 = UiSnapshot {
+            generation: 1,
+            items: vec![
+                make_test_row(
+                    "id-b",
+                    "bravo.zip",
+                    10.0,
+                    2_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+                make_test_row(
+                    "id-a",
+                    "alpha.zip",
+                    20.0,
+                    1_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+            ],
+            total_count: 2,
+            active_count: 2,
+            global_speed_bps: 3_000_000.0,
+            ..Default::default()
+        };
+
+        // 1. Initial apply builds filtered rows once.
+        ctrl.sync_from_snapshot(&snap1, &cfg);
+        assert_eq!(ctrl.last_applied_snapshot_generation(), Some(1));
+        assert_eq!(ctrl.full_rebuild_count(), 1);
+        assert_eq!(ctrl.in_place_update_count(), 0);
+
+        // 2. Identical snapshot generation + unchanged filter/sort skips rebuild completely.
+        ctrl.sync_from_snapshot(&snap1, &cfg);
+        assert_eq!(ctrl.full_rebuild_count(), 1);
+        assert_eq!(ctrl.in_place_update_count(), 0);
+
+        // 3. Sort by immutable FileName ascending: visual row 0 = alpha.zip, row 1 = bravo.zip.
+        ctrl.grid
+            .sort_by(&ctrl.filtered_rows, GridColumnId::FileName, true);
+        ctrl.last_sort_column = ctrl.grid.sort_column();
+        ctrl.last_sort_ascending = ctrl.grid.sort_ascending();
+        assert_eq!(
+            ctrl.filtered_rows[ctrl.grid.visual_to_data_index(0).unwrap()].file_name,
+            "alpha.zip"
+        );
+
+        // 4. Progress/speed tick updates rows in-place WITHOUT re-sorting.
+        let snap2 = UiSnapshot {
+            generation: 2,
+            items: vec![
+                make_test_row(
+                    "id-b",
+                    "bravo.zip",
+                    55.0,
+                    9_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+                make_test_row(
+                    "id-a",
+                    "alpha.zip",
+                    30.0,
+                    500_000.0,
+                    DownloadStatus::Downloading,
+                ),
+            ],
+            total_count: 2,
+            active_count: 2,
+            global_speed_bps: 9_500_000.0,
+            ..Default::default()
+        };
+        ctrl.sync_from_snapshot(&snap2, &cfg);
+        assert_eq!(ctrl.last_applied_snapshot_generation(), Some(2));
+        assert_eq!(ctrl.full_rebuild_count(), 1);
+        assert_eq!(ctrl.in_place_update_count(), 1);
+        assert_eq!(ctrl.filtered_rows[0].percent, 55.0);
+        assert_eq!(ctrl.filtered_rows[1].percent, 30.0);
+        assert_eq!(
+            ctrl.filtered_rows[ctrl.grid.visual_to_data_index(0).unwrap()].file_name,
+            "alpha.zip"
+        );
+
+        // 5. Filename rename invalidates the immutable fast path and re-sorts alphabetically.
+        let snap3 = UiSnapshot {
+            generation: 3,
+            items: vec![
+                make_test_row(
+                    "id-b",
+                    "bravo.zip",
+                    60.0,
+                    9_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+                make_test_row(
+                    "id-a",
+                    "zulu.zip",
+                    35.0,
+                    500_000.0,
+                    DownloadStatus::Downloading,
+                ),
+            ],
+            total_count: 2,
+            active_count: 2,
+            global_speed_bps: 9_500_000.0,
+            ..Default::default()
+        };
+        ctrl.sync_from_snapshot(&snap3, &cfg);
+        assert_eq!(ctrl.full_rebuild_count(), 2);
+        assert_eq!(
+            ctrl.filtered_rows[ctrl.grid.visual_to_data_index(0).unwrap()].file_name,
+            "bravo.zip"
+        );
+
+        // 6. Dynamic Speed sort ALWAYS re-sorts on progress/speed ticks.
+        ctrl.grid
+            .sort_by(&ctrl.filtered_rows, GridColumnId::Speed, false);
+        ctrl.last_sort_column = ctrl.grid.sort_column();
+        ctrl.last_sort_ascending = ctrl.grid.sort_ascending();
+        assert_eq!(
+            ctrl.filtered_rows[ctrl.grid.visual_to_data_index(0).unwrap()].file_name,
+            "bravo.zip"
+        );
+
+        let snap4 = UiSnapshot {
+            generation: 4,
+            items: vec![
+                make_test_row(
+                    "id-b",
+                    "bravo.zip",
+                    62.0,
+                    1_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+                make_test_row(
+                    "id-a",
+                    "zulu.zip",
+                    70.0,
+                    12_000_000.0,
+                    DownloadStatus::Downloading,
+                ),
+            ],
+            total_count: 2,
+            active_count: 2,
+            global_speed_bps: 13_000_000.0,
+            ..Default::default()
+        };
+        ctrl.sync_from_snapshot(&snap4, &cfg);
+        assert_eq!(ctrl.full_rebuild_count(), 3);
+        assert_eq!(
+            ctrl.filtered_rows[ctrl.grid.visual_to_data_index(0).unwrap()].file_name,
+            "zulu.zip"
+        );
+    }
+
+    #[test]
+    fn resolve_system32_rundll32_returns_absolute_system32_path() {
+        let resolved =
+            resolve_system32_exe("rundll32.exe").expect("GetSystemDirectoryW should resolve");
+        let lower = resolved.to_ascii_lowercase();
+        assert!(
+            lower.ends_with("\\rundll32.exe"),
+            "unexpected rundll32 path: {resolved}"
+        );
+        assert!(
+            Path::new(&resolved).is_absolute(),
+            "rundll32 path must be absolute: {resolved}"
+        );
+    }
 }

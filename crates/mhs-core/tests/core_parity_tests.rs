@@ -18,8 +18,8 @@ use mhs_core::models::{
 };
 use mhs_core::path_safety::{
     compute_chromium_unpacked_ext_id, is_unc_or_device_path, is_windows_reserved_device_name,
-    resolve_path_strictly_under_root, sanitize_file_name, strip_verbatim_prefix,
-    validate_relative_path_segments,
+    resolve_part_file_strictly_under_dir, resolve_path_strictly_under_root, sanitize_file_name,
+    strip_verbatim_prefix, validate_relative_path_segments,
 };
 use mhs_core::rate_limit::GcraLimiter;
 use mhs_core::secret::{PlainSecret, SealedSecret, SecretString};
@@ -1276,4 +1276,139 @@ fn saved_archive_passwords_deserialize_skips_null_elements() {
     let null_array: AppConfig = serde_json::from_str(r#"{"ShihabSavedArchivePasswords":null}"#)
         .expect("config with null ShihabSavedArchivePasswords");
     assert!(null_array.saved_archive_passwords.is_empty());
+}
+
+#[test]
+fn secret_constant_time_eq_and_app_config_debug_redacts_pairing_code() {
+    let p1 = PlainSecret::new("super-secret-token-12345");
+    let p2 = PlainSecret::new("super-secret-token-12345");
+    let p3 = PlainSecret::new("super-secret-token-12346");
+    let p4 = PlainSecret::new("short");
+    assert_eq!(p1, p2);
+    assert_ne!(p1, p3);
+    assert_ne!(p1, p4);
+
+    let s1 = SecretString::from_unsealed_with_cache(
+        "plain-abc".to_string(),
+        "aes3:sealed-xyz".to_string(),
+    );
+    let s2 = SecretString::from_unsealed_with_cache(
+        "plain-abc".to_string(),
+        "aes3:sealed-xyz".to_string(),
+    );
+    let s3 = SecretString::from_unsealed_with_cache(
+        "plain-abd".to_string(),
+        "aes3:sealed-xyz".to_string(),
+    );
+    let s4 = SecretString::from_unsealed_with_cache(
+        "plain-abc".to_string(),
+        "aes3:sealed-xyw".to_string(),
+    );
+    assert_eq!(s1, s2);
+    assert_ne!(s1, s3);
+    assert_ne!(s1, s4);
+
+    let cfg = AppConfig {
+        remote_pairing_code: "87654321".to_string(),
+        local_bridge_token: SecretString::new_plain("bridge-secret-abcdef".to_string()),
+        proxy_password: SecretString::new_plain("proxy-pass-999".to_string()),
+        paired_remote_devices: vec![PairedRemoteDevice {
+            device_id: "dev1".to_string(),
+            device_name: "Phone".to_string(),
+            token_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("87654321"),
+        "AppConfig Debug output must redact remote_pairing_code: {dbg}"
+    );
+    assert!(
+        !dbg.contains("bridge-secret-abcdef"),
+        "AppConfig Debug output must redact local_bridge_token"
+    );
+    assert!(
+        !dbg.contains("proxy-pass-999"),
+        "AppConfig Debug output must redact proxy_password"
+    );
+    assert!(
+        !dbg.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        "PairedRemoteDevice Debug output must redact token_hash"
+    );
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn resolve_part_file_strictly_under_dir_enforces_containment_and_fallback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let save_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&save_dir).expect("create save_dir");
+
+    // 1. Empty raw_part_path -> sanitized fallback under save_dir
+    let fallback_named =
+        resolve_part_file_strictly_under_dir(&save_dir, "", "video.mp4").expect("named fallback");
+    assert_eq!(fallback_named, save_dir.join("video.mp4.shihabpart"));
+
+    let fallback_empty =
+        resolve_part_file_strictly_under_dir(&save_dir, "   ", "   ").expect("empty fallback");
+    assert_eq!(
+        fallback_empty,
+        save_dir.join("shihab_download.bin.shihabpart")
+    );
+
+    let fallback_reserved =
+        resolve_part_file_strictly_under_dir(&save_dir, "", "CON").expect("reserved fallback");
+    assert_eq!(fallback_reserved, save_dir.join("_CON.shihabpart"));
+
+    // 2. Valid relative and absolute child part paths under save_dir
+    let rel_ok = resolve_part_file_strictly_under_dir(&save_dir, "clip.mp4.mhs.part", "clip.mp4")
+        .expect("relative child");
+    assert_eq!(rel_ok, save_dir.join("clip.mp4.mhs.part"));
+
+    let abs_child = save_dir.join("clip.mp4.shihabpart");
+    let abs_ok = resolve_part_file_strictly_under_dir(
+        &save_dir,
+        abs_child.to_str().expect("utf8"),
+        "clip.mp4",
+    )
+    .expect("absolute child under save_dir");
+    assert_eq!(abs_ok, abs_child);
+
+    // 3. Reject traversal, outside absolute paths, sibling-prefix, UNC, device paths, ADS, reserved names
+    let outside_sibling = tmp.path().join("downloads_evil").join("escape.part");
+    let traversal_abs = format!(r"{}\..\escape.part", save_dir.display());
+    let ads_abs = format!(r"{}\clip.part:hidden", save_dir.display());
+    let device_verbatim = format!(r"\\?\{}\clip.part", save_dir.display());
+
+    for bad in [
+        r"..\evil.part",
+        r"sub\..\..\evil.part",
+        r"\evil.part",
+        r"/evil.part",
+        r"C:\Windows\System32\evil.part",
+        r"C:drive_relative.part",
+        r"\\server\share\evil.part",
+        r"//server/share/evil.part",
+        r"\\.\COM1",
+        r"foo.part:bar",
+        outside_sibling.to_str().expect("utf8"),
+        traversal_abs.as_str(),
+        ads_abs.as_str(),
+        device_verbatim.as_str(),
+        save_dir.to_str().expect("utf8"),
+    ] {
+        let err = resolve_part_file_strictly_under_dir(&save_dir, bad, "clip.mp4").unwrap_err();
+        assert!(
+            matches!(err, MhsError::PathUnsafe(_)),
+            "expected PathUnsafe for {bad:?}, got {err:?}"
+        );
+    }
+
+    let reserved_err =
+        resolve_part_file_strictly_under_dir(&save_dir, "CON.shihabpart", "clip.mp4").unwrap_err();
+    assert!(matches!(reserved_err, MhsError::ReservedDeviceName(_)));
 }

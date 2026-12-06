@@ -534,9 +534,6 @@ impl SnapshotBus {
         snap.generation = new_gen;
         self.snapshots.store(Arc::new(snap.clone()));
         let _ = self.watch_tx.send(new_gen);
-        let _ = self.events_tx.send(UiEvent::SnapshotUpdated {
-            generation: new_gen,
-        });
         drop(commit_st);
 
         let mut coal = self.coalesce.lock().unwrap_or_else(|e| e.into_inner());

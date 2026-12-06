@@ -142,12 +142,25 @@ mhs-servers = { path = "crates/mhs-servers" }
 mhs-ui = { path = "crates/mhs-ui" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
 incremental = false
+
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
 
 [profile.release-small]
 inherits = "release"

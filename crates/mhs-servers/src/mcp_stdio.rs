@@ -134,7 +134,7 @@ pub fn mcp_tools_catalog() -> Value {
             },
             {
                 "name": "remove_downloads",
-                "description": "Remove a download by id (optionally deleteFile=true).",
+                "description": "Remove a download by id (optionally deleteFile=true, which requires the exact full download ID).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -571,6 +571,10 @@ fn execute_mcp_tool_call(
             }
             if del_file && id.eq_ignore_ascii_case("all") {
                 return "Error: explicit download IDs are required for destructive disk deletion; wildcard 'all' is disallowed when deleteFile=true.".to_string();
+            }
+            if del_file && let Err(e) = verify_exact_download_id_for_delete(&store, bridge_port, id)
+            {
+                return format!("Error: {e}");
             }
             let act = if del_file { "delete" } else { "remove" };
             match apply_action_live_or_offline(&store, &cfg, bridge_port, act, id, None) {
@@ -1204,7 +1208,7 @@ pub(crate) fn apply_action_live_or_offline(
         }
         "pause" => {
             for it in &mut items {
-                if matches_download_id_strict(&it.id, id, true) {
+                if matches_download_id_strict(&it.id, id, true, true) {
                     if it.status() != DownloadStatus::Completed {
                         let label = format!("Paused ({:.1}%)", it.percent());
                         it.set_status(DownloadStatus::Paused, &label);
@@ -1215,7 +1219,7 @@ pub(crate) fn apply_action_live_or_offline(
         }
         "start" | "resume" => {
             for it in &mut items {
-                if matches_download_id_strict(&it.id, id, true)
+                if matches_download_id_strict(&it.id, id, true, true)
                     && it.status() != DownloadStatus::Completed
                 {
                     it.set_status(DownloadStatus::Queued, "Queued");
@@ -1228,7 +1232,7 @@ pub(crate) fn apply_action_live_or_offline(
             let mut idx = items.len();
             while idx > 0 {
                 idx -= 1;
-                if matches_download_id_strict(&items[idx].id, id, !delete_file) {
+                if matches_download_id_strict(&items[idx].id, id, !delete_file, !delete_file) {
                     if delete_file {
                         delete_item_files_safely(&items[idx]);
                     }
@@ -1246,10 +1250,56 @@ pub(crate) fn apply_action_live_or_offline(
     Ok(ActionDispatchResult::Offline(affected))
 }
 
+fn verify_exact_download_id_for_delete(
+    store: &StateStore,
+    bridge_port: u16,
+    id: &str,
+) -> Result<(), String> {
+    let trimmed = id.trim();
+    let status_path = build_status_query_string(Some(trimmed), None, None, None, None, None);
+    match try_call_live_bridge(store, bridge_port, "GET", &status_path, None) {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            let exact_match = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|full_id| full_id.eq_ignore_ascii_case(trimmed))
+                    })
+                });
+            if exact_match {
+                return Ok(());
+            }
+            return Err(
+                "exact full download ID is required when deleteFile=true; short ID prefixes are disallowed."
+                    .to_string(),
+            );
+        }
+        Ok((code, body)) => {
+            let fallback = format!("Live Bridge rejected request (HTTP {code}).");
+            return Err(extract_error_or_fallback(&body, &fallback));
+        }
+        Err(_) => {}
+    }
+
+    let items = store.load_downloads().map_err(|e| e.to_string())?;
+    if items.iter().any(|it| it.id.eq_ignore_ascii_case(trimmed)) {
+        Ok(())
+    } else {
+        Err(
+            "exact full download ID is required when deleteFile=true; short ID prefixes are disallowed."
+                .to_string(),
+        )
+    }
+}
+
 fn matches_download_id_strict(
     candidate_id: &str,
     requested_id: &str,
     allow_all_wildcard: bool,
+    allow_prefix: bool,
 ) -> bool {
     let trimmed = requested_id.trim();
     if candidate_id.is_empty() || trimmed.is_empty() {
@@ -1261,7 +1311,7 @@ fn matches_download_id_strict(
     if candidate_id.eq_ignore_ascii_case(trimmed) {
         return true;
     }
-    trimmed.chars().count() >= 6 && starts_with_ascii_ci(candidate_id, trimmed)
+    allow_prefix && trimmed.chars().count() >= 6 && starts_with_ascii_ci(candidate_id, trimmed)
 }
 
 fn resolve_offline_category(cfg: &AppConfig, file_name: &str, base_dir: &Path) -> CategoryRule {

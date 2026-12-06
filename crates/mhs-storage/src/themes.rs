@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
 use mhs_core::serde_compat::strip_utf8_bom;
-use mhs_win32::fs_ops::has_reparse_point_in_path;
+use mhs_win32::fs_ops::{has_reparse_point_in_path, open_pinned_read_only_no_inherit};
+
+use crate::vault::map_win32;
 
 /// Maximum allowed custom theme TOML size (256 KiB).
 pub const MAX_THEME_TOML_BYTES: usize = 256 * 1024;
@@ -263,7 +265,7 @@ impl ThemeRegistry {
             )));
         }
 
-        let file = std::fs::File::open(&candidate_path)?;
+        let file = open_pinned_read_only_no_inherit(&candidate_path).map_err(map_win32)?;
         let meta_len = file.metadata()?.len();
         if meta_len > MAX_THEME_TOML_BYTES as u64 {
             return Err(MhsError::PathUnsafe(format!(

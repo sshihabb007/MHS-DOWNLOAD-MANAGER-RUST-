@@ -672,6 +672,7 @@ pub struct BrowserBatchLinksDialog {
     pub page_title: String,
     pub cookies: String,
     pub user_agent: String,
+    pub incognito: bool,
     pub links: Vec<(BatchLinkEntry, bool)>,
     pub hide_html: Checkbox,
     pub hide_images: Checkbox,
@@ -690,6 +691,7 @@ impl BrowserBatchLinksDialog {
             page_title: req.page_title.clone(),
             cookies: req.cookies.clone(),
             user_agent: req.user_agent.clone(),
+            incognito: req.incognito,
             links,
             hide_html: Checkbox::new("blinks_hide_html", "Hide HTML pages", true),
             hide_images: Checkbox::new("blinks_hide_img", "Hide images", false),
@@ -801,6 +803,7 @@ impl BrowserBatchLinksDialog {
             user_agent: self.user_agent.clone(),
             links,
             start_immediately: !self.queue_only.checked,
+            incognito: self.incognito,
         }))
     }
 

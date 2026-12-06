@@ -209,16 +209,28 @@ fn build_version_block(
     block
 }
 
+fn parse_version_words(ver: &str) -> (u32, u32, String) {
+    let mut parts = [0u16; 4];
+    for (idx, part) in ver.split(['.', '-', '+']).take(4).enumerate() {
+        parts[idx] = part.parse::<u16>().unwrap_or(0);
+    }
+    let ms = ((parts[0] as u32) << 16) | (parts[1] as u32);
+    let ls = ((parts[2] as u32) << 16) | (parts[3] as u32);
+    let quad = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
+    (ms, ls, quad)
+}
+
 fn build_vs_version_info() -> Vec<u8> {
+    let (ver_ms, ver_ls, ver_quad) = parse_version_words(env!("CARGO_PKG_VERSION"));
     let entries = [
         ("CompanyName", "Shihab Mehedi"),
         ("FileDescription", "MHS Download Manager Uninstaller"),
-        ("FileVersion", "2.0.0.0"),
+        ("FileVersion", ver_quad.as_str()),
         ("InternalName", "Uninstall.exe"),
         ("LegalCopyright", "Copyright (c) 2026 Mehedi Hasan Shihab"),
         ("OriginalFilename", "Uninstall.exe"),
         ("ProductName", "MHS Download Manager"),
-        ("ProductVersion", "2.0.0.0"),
+        ("ProductVersion", ver_quad.as_str()),
     ];
 
     let string_table = build_version_block("040904b0", 0, 1, |table| {
@@ -252,10 +264,10 @@ fn build_vs_version_info() -> Vec<u8> {
         let fixed_file_info: [u32; 13] = [
             0xFEEF_04BD, // dwSignature
             0x0001_0000, // dwStrucVersion
-            0x0002_0000, // dwFileVersionMS (2.0)
-            0x0000_0000, // dwFileVersionLS (0.0)
-            0x0002_0000, // dwProductVersionMS (2.0)
-            0x0000_0000, // dwProductVersionLS (0.0)
+            ver_ms,      // dwFileVersionMS
+            ver_ls,      // dwFileVersionLS
+            ver_ms,      // dwProductVersionMS
+            ver_ls,      // dwProductVersionLS
             0x0000_003F, // dwFileFlagsMask
             0x0000_0000, // dwFileFlags
             0x0004_0004, // dwFileOS = VOS_NT_WINDOWS32

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_TYPE, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONNECTION, CONTENT_TYPE, ORIGIN, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
     X_FRAME_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -739,6 +739,7 @@ fn apply_cnl2_headers(headers: &mut HeaderMap, content_type: Option<&str>, cors_
             HeaderName::from_static("access-control-allow-origin"),
             origin_val,
         );
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
     }
     headers.insert(
         HeaderName::from_static("access-control-allow-private-network"),

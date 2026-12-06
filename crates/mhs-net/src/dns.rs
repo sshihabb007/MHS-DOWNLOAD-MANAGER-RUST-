@@ -216,12 +216,51 @@ pub trait DnsLookupBackend: Send + Sync {
         cfg: &'a AppConfig,
         binding: Option<&'a ResolvedNicBinding>,
     ) -> Pin<Box<dyn Future<Output = MhsResult<Vec<IpAddr>>> + Send + 'a>>;
+
+    /// Invalidates any backend-held resolver or HTTP client caches (called on DNS/NIC flush).
+    fn invalidate_caches(&self) {}
+}
+
+type NicBoundResolver = Resolver<GenericConnector<NicBoundRuntimeProvider>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DohClientCacheKey {
+    ep_host: String,
+    ep_port: u16,
+    pinned_addrs: Vec<SocketAddr>,
+    binding: Option<ResolvedNicBinding>,
+}
+
+struct CachedDohClient {
+    key: DohClientCacheKey,
+    client: reqwest::Client,
+    relay: Option<Arc<LoopbackRelay>>,
+}
+
+#[derive(Default)]
+struct DnsBackendCache {
+    system_resolver: Option<(Option<ResolvedNicBinding>, Arc<NicBoundResolver>)>,
+    plain_resolver: Option<(
+        SocketAddr,
+        Option<ResolvedNicBinding>,
+        Arc<NicBoundResolver>,
+    )>,
+    doh_client: Option<CachedDohClient>,
 }
 
 /// Production DNS backend powered by `hickory-resolver` (System & PlainDNS) and `reqwest` DoH (RFC 8484 + JSON).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HickoryDnsBackend {
     allow_local_test_doh: bool,
+    cache: Arc<Mutex<DnsBackendCache>>,
+}
+
+impl std::fmt::Debug for HickoryDnsBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HickoryDnsBackend")
+            .field("allow_local_test_doh", &self.allow_local_test_doh)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for HickoryDnsBackend {
@@ -301,6 +340,7 @@ impl HickoryDnsBackend {
     pub fn new() -> Self {
         Self {
             allow_local_test_doh: false,
+            cache: Arc::new(Mutex::new(DnsBackendCache::default())),
         }
     }
 
@@ -308,27 +348,182 @@ impl HickoryDnsBackend {
     pub fn new_for_tests() -> Self {
         Self {
             allow_local_test_doh: true,
+            cache: Arc::new(Mutex::new(DnsBackendCache::default())),
         }
     }
 
-    async fn resolve_system(
-        host: &str,
+    fn clear_cached_clients(&self) {
+        let old = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        drop(old);
+    }
+
+    fn get_or_build_system_resolver(
+        &self,
         binding: Option<&ResolvedNicBinding>,
-    ) -> MhsResult<Vec<IpAddr>> {
-        if let Ok((cfg, mut opts)) = read_system_conf() {
-            opts.timeout = PLAIN_DNS_TIMEOUT;
-            opts.ip_strategy = ip_strategy_for_binding(binding);
-            let resolver = Resolver::builder_with_config(
+    ) -> Option<Arc<NicBoundResolver>> {
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_binding, resolver)) = guard.system_resolver.as_ref()
+                && cached_binding.as_ref() == binding
+            {
+                return Some(Arc::clone(resolver));
+            }
+        }
+        let (cfg, mut opts) = read_system_conf().ok()?;
+        opts.timeout = PLAIN_DNS_TIMEOUT;
+        opts.ip_strategy = ip_strategy_for_binding(binding);
+        let resolver = Arc::new(
+            Resolver::builder_with_config(
                 cfg,
                 GenericConnector::new(NicBoundRuntimeProvider::new(binding.cloned())),
             )
             .with_options(opts)
-            .build();
-            if let Ok(lookup) = resolver.lookup_ip(host).await {
-                let ips: Vec<IpAddr> = lookup.iter().collect();
-                if !ips.is_empty() {
-                    return Ok(ips);
-                }
+            .build(),
+        );
+        let old = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .system_resolver
+                .replace((binding.cloned(), Arc::clone(&resolver)))
+        };
+        drop(old);
+        Some(resolver)
+    }
+
+    fn get_or_build_plain_resolver(
+        &self,
+        server_addr: SocketAddr,
+        binding: Option<&ResolvedNicBinding>,
+    ) -> Arc<NicBoundResolver> {
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_addr, cached_binding, resolver)) = guard.plain_resolver.as_ref()
+                && *cached_addr == server_addr
+                && cached_binding.as_ref() == binding
+            {
+                return Arc::clone(resolver);
+            }
+        }
+        let mut ns_group = NameServerConfigGroup::with_capacity(2);
+        let mut udp_ns = NameServerConfig::new(server_addr, DnsProtocol::Udp);
+        udp_ns.trust_negative_responses = true;
+        let mut tcp_ns = NameServerConfig::new(server_addr, DnsProtocol::Tcp);
+        tcp_ns.trust_negative_responses = true;
+        ns_group.push(udp_ns);
+        ns_group.push(tcp_ns);
+
+        let rc = ResolverConfig::from_parts(None, Vec::new(), ns_group);
+        let mut opts = ResolverOpts::default();
+        opts.timeout = PLAIN_DNS_TIMEOUT;
+        opts.attempts = 1;
+        opts.use_hosts_file = ResolveHosts::Never;
+        opts.ip_strategy = ip_strategy_for_binding(binding);
+
+        let resolver = Arc::new(
+            Resolver::builder_with_config(
+                rc,
+                GenericConnector::new(NicBoundRuntimeProvider::new(binding.cloned())),
+            )
+            .with_options(opts)
+            .build(),
+        );
+        let old = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .plain_resolver
+                .replace((server_addr, binding.cloned(), Arc::clone(&resolver)))
+        };
+        drop(old);
+        resolver
+    }
+
+    async fn get_or_build_doh_client(
+        &self,
+        ep_host: &str,
+        ep_port: u16,
+        pinned_addrs: &[SocketAddr],
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<(reqwest::Client, Option<Arc<LoopbackRelay>>)> {
+        let key = DohClientCacheKey {
+            ep_host: ep_host.to_string(),
+            ep_port,
+            pinned_addrs: pinned_addrs.to_vec(),
+            binding: binding.cloned(),
+        };
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.doh_client.as_ref()
+                && cached.key == key
+            {
+                return Ok((cached.client.clone(), cached.relay.clone()));
+            }
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DOH_TIMEOUT)
+            .connect_timeout(DOH_TIMEOUT)
+            .user_agent("MHS-DoH-Resolver/2.0")
+            .no_hickory_dns();
+
+        // When bound to a VPN NIC, route HTTPS DoH over our authenticated loopback relay using
+        // `dial_tcp_bound` (`IP_UNICAST_IF`/`IPV6_UNICAST_IF` + `bind`), avoiding `reqwest::local_address`
+        // `[::]:0` weak-host fallbacks. When unbound, dial direct with zero loopback hop overhead.
+        let relay_guard = if let Some(b) = binding {
+            let dialer = Arc::new(DohPinDialer {
+                allowed_host: ep_host.to_string(),
+                allowed_port: ep_port,
+                pinned_addrs: pinned_addrs.to_vec(),
+                binding: b.clone(),
+                allow_local_test_doh: self.allow_local_test_doh,
+            });
+            let relay = Arc::new(LoopbackRelay::start(dialer, 32).await?);
+            let proxy = reqwest::Proxy::all(relay.proxy_url().as_str())
+                .map_err(|e| MhsError::Internal(format!("DoH relay proxy error: {e}")))?;
+            builder = builder.proxy(proxy);
+            Some(relay)
+        } else {
+            builder = builder.no_proxy();
+            if ep_host.parse::<IpAddr>().is_err() {
+                let resolve_addrs: Vec<SocketAddr> = pinned_addrs
+                    .iter()
+                    .map(|sa| SocketAddr::new(sa.ip(), 0))
+                    .collect();
+                builder = builder.resolve_to_addrs(ep_host, &resolve_addrs);
+            }
+            None
+        };
+
+        let client = builder
+            .build()
+            .map_err(|e| MhsError::Internal(format!("DoH client build error: {e}")))?;
+
+        let old = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.doh_client.replace(CachedDohClient {
+                key,
+                client: client.clone(),
+                relay: relay_guard.clone(),
+            })
+        };
+        drop(old);
+        Ok((client, relay_guard))
+    }
+
+    async fn resolve_system(
+        &self,
+        host: &str,
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<Vec<IpAddr>> {
+        if let Some(resolver) = self.get_or_build_system_resolver(binding)
+            && let Ok(lookup) = resolver.lookup_ip(host).await
+        {
+            let ips: Vec<IpAddr> = lookup.iter().collect();
+            if !ips.is_empty() {
+                return Ok(ips);
             }
         }
 
@@ -347,6 +542,7 @@ impl HickoryDnsBackend {
     }
 
     async fn resolve_plain(
+        &self,
         host: &str,
         server_spec: &str,
         binding: Option<&ResolvedNicBinding>,
@@ -361,27 +557,7 @@ impl HickoryDnsBackend {
             )));
         }
 
-        let mut ns_group = NameServerConfigGroup::with_capacity(2);
-        let mut udp_ns = NameServerConfig::new(server_addr, DnsProtocol::Udp);
-        udp_ns.trust_negative_responses = true;
-        let mut tcp_ns = NameServerConfig::new(server_addr, DnsProtocol::Tcp);
-        tcp_ns.trust_negative_responses = true;
-        ns_group.push(udp_ns);
-        ns_group.push(tcp_ns);
-
-        let rc = ResolverConfig::from_parts(None, Vec::new(), ns_group);
-        let mut opts = ResolverOpts::default();
-        opts.timeout = PLAIN_DNS_TIMEOUT;
-        opts.attempts = 1;
-        opts.use_hosts_file = ResolveHosts::Never;
-        opts.ip_strategy = ip_strategy_for_binding(binding);
-
-        let resolver = Resolver::builder_with_config(
-            rc,
-            GenericConnector::new(NicBoundRuntimeProvider::new(binding.cloned())),
-        )
-        .with_options(opts)
-        .build();
+        let resolver = self.get_or_build_plain_resolver(server_addr, binding);
 
         let lookup = resolver
             .lookup_ip(host)
@@ -424,7 +600,7 @@ impl HickoryDnsBackend {
             vec![SocketAddr::new(ep_ip, ep_port)]
         } else {
             let allow_local = self.allow_local_test_doh && is_loopback_host_name(ep_host);
-            let bootstrap_ips = Self::resolve_system(ep_host, binding).await?;
+            let bootstrap_ips = self.resolve_system(ep_host, binding).await?;
             let ssrf_ips: Vec<IpAddr> = bootstrap_ips
                 .into_iter()
                 .filter(|ip| {
@@ -461,44 +637,9 @@ impl HickoryDnsBackend {
                 .collect()
         };
 
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(DOH_TIMEOUT)
-            .connect_timeout(DOH_TIMEOUT)
-            .user_agent("MHS-DoH-Resolver/2.0")
-            .no_hickory_dns();
-
-        // When bound to a VPN NIC, route HTTPS DoH over our authenticated loopback relay using
-        // `dial_tcp_bound` (`IP_UNICAST_IF`/`IPV6_UNICAST_IF` + `bind`), avoiding `reqwest::local_address`
-        // `[::]:0` weak-host fallbacks. When unbound, dial direct with zero loopback hop overhead.
-        let relay_guard = if let Some(b) = binding {
-            let dialer = Arc::new(DohPinDialer {
-                allowed_host: ep_host.to_string(),
-                allowed_port: ep_port,
-                pinned_addrs: pinned_addrs.clone(),
-                binding: b.clone(),
-                allow_local_test_doh: self.allow_local_test_doh,
-            });
-            let relay = LoopbackRelay::start(dialer, 32).await?;
-            let proxy = reqwest::Proxy::all(relay.proxy_url().as_str())
-                .map_err(|e| MhsError::Internal(format!("DoH relay proxy error: {e}")))?;
-            builder = builder.proxy(proxy);
-            Some(relay)
-        } else {
-            builder = builder.no_proxy();
-            if ep_host.parse::<IpAddr>().is_err() {
-                let resolve_addrs: Vec<SocketAddr> = pinned_addrs
-                    .iter()
-                    .map(|sa| SocketAddr::new(sa.ip(), 0))
-                    .collect();
-                builder = builder.resolve_to_addrs(ep_host, &resolve_addrs);
-            }
-            None
-        };
-
-        let client = builder
-            .build()
-            .map_err(|e| MhsError::Internal(format!("DoH client build error: {e}")))?;
+        let (client, relay_guard) = self
+            .get_or_build_doh_client(ep_host, ep_port, &pinned_addrs, binding)
+            .await?;
 
         let query_v4 = binding.is_none_or(|b| b.supports_family(IpFamily::V4));
         let query_v6 = binding.is_none_or(|b| b.supports_family(IpFamily::V6));
@@ -508,25 +649,25 @@ impl HickoryDnsBackend {
         let mut last_security_err: Option<MhsError> = None;
 
         if !prefer_json_only {
-            if query_v4 {
-                match query_doh_wire(&client, &endpoint, host, RecordType::A).await {
-                    Ok(mut v4) => collected.append(&mut v4),
-                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
-                        return Err(e);
+            let (v4_res, v6_res) = tokio::join!(
+                async {
+                    if query_v4 {
+                        Some(query_doh_wire(&client, &endpoint, host, RecordType::A).await)
+                    } else {
+                        None
                     }
-                    Err(e) => {
-                        if let Some(relay) = relay_guard.as_ref()
-                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
-                        {
-                            return Err(rel_err);
-                        }
-                        last_security_err = Some(e);
+                },
+                async {
+                    if query_v6 {
+                        Some(query_doh_wire(&client, &endpoint, host, RecordType::AAAA).await)
+                    } else {
+                        None
                     }
                 }
-            }
-            if query_v6 {
-                match query_doh_wire(&client, &endpoint, host, RecordType::AAAA).await {
-                    Ok(mut v6) => collected.append(&mut v6),
+            );
+            for res in [v4_res, v6_res].into_iter().flatten() {
+                match res {
+                    Ok(mut ips) => collected.append(&mut ips),
                     Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
                         return Err(e);
                     }
@@ -543,25 +684,25 @@ impl HickoryDnsBackend {
         }
 
         if collected.is_empty() {
-            if query_v4 {
-                match query_doh_json(&client, &endpoint, host, "A").await {
-                    Ok(mut v4) => collected.append(&mut v4),
-                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
-                        return Err(e);
+            let (v4_res, v6_res) = tokio::join!(
+                async {
+                    if query_v4 {
+                        Some(query_doh_json(&client, &endpoint, host, "A").await)
+                    } else {
+                        None
                     }
-                    Err(e) => {
-                        if let Some(relay) = relay_guard.as_ref()
-                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
-                        {
-                            return Err(rel_err);
-                        }
-                        last_security_err.get_or_insert(e);
+                },
+                async {
+                    if query_v6 {
+                        Some(query_doh_json(&client, &endpoint, host, "AAAA").await)
+                    } else {
+                        None
                     }
                 }
-            }
-            if query_v6 {
-                match query_doh_json(&client, &endpoint, host, "AAAA").await {
-                    Ok(mut v6) => collected.append(&mut v6),
+            );
+            for res in [v4_res, v6_res].into_iter().flatten() {
+                match res {
+                    Ok(mut ips) => collected.append(&mut ips),
                     Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
                         return Err(e);
                     }
@@ -610,26 +751,33 @@ impl DnsLookupBackend for HickoryDnsBackend {
                             if matches!(e, MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_)) {
                                 return Err(e);
                             }
-                            Self::resolve_system(host, binding).await
+                            self.resolve_system(host, binding).await
                         }
                         Err(e) => Err(e),
                     }
                 }
                 DnsMode::Plain => {
-                    match Self::resolve_plain(host, &cfg.plain_dns_server, binding).await {
+                    match self
+                        .resolve_plain(host, &cfg.plain_dns_server, binding)
+                        .await
+                    {
                         Ok(ips) => Ok(ips),
                         Err(e) if cfg.dns_fallback_to_system => {
                             if matches!(e, MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_)) {
                                 return Err(e);
                             }
-                            Self::resolve_system(host, binding).await
+                            self.resolve_system(host, binding).await
                         }
                         Err(e) => Err(e),
                     }
                 }
-                DnsMode::System => Self::resolve_system(host, binding).await,
+                DnsMode::System => self.resolve_system(host, binding).await,
             }
         })
+    }
+
+    fn invalidate_caches(&self) {
+        self.clear_cached_clients();
     }
 }
 
@@ -963,7 +1111,7 @@ impl HickorySsrfResolver {
 
     /// Updates the DNS configuration snapshot and flushes stale cached entries.
     pub fn update_config(&self, cfg: AppConfig) {
-        *self.inner.config.write().expect("dns config lock poisoned") = cfg;
+        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
         self.flush_cache();
     }
 
@@ -972,8 +1120,9 @@ impl HickorySsrfResolver {
         self.inner
             .cache
             .lock()
-            .expect("dns cache lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.inner.backend.invalidate_caches();
     }
 
     /// Returns the configured [`LoopbackPolicy`].
@@ -1055,7 +1204,7 @@ impl HickorySsrfResolver {
             .inner
             .config
             .read()
-            .expect("dns config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mode = DnsMode::from_config(&cfg);
         let nic_epoch = self.inner.nic_manager.epoch();
@@ -1068,7 +1217,7 @@ impl HickorySsrfResolver {
 
         let now = Instant::now();
         {
-            let mut cache = self.inner.cache.lock().expect("dns cache lock poisoned");
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = cache.get(&cache_key) {
                 if rec.expires_at > now {
                     return Self::filter_for_binding(&rec.ips, binding.as_ref());
@@ -1103,7 +1252,7 @@ impl HickorySsrfResolver {
             DnsMode::Encrypted | DnsMode::System => DOH_CACHE_TTL,
         };
         {
-            let mut cache = self.inner.cache.lock().expect("dns cache lock poisoned");
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= MAX_DNS_CACHE_ENTRIES {
                 cache.retain(|_, v| v.expires_at > now);
                 if cache.len() >= MAX_DNS_CACHE_ENTRIES {

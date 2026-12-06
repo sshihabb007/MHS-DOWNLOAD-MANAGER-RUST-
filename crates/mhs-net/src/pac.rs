@@ -213,12 +213,12 @@ impl PacEvaluator {
 
     /// Clears the cached PAC script (e.g., on NIC change).
     pub fn clear_cache(&self) {
-        *self.cache.lock().expect("pac cache lock poisoned") = None;
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Returns the cached script if still valid within [`PAC_CACHE_TTL`] for `source`.
     pub fn cached_script(&self, source: &str) -> Option<String> {
-        let guard = self.cache.lock().expect("pac cache lock poisoned");
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.as_ref()?;
         if entry.source_key.eq_ignore_ascii_case(source.trim())
             && entry.fetched_at.elapsed() < PAC_CACHE_TTL
@@ -310,7 +310,7 @@ impl PacEvaluator {
             load_local_pac_file(trimmed)?
         };
 
-        *self.cache.lock().expect("pac cache lock poisoned") = Some(CachedPac {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedPac {
             source_key: trimmed.to_string(),
             script: script.clone(),
             fetched_at: Instant::now(),

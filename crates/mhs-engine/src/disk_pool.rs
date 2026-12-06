@@ -96,13 +96,26 @@ impl OverlappedDiskPool {
         for idx in 0..count {
             let q = queue.clone();
             let c = cv.clone();
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(format!("mhs-disk-{idx}"))
                 .spawn(move || worker_loop(&q, &c))
-                .map_err(|e| {
-                    MhsError::Internal(format!("failed to spawn disk worker {idx}: {e}"))
-                })?;
-            workers.push(handle);
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    {
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.closed = true;
+                    }
+                    permits.close();
+                    cv.notify_all();
+                    for handle in workers.drain(..) {
+                        let _ = handle.join();
+                    }
+                    return Err(MhsError::Internal(format!(
+                        "failed to spawn disk worker {idx}: {e}"
+                    )));
+                }
+            }
         }
 
         Ok(Self {

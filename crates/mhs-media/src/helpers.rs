@@ -25,6 +25,7 @@ use regex::Regex;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, HeaderValue, LOCATION};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use zeroize::Zeroizing;
@@ -1283,7 +1284,13 @@ impl MediaHelpersManager {
                 };
                 return Err(MhsError::Internal(msg));
             }
-            let (files_saved, total_bytes) = count_dir_files(&target_folder)?;
+            let count_folder = target_folder.clone();
+            let (files_saved, total_bytes) =
+                tokio::task::spawn_blocking(move || count_dir_files(&count_folder))
+                    .await
+                    .map_err(|e| {
+                        MhsError::Internal(format!("gallery file count task panicked: {e}"))
+                    })??;
             return Ok(GalleryExecutionResult {
                 target_folder,
                 files_saved,
@@ -1322,25 +1329,33 @@ impl MediaHelpersManager {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(mut file) = OpenOptions::new()
+            let Ok(file) = tokio::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&dst)
+                .await
             else {
                 continue;
             };
+            let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
             let mut single_bytes: u64 = 0;
             while let Ok(Some(chunk)) = resp.chunk().await {
+                if cancel.is_cancelled() {
+                    let _ = writer.flush().await;
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&dst).await;
+                    return Err(MhsError::Cancelled);
+                }
                 if single_bytes.saturating_add(chunk.len() as u64) > MAX_HELPER_BINARY_BYTES {
                     break;
                 }
-                if file.write_all(&chunk).is_err() {
+                if writer.write_all(&chunk).await.is_err() {
                     break;
                 }
                 single_bytes += chunk.len() as u64;
             }
-            let _ = file.flush();
+            let _ = writer.flush().await;
             files_saved += 1;
             total_bytes = total_bytes.saturating_add(i64::try_from(single_bytes).unwrap_or(0));
             if let Some(ref cb) = on_update {
@@ -1497,28 +1512,27 @@ impl MediaHelpersManager {
         args: &[String],
         working_dir: Option<&Path>,
         timeout: Duration,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         cancel: &CancellationToken,
         live_stop_signal: Option<Arc<AtomicBool>>,
         on_stdout_line: Option<StdoutLineCallback>,
         max_line_bytes: usize,
     ) -> MhsResult<SubprocessOutput> {
-        let mut _proxy_guard = ActiveProxyGuard(None);
-        let proxy_url: Zeroizing<String> = if SubprocessLoopbackProxy::needs_local_relay(cfg) {
-            let proxy = SubprocessLoopbackProxy::start(self.policy.clone()).await?;
-            let url = proxy.proxy_url();
-            _proxy_guard.0 = Some(proxy);
-            url
-        } else {
-            format_manual_http_proxy_url(cfg)
-        };
+        // Always route helper subprocesses through `SubprocessLoopbackProxy` regardless of proxy
+        // mode so SSRF blocking, VPN NIC binding, DNS policy, and upstream proxy credentials stay
+        // enforced inside Rust without exposing upstream proxy credentials in child env blocks.
+        let proxy = SubprocessLoopbackProxy::start(self.policy.clone()).await?;
+        let proxy_url: Zeroizing<String> = proxy.proxy_url();
+        let _proxy_guard = ActiveProxyGuard(Some(proxy));
 
-        let mut extra_env: Vec<(String, String)> = Vec::new();
-        if !proxy_url.is_empty() {
-            let p = strip_control_chars(&proxy_url);
-            extra_env.push(("HTTP_PROXY".to_string(), p.clone()));
-            extra_env.push(("HTTPS_PROXY".to_string(), p));
-        }
+        let p = strip_control_chars(&proxy_url);
+        let extra_env: Vec<(String, String)> = vec![
+            ("HTTP_PROXY".to_string(), p.clone()),
+            ("HTTPS_PROXY".to_string(), p.clone()),
+            ("ALL_PROXY".to_string(), p.clone()),
+            ("FTP_PROXY".to_string(), p),
+            ("NO_PROXY".to_string(), String::new()),
+        ];
 
         let exe_owned = exe.to_path_buf();
         let args_owned = args.to_vec();
@@ -1766,37 +1780,6 @@ fn run_job_object_process_blocking(
             stopped_gracefully: sent_live_quit,
         })
     })
-}
-
-fn format_manual_http_proxy_url(cfg: &AppConfig) -> Zeroizing<String> {
-    if !(cfg.proxy_mode.trim().eq_ignore_ascii_case("Manual") || cfg.use_http_proxy) {
-        return Zeroizing::new(String::new());
-    }
-    let host = cfg
-        .proxy_address
-        .trim()
-        .trim_matches(|c: char| matches!(c, '[' | ']'));
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
-    {
-        return Zeroizing::new(String::new());
-    }
-    let port = if (1..=65535).contains(&cfg.proxy_port) {
-        cfg.proxy_port as u16
-    } else {
-        8080
-    };
-    if !cfg.proxy_user.trim().is_empty() {
-        let u: String =
-            url::form_urlencoded::byte_serialize(cfg.proxy_user.trim().as_bytes()).collect();
-        let p: String =
-            url::form_urlencoded::byte_serialize(cfg.proxy_password.expose().as_bytes()).collect();
-        Zeroizing::new(format!("http://{u}:{p}@{host}:{port}"))
-    } else {
-        Zeroizing::new(format!("http://{host}:{port}"))
-    }
 }
 
 fn find_extracted_file_no_symlinks(dir: &Path, target_name: &str) -> MhsResult<Option<PathBuf>> {

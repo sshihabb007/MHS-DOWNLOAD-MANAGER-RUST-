@@ -1,13 +1,20 @@
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    ab.len() == bb.len() && bool::from(ab.ct_eq(bb))
+}
 
 /// Strongly typed plaintext secret (never printed in `Debug` and zeroized on drop).
 ///
 /// Distinct from [`SealedSecret`] to prevent the v1.2.4 prefix-collision bug where a
 /// plaintext value starting with `"dpapi2:"` bypassed sealing.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, Eq)]
 pub struct PlainSecret(pub Zeroizing<String>);
 
 impl PlainSecret {
@@ -35,6 +42,12 @@ impl PlainSecret {
 impl fmt::Debug for PlainSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PlainSecret(\"<redacted>\")")
+    }
+}
+
+impl PartialEq for PlainSecret {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_str(self.0.as_str(), other.0.as_str())
     }
 }
 
@@ -157,7 +170,13 @@ impl fmt::Debug for SecretString {
 
 impl PartialEq for SecretString {
     fn eq(&self, other: &Self) -> bool {
-        self.plain.as_str() == other.plain.as_str() && self.sealed_cache == other.sealed_cache
+        let plain_eq = ct_eq_str(self.plain.as_str(), other.plain.as_str());
+        let sealed_eq = match (&self.sealed_cache, &other.sealed_cache) {
+            (Some(a), Some(b)) => ct_eq_str(a.as_str(), b.as_str()),
+            (None, None) => true,
+            _ => false,
+        };
+        plain_eq && sealed_eq
     }
 }
 

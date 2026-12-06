@@ -1,5 +1,5 @@
 use std::fs::{File, FileTimes, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,14 +23,15 @@ use mhs_muxer::{
     inspect_media_file, is_incomplete_split_volume, mux_media_auto,
 };
 use mhs_net::{
-    HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
-    is_real_googlevideo_domain, sanitize_media_cdn_url,
+    HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_any_adapter_spec,
+    is_direct_mobile_googlevideo_url, is_real_googlevideo_domain, sanitize_media_cdn_url,
 };
 use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::{
     ScopedJobObject, SparsePartFile, check_disk_preflight, get_long_path_no_verbatim,
     has_reparse_point_in_path, write_zone_identifier,
 };
+use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -66,6 +67,7 @@ pub struct PostProcessOutcome {
     pub deferred_split_archive: bool,
     pub virus_scan_ran: bool,
     pub virus_scan_exit_code: Option<u32>,
+    pub saved_archive_passwords_changed: bool,
 }
 
 /// Complete 9-stage post-download pipeline matching `MehediDownloadPostProcessor.cs`:
@@ -86,7 +88,6 @@ pub struct DownloadPostProcessor {
     disk_pool: Option<Arc<OverlappedDiskPool>>,
     relay_hub: Option<Arc<BrowserRelayHub>>,
     vault: Option<SecretsVault>,
-    store: Option<Arc<StateStore>>,
 }
 
 impl DownloadPostProcessor {
@@ -105,7 +106,6 @@ impl DownloadPostProcessor {
             disk_pool: None,
             relay_hub: None,
             vault: None,
-            store: None,
         }
     }
 
@@ -127,12 +127,15 @@ impl DownloadPostProcessor {
         self
     }
 
-    /// Attaches a [`StateStore`] for persisting promoted MRU archive passwords.
+    /// Attaches the [`SecretsVault`] from a [`StateStore`] for unsealing saved archive passwords.
+    ///
+    /// Promoted MRU passwords are reported via [`PostProcessOutcome::saved_archive_passwords_changed`]
+    /// so the caller persists config updates through its synchronized config mutation path rather
+    /// than overwriting `config.json` directly here.
     pub fn with_store(mut self, store: Arc<StateStore>) -> Self {
         if self.vault.is_none() {
             self.vault = Some(store.vault().clone());
         }
-        self.store = Some(store);
         self
     }
 
@@ -408,6 +411,7 @@ impl DownloadPostProcessor {
         // Stage 9: Safe archive auto-extract
         let mut extract_result: Option<ExtractResult> = None;
         let mut deferred_split_archive = false;
+        let mut saved_archive_passwords_changed = false;
         if (item.auto_extract || cfg.auto_extract_archives)
             && is_supported_archive_file(&final_target_path)
         {
@@ -456,8 +460,9 @@ impl DownloadPostProcessor {
                     if let Some(pwd_idx) = res.matched_password_index
                         && let Some(matched) = passwords.get(pwd_idx)
                         && !matched.is_empty()
+                        && self.promote_saved_archive_password_mru(cfg, matched.as_str())
                     {
-                        self.promote_saved_archive_password_mru(cfg, matched.as_str());
+                        saved_archive_passwords_changed = true;
                     }
                     extract_result = Some(res);
                 }
@@ -473,6 +478,7 @@ impl DownloadPostProcessor {
             deferred_split_archive,
             virus_scan_ran,
             virus_scan_exit_code,
+            saved_archive_passwords_changed,
         })
     }
 
@@ -532,6 +538,16 @@ impl DownloadPostProcessor {
         let can_relay_audio = |url: &str| {
             has_relay_hub && source_tab_id >= 0 && !is_direct_mobile_googlevideo_url(url)
         };
+        let check_relay_allowed_by_vpn = || -> MhsResult<()> {
+            let cfg_snap = self.policy.config_snapshot();
+            if !is_any_adapter_spec(&cfg_snap.bound_network_adapter) {
+                return Err(MhsError::VpnKillSwitch(
+                    "VPN kill-switch blocked Browser Relay fallback for companion audio while a bound network adapter is active"
+                        .into(),
+                ));
+            }
+            Ok(())
+        };
 
         let mut supports_ranges = is_real_googlevideo_domain(&aux_url);
         if !aux_total_authoritative || !supports_ranges {
@@ -544,6 +560,7 @@ impl DownloadPostProcessor {
             if let Ok(meta) = probe_res {
                 if !meta.success && matches!(meta.status_code, 401 | 403) {
                     if can_relay_audio(&aux_url) {
+                        check_relay_allowed_by_vpn()?;
                         return self
                             .download_companion_audio_via_relay(
                                 item,
@@ -607,6 +624,7 @@ impl DownloadPostProcessor {
                         }
                     ) && can_relay_audio(&aux_url)
                     {
+                        check_relay_allowed_by_vpn()?;
                         let _ = std::fs::remove_file(audio_temp_path);
                         return self
                             .download_companion_audio_via_relay(
@@ -649,6 +667,7 @@ impl DownloadPostProcessor {
                     }
                 ) && can_relay_audio(&aux_url) =>
             {
+                check_relay_allowed_by_vpn()?;
                 let _ = std::fs::remove_file(audio_temp_path);
                 self.download_companion_audio_via_relay(
                     item,
@@ -673,6 +692,13 @@ impl DownloadPostProcessor {
         cancel: &CancellationToken,
         progress_cb: Option<&ProgressCallback>,
     ) -> MhsResult<()> {
+        let cfg_snap = self.policy.config_snapshot();
+        if !is_any_adapter_spec(&cfg_snap.bound_network_adapter) {
+            return Err(MhsError::VpnKillSwitch(
+                "VPN kill-switch blocked Browser Relay fallback for companion audio while a bound network adapter is active"
+                    .into(),
+            ));
+        }
         let Some(ref relay_hub) = self.relay_hub else {
             return Err(MhsError::Internal(
                 "companion audio relay requested without BrowserRelayHub".into(),
@@ -1313,8 +1339,8 @@ impl DownloadPostProcessor {
             let eff_total = resp.content_length().filter(|&v| v > 0).or(known_total);
             emit_audio_progress(progress_cb, 0, eff_total, 0.0, None, 1);
 
-            let out_file = File::create(audio_temp_path)?;
-            let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+            let out_file = tokio::fs::File::create(audio_temp_path).await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, out_file);
             let mut got = 0u64;
             let mut last_tick_at = Instant::now();
             let mut last_tick_bytes = 0u64;
@@ -1326,7 +1352,7 @@ impl DownloadPostProcessor {
                     biased;
                     _ = cancel.cancelled() => {
                         drop(writer);
-                        let _ = std::fs::remove_file(audio_temp_path);
+                        let _ = tokio::fs::remove_file(audio_temp_path).await;
                         return Err(MhsError::Cancelled);
                     }
                     c = resp.chunk() => c,
@@ -1347,17 +1373,17 @@ impl DownloadPostProcessor {
                     apply_gcra_limit(item_limiter.as_deref(), chunk.len(), cancel).await
                 {
                     drop(writer);
-                    let _ = std::fs::remove_file(audio_temp_path);
+                    let _ = tokio::fs::remove_file(audio_temp_path).await;
                     return Err(err);
                 }
                 if let Err(err) =
                     apply_gcra_limit(Some(&self.global_limiter), chunk.len(), cancel).await
                 {
                     drop(writer);
-                    let _ = std::fs::remove_file(audio_temp_path);
+                    let _ = tokio::fs::remove_file(audio_temp_path).await;
                     return Err(err);
                 }
-                writer.write_all(&chunk)?;
+                writer.write_all(&chunk).await?;
                 got = got.saturating_add(chunk.len() as u64);
 
                 let now = Instant::now();
@@ -1385,7 +1411,7 @@ impl DownloadPostProcessor {
 
             if let Some(err) = stream_err {
                 drop(writer);
-                let _ = std::fs::remove_file(audio_temp_path);
+                let _ = tokio::fs::remove_file(audio_temp_path).await;
                 last_err = Some(err);
                 if attempt + 1 >= COMPANION_AUDIO_RETRIES {
                     break;
@@ -1398,11 +1424,9 @@ impl DownloadPostProcessor {
                 }
             }
 
-            writer.flush()?;
-            let inner = writer
-                .into_inner()
-                .map_err(|e| MhsError::Io(e.into_error()))?;
-            inner.sync_all()?;
+            writer.flush().await?;
+            let inner = writer.into_inner();
+            inner.sync_all().await?;
             drop(inner);
 
             emit_audio_progress(progress_cb, got, eff_total.or(Some(got)), 0.0, None, 0);
@@ -1453,9 +1477,13 @@ impl DownloadPostProcessor {
         out
     }
 
-    fn promote_saved_archive_password_mru(&self, cfg: &mut AppConfig, plain_password: &str) {
+    fn promote_saved_archive_password_mru(
+        &self,
+        cfg: &mut AppConfig,
+        plain_password: &str,
+    ) -> bool {
         if plain_password.is_empty() {
-            return;
+            return false;
         }
         let existing_idx = cfg.saved_archive_passwords.iter().position(|s| {
             if !s.expose().is_empty() {
@@ -1487,9 +1515,7 @@ impl DownloadPostProcessor {
             }
         }
 
-        if changed && let Some(ref store) = self.store {
-            let _ = store.save_config(cfg);
-        }
+        changed
     }
 
     async fn run_antivirus_scan(&self, cfg: &AppConfig, target_path: &Path) -> MhsResult<u32> {
@@ -1785,7 +1811,10 @@ enum CompanionRangeResult {
 
 fn build_companion_audio_spec(item: &DownloadItem, aux_url: &str) -> HttpRequestSpec {
     let mut spec = build_item_request_spec(item, aux_url);
-    spec.origin_url = Some(aux_url.to_string());
+    // Preserve the primary download's origin URL so `MhsHttpClient` strips cookies, Basic Auth,
+    // Authorization, Referer, and Origin if `aux_url` crosses origins/clusters or downgrades
+    // from HTTPS to HTTP.
+    spec.origin_url = Some(item.url.clone());
     spec.post_body = None;
     spec.retry_own_ua_on_403_412 = true;
     spec
@@ -1884,5 +1913,63 @@ fn emit_rebuild_stage_progress(
             segments: None,
             preserve_byte_totals: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_audio_spec_preserves_primary_origin_url() {
+        let item = DownloadItem {
+            url: "https://video.example.com/stream/video.mp4".to_string(),
+            cookies: SecretString::new_plain("sid=topsecret".to_string()),
+            auth_user: "alice".to_string(),
+            auth_password: SecretString::new_plain("pw123".to_string()),
+            ..Default::default()
+        };
+        let aux = "http://evil.other.example/audio.m4a";
+        let spec = build_companion_audio_spec(&item, aux);
+        assert_eq!(spec.url, aux);
+        assert_eq!(
+            spec.origin_url.as_deref(),
+            Some("https://video.example.com/stream/video.mp4"),
+            "origin_url must remain the primary download URL so MhsHttpClient strips creds cross-origin or on downgrade"
+        );
+    }
+
+    #[test]
+    fn promote_saved_archive_password_mru_reports_change_without_writing_store() {
+        let policy = NetworkPolicyManager::new(AppConfig::default());
+        let pp = DownloadPostProcessor::new(policy);
+        let mut cfg = AppConfig::default();
+
+        assert!(
+            !pp.promote_saved_archive_password_mru(&mut cfg, ""),
+            "empty password must not mutate saved_archive_passwords"
+        );
+        assert!(
+            pp.promote_saved_archive_password_mru(&mut cfg, "alpha"),
+            "first password insertion must report changed=true"
+        );
+        assert!(
+            !pp.promote_saved_archive_password_mru(&mut cfg, "alpha"),
+            "password already at index 0 must report changed=false"
+        );
+        assert!(
+            pp.promote_saved_archive_password_mru(&mut cfg, "beta"),
+            "second password insertion must report changed=true"
+        );
+        assert_eq!(cfg.saved_archive_passwords.len(), 2);
+        assert_eq!(cfg.saved_archive_passwords[0].expose(), "beta");
+        assert_eq!(cfg.saved_archive_passwords[1].expose(), "alpha");
+
+        assert!(
+            pp.promote_saved_archive_password_mru(&mut cfg, "alpha"),
+            "promoting non-head password to MRU head must report changed=true"
+        );
+        assert_eq!(cfg.saved_archive_passwords[0].expose(), "alpha");
+        assert_eq!(cfg.saved_archive_passwords[1].expose(), "beta");
     }
 }

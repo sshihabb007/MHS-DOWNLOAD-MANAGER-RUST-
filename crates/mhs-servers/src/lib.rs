@@ -39,10 +39,10 @@ pub use native_host::{
     run_native_messaging_loop_with_options,
 };
 pub use remote_ui::{
-    DEFAULT_REMOTE_UI_PORT, MAX_CONCURRENT_REMOTE_CONNECTIONS, MAX_PAIR_ATTEMPTS_PER_MINUTE,
-    MAX_REMOTE_HEADER_BYTES, MAX_REMOTE_JSON_BODY_BYTES, MAX_REMOTE_TORRENT_BODY_BYTES,
-    RemoteUiServerHandle, RemoteUiServerOptions, ensure_fresh_pairing_code,
-    get_local_lan_dashboard_url, get_primary_lan_ip, is_pairing_code_valid_not_expired,
-    render_qr_matrix, render_qr_unicode, sha256_hex_lower, start_remote_ui_server,
-    start_remote_ui_server_with_options,
+    DEFAULT_REMOTE_UI_PORT, MAX_CONCURRENT_REMOTE_CONNECTIONS,
+    MAX_GLOBAL_CONSECUTIVE_PAIR_FAILURES, MAX_PAIR_ATTEMPTS_PER_MINUTE, MAX_REMOTE_HEADER_BYTES,
+    MAX_REMOTE_JSON_BODY_BYTES, MAX_REMOTE_TORRENT_BODY_BYTES, RemoteUiServerHandle,
+    RemoteUiServerOptions, ensure_fresh_pairing_code, get_local_lan_dashboard_url,
+    get_primary_lan_ip, is_pairing_code_valid_not_expired, render_qr_matrix, render_qr_unicode,
+    sha256_hex_lower, start_remote_ui_server, start_remote_ui_server_with_options,
 };

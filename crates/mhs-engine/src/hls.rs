@@ -382,6 +382,7 @@ impl HlsDownloader {
         let next_idx = Arc::new(AtomicUsize::new(0));
         let completed_count = Arc::new(AtomicUsize::new(0));
         let accumulated_bytes = Arc::new(AtomicU64::new(0));
+        let last_progress_ms = Arc::new(AtomicU64::new(0));
         let started_at = Instant::now();
         let batch_cancel = cancel.child_token();
 
@@ -397,6 +398,7 @@ impl HlsDownloader {
             let next_i = next_idx.clone();
             let done_cnt = completed_count.clone();
             let acc_bytes = accumulated_bytes.clone();
+            let last_prog_ms = last_progress_ms.clone();
             let item_lim = item_limiter.clone();
             let glob_lim = self.global_limiter.clone();
             let w_cancel = batch_cancel.clone();
@@ -480,30 +482,50 @@ impl HlsDownloader {
                     }
 
                     let done_now = done_cnt.fetch_add(1, Ordering::AcqRel) + 1;
-                    let acc_now = acc_bytes.load(Ordering::Acquire);
                     if let Some(ref cb) = pcb {
-                        let elapsed_sec = started_at.elapsed().as_secs_f64().max(0.2);
-                        let est_total =
-                            ((acc_now as f64 / done_now as f64) * segs.len() as f64).round() as u64;
-                        cb(TransferProgress {
-                            downloaded_bytes: acc_now,
-                            total_bytes: Some(est_total.max(acc_now)),
-                            speed_bps: acc_now as f64 / elapsed_sec,
-                            eta_seconds: None,
-                            active_workers: concurrency,
-                            status: if upd_main {
-                                DownloadStatus::Downloading
-                            } else {
-                                DownloadStatus::Rebuilding
-                            },
-                            status_text: format!(
-                                "{label} {done_now}/{} ({concurrency}x)",
-                                segs.len()
-                            ),
-                            resume_supported: Some(false),
-                            preserve_byte_totals: !upd_main,
-                            ..Default::default()
-                        });
+                        let elapsed = started_at.elapsed();
+                        let elapsed_ms = (elapsed.as_millis() as u64).max(1);
+                        let is_boundary = done_now == 1 || done_now == segs.len();
+                        let should_emit = if is_boundary {
+                            last_prog_ms.store(elapsed_ms, Ordering::Relaxed);
+                            true
+                        } else {
+                            let prev = last_prog_ms.load(Ordering::Relaxed);
+                            elapsed_ms.saturating_sub(prev) >= 200
+                                && last_prog_ms
+                                    .compare_exchange(
+                                        prev,
+                                        elapsed_ms,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                        };
+                        if should_emit {
+                            let acc_now = acc_bytes.load(Ordering::Acquire);
+                            let elapsed_sec = elapsed.as_secs_f64().max(0.2);
+                            let est_total = ((acc_now as f64 / done_now as f64) * segs.len() as f64)
+                                .round() as u64;
+                            cb(TransferProgress {
+                                downloaded_bytes: acc_now,
+                                total_bytes: Some(est_total.max(acc_now)),
+                                speed_bps: acc_now as f64 / elapsed_sec,
+                                eta_seconds: None,
+                                active_workers: concurrency,
+                                status: if upd_main {
+                                    DownloadStatus::Downloading
+                                } else {
+                                    DownloadStatus::Rebuilding
+                                },
+                                status_text: format!(
+                                    "{label} {done_now}/{} ({concurrency}x)",
+                                    segs.len()
+                                ),
+                                resume_supported: Some(false),
+                                preserve_byte_totals: !upd_main,
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
             });

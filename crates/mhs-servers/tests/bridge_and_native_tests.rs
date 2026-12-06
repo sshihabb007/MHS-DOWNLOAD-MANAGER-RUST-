@@ -2148,3 +2148,110 @@ async fn bridge_capture_hooks_preserve_extension_metadata_and_headless_fallback_
     assert_eq!(headless_kernel.snapshot().items.len(), 1);
     h_srv.shutdown_wait().await;
 }
+
+#[tokio::test]
+async fn high04_batch_capture_propagates_incognito_flag() {
+    use mhs_servers::bridge_http::batch_capture_to_request;
+
+    // 1. Hook mode: incognito=true flows into BatchCaptureDialogRequested
+    let tmp = TempDir::new().expect("temp dir");
+    let (_, kernel) = make_test_kernel(&tmp);
+    let token = kernel.store().load_or_create_bridge_token().expect("token");
+    let mut ev_rx = kernel.subscribe_events();
+
+    let batch_kernel = kernel.clone();
+    let handle = start_isolated_bridge(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            hooks: BridgeHooks {
+                on_batch_capture: Some(Arc::new(move |dto| {
+                    let req = batch_capture_to_request(&dto);
+                    batch_kernel.request_browser_batch_capture(req);
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = make_http_client();
+    let resp = client
+        .post(format!(
+            "http://127.0.0.1:{}/shihab/capture-batch",
+            handle.port()
+        ))
+        .header("X-MHS-Bridge-Token", &token)
+        .json(&json!({
+            "pageUrl": "https://private.example.com/files",
+            "pageTitle": "Private Files",
+            "cookies": "sid=secret",
+            "userAgent": "TestUA",
+            "incognito": true,
+            "links": [
+                { "url": "https://private.example.com/a.zip", "text": "A", "fileType": "zip", "referer": "" }
+            ],
+            "startImmediately": false
+        }))
+        .send()
+        .await
+        .expect("POST /shihab/capture-batch incognito");
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let mut saw_incognito_batch = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let UiEvent::BatchCaptureDialogRequested(batch) = ev {
+            assert!(
+                batch.incognito,
+                "BatchCaptureRequest must preserve incognito=true"
+            );
+            saw_incognito_batch = true;
+        }
+    }
+    assert!(saw_incognito_batch);
+    handle.shutdown_wait().await;
+
+    // 2. Headless mode: incognito=true marks created DownloadItems as is_private_incognito
+    let tmp_h = TempDir::new().expect("temp dir headless");
+    let (_, headless_kernel) = make_test_kernel(&tmp_h);
+    let h_tok = headless_kernel
+        .store()
+        .load_or_create_bridge_token()
+        .expect("headless token");
+    let h_srv = start_isolated_bridge(
+        headless_kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let h_resp = client
+        .post(format!(
+            "http://127.0.0.1:{}/shihab/capture-batch",
+            h_srv.port()
+        ))
+        .header("X-MHS-Bridge-Token", &h_tok)
+        .json(&json!({
+            "pageUrl": "https://private.example.com/files",
+            "pageTitle": "Private Files",
+            "incognito": true,
+            "links": [
+                { "url": "https://private.example.com/one.zip", "text": "one", "fileType": "zip", "referer": "" },
+                { "url": "https://private.example.com/two.zip", "text": "two", "fileType": "zip", "referer": "" }
+            ],
+            "startImmediately": false
+        }))
+        .send()
+        .await
+        .expect("headless batch incognito");
+    assert_eq!(h_resp.status().as_u16(), 200);
+    let items = headless_kernel.items_snapshot();
+    assert_eq!(items.len(), 2);
+    assert!(
+        items.iter().all(|it| it.is_private_incognito),
+        "all headless batch items must inherit incognito=true"
+    );
+    h_srv.shutdown_wait().await;
+}

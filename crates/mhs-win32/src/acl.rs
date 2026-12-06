@@ -15,13 +15,13 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE,
-    CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, GetTokenInformation, InitializeSecurityDescriptor, IsValidSid,
-    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    AclSizeInformation, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+    GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
+    InitializeSecurityDescriptor, IsValidSid, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -452,11 +452,18 @@ impl Drop for LocalFreeWide {
     }
 }
 
-/// Snapshot of a filesystem object's protected DACL state and ACE SID/mask list.
+// WinNT.h `ACE_HEADER.AceType` constants (`Win32_System_SystemServices` is not enabled in workspace `windows-sys`).
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+/// Snapshot of a filesystem object's protected DACL state and ACE SID/mask lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaclInspection {
     pub is_protected: bool,
+    /// `ACCESS_ALLOWED_ACE_TYPE` entries (`(sid_string, access_mask)`).
     pub aces: Vec<(String, u32)>,
+    /// `ACCESS_DENIED_ACE_TYPE` entries (`(sid_string, access_mask)`).
+    pub denied_aces: Vec<(String, u32)>,
     pub current_user_sid: String,
 }
 
@@ -538,22 +545,53 @@ pub fn inspect_file_dacl(path: &Path) -> Win32Result<DaclInspection> {
     }
 
     let mut aces = Vec::with_capacity(size_info.AceCount as usize);
+    let mut denied_aces = Vec::new();
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
         // SAFETY: `idx < size_info.AceCount` within valid `pdacl`.
         if unsafe { GetAce(pdacl, idx, &mut ace_ptr) } == 0 {
             return Err(Win32Error::from_last_error("GetAce"));
         }
-        // SAFETY: ACE header verified within ACL bounds.
-        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-        let sid_ptr = (&ace.SidStart as *const u32) as PSID;
-        let sid_string = sid_ptr_to_string(sid_ptr)?;
-        aces.push((sid_string, ace.Mask));
+        if ace_ptr.is_null() {
+            return Err(Win32Error::InvalidHandle("GetAce"));
+        }
+        // SAFETY: Every Win32 ACE begins with `ACE_HEADER` within valid ACL bounds.
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        match header.AceType {
+            ACCESS_ALLOWED_ACE_TYPE => {
+                if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Err(Win32Error::InvalidArgument(
+                        "truncated ACCESS_ALLOWED_ACE".to_string(),
+                    ));
+                }
+                // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize` covers `ACCESS_ALLOWED_ACE`.
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                let sid_string = sid_ptr_to_string(sid_ptr)?;
+                aces.push((sid_string, ace.Mask));
+            }
+            ACCESS_DENIED_ACE_TYPE => {
+                if (header.AceSize as usize) < std::mem::size_of::<ACCESS_DENIED_ACE>() {
+                    return Err(Win32Error::InvalidArgument(
+                        "truncated ACCESS_DENIED_ACE".to_string(),
+                    ));
+                }
+                // SAFETY: `header.AceType == ACCESS_DENIED_ACE_TYPE` and `AceSize` covers `ACCESS_DENIED_ACE`.
+                let ace = unsafe { &*(ace_ptr as *const ACCESS_DENIED_ACE) };
+                let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                let sid_string = sid_ptr_to_string(sid_ptr)?;
+                denied_aces.push((sid_string, ace.Mask));
+            }
+            _ => {
+                // Skip non-standard/object/audit ACE types rather than misinterpreting their layout as `ACCESS_ALLOWED_ACE`.
+            }
+        }
     }
 
     Ok(DaclInspection {
         is_protected: (control & SE_DACL_PROTECTED) != 0,
         aces,
+        denied_aces,
         current_user_sid,
     })
 }

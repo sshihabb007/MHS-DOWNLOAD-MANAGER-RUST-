@@ -217,6 +217,12 @@ pub struct BatchCapturePayload {
     pub user_agent: Option<String>,
     pub links: Option<Vec<BatchLinkEntryPayload>>,
     pub start_immediately: Option<bool>,
+    #[serde(
+        default,
+        alias = "private",
+        deserialize_with = "mhs_core::serde_compat::deserialize_null_default"
+    )]
+    pub incognito: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1485,6 +1491,7 @@ pub fn batch_capture_to_request(dto: &BatchCapturePayload) -> BatchCaptureReques
             })
             .collect(),
         start_immediately: dto.start_immediately.unwrap_or(false),
+        incognito: dto.incognito,
     }
 }
 

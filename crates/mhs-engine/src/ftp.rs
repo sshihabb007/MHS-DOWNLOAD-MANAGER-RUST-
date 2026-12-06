@@ -27,6 +27,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_native_tls::TlsStream;
 use tokio_util::sync::CancellationToken;
@@ -262,7 +263,7 @@ impl FtpDownloader {
             FtpTlsMode::Plain if cfg.ftp_enable_tls => FtpTlsMode::Explicit,
             FtpTlsMode::Plain => FtpTlsMode::Plain,
         };
-        let (user, pass) = resolve_ftp_credentials(&parsed, item, &cfg)?;
+        let (user, pass) = resolve_ftp_credentials(&parsed, effective_tls, item, &cfg)?;
         let remote_path = remote_ftp_path(&parsed)?;
 
         let mut client = FtpControlSession::connect(
@@ -315,7 +316,7 @@ impl FtpDownloader {
             FtpTlsMode::Plain if cfg.ftp_enable_tls => FtpTlsMode::Explicit,
             FtpTlsMode::Plain => FtpTlsMode::Plain,
         };
-        let (user, pass) = resolve_ftp_credentials(&parsed, Some(item), &cfg)?;
+        let (user, pass) = resolve_ftp_credentials(&parsed, effective_tls, Some(item), &cfg)?;
         let remote_path = remote_ftp_path(&parsed)?;
 
         let save_dir = ensure_safe_save_dir(&item.save_directory)?;
@@ -472,12 +473,8 @@ impl FtpDownloader {
                     .map(|s| AtomicU64::new(s.downloaded_bytes.max(0) as u64))
                     .collect(),
             );
-            let seg_progress_state = Arc::new(std::sync::Mutex::new((
-                item.segments.clone(),
-                Instant::now()
-                    .checked_sub(Duration::from_secs(1))
-                    .unwrap_or_else(Instant::now),
-            )));
+            let seg_progress_state = Arc::new(std::sync::Mutex::new(item.segments.clone()));
+            let last_progress_ms = Arc::new(AtomicU64::new(0));
             if let Some(ref cb) = progress_cb {
                 let init_dl = total_downloaded.load(Ordering::Acquire);
                 cb(TransferProgress {
@@ -521,6 +518,7 @@ impl FtpDownloader {
                 let dl_counter = total_downloaded.clone();
                 let seg_dl_counters = seg_downloaded.clone();
                 let seg_state = seg_progress_state.clone();
+                let last_emit = last_progress_ms.clone();
                 let w_server_ip = server_ip_opt.clone();
                 let w_server_cc = server_cc_opt.clone();
                 let w_cancel = batch_cancel.clone();
@@ -547,96 +545,116 @@ impl FtpDownloader {
                     let mut read_buf = vec![0u8; 64 * 1024];
                     let mut write_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
                     let mut spare_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+                    let mut pending_write: Option<oneshot::Receiver<MhsResult<BytesMut>>> = None;
 
-                    while cursor <= end_off {
-                        if w_cancel.is_cancelled() {
-                            return Err(MhsError::Cancelled);
-                        }
-                        let want = read_buf.len().min((end_off - cursor + 1) as usize);
-                        let n = tokio::select! {
-                            biased;
-                            _ = w_cancel.cancelled() => return Err(MhsError::Cancelled),
-                            res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf[..want])) => {
-                                res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
+                    let transfer_res: MhsResult<()> = async {
+                        while cursor <= end_off {
+                            if w_cancel.is_cancelled() {
+                                return Err(MhsError::Cancelled);
                             }
-                        };
-                        if n == 0 {
-                            return Err(MhsError::Io(io::Error::new(
-                                ErrorKind::UnexpectedEof,
-                                format!("FTP segment {seg_vec_idx} ended prematurely at {cursor}/{end_off}"),
-                            )));
-                        }
-                        apply_gcra_limit(item_lim.as_deref(), n, &w_cancel).await?;
-                        apply_gcra_limit(Some(&glob_lim), n, &w_cancel).await?;
-
-                        write_buf.extend_from_slice(&read_buf[..n]);
-                        cursor = cursor.saturating_add(n as u64);
-                        if let Some(seg_counter) = seg_dl_counters.get(seg_vec_idx) {
-                            seg_counter.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        let cur_total = dl_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-
-                        if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
-                            let write_off = cursor - write_buf.len() as u64;
-                            let next_buf = std::mem::replace(&mut spare_buf, BytesMut::new());
-                            let owned = std::mem::replace(&mut write_buf, next_buf);
-                            spare_buf = disk_pool.write_reusable_at(pf_clone.clone(), write_off, owned).await?;
-                        }
-
-                        if let Some(ref cb) = pcb {
-                            let segs_snapshot = {
-                                let mut guard = seg_state.lock().unwrap_or_else(|e| e.into_inner());
-                                let now = Instant::now();
-                                if now.saturating_duration_since(guard.1) >= Duration::from_millis(200) {
-                                    guard.1 = now;
-                                    for (idx, seg_entry) in guard.0.iter_mut().enumerate() {
-                                        if let Some(c) = seg_dl_counters.get(idx) {
-                                            let dl = c.load(Ordering::Relaxed);
-                                            seg_entry.downloaded_bytes = dl as i64;
-                                            let seg_len = seg_entry
-                                                .end_byte
-                                                .saturating_sub(seg_entry.start_byte)
-                                                .saturating_add(1)
-                                                .max(0) as u64;
-                                            seg_entry.segment_state = if seg_len > 0 && dl >= seg_len {
-                                                "Completed.".to_string()
-                                            } else if dl > 0 {
-                                                "FTP Receiving...".to_string()
-                                            } else {
-                                                "Connecting...".to_string()
-                                            };
-                                        }
-                                    }
-                                    Some(guard.0.clone())
-                                } else {
-                                    None
+                            let want = read_buf.len().min((end_off - cursor + 1) as usize);
+                            let n = tokio::select! {
+                                biased;
+                                _ = w_cancel.cancelled() => return Err(MhsError::Cancelled),
+                                res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf[..want])) => {
+                                    res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
                                 }
                             };
-                            if let Some(segs) = segs_snapshot {
-                                let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
-                                let speed_bps = cur_total as f64 / elapsed;
-                                let eta_seconds = if speed_bps > 1.0 && total_bytes > cur_total {
-                                    Some(((total_bytes - cur_total) as f64 / speed_bps).round() as i64)
-                                } else {
-                                    None
-                                };
-                                cb(TransferProgress {
-                                    downloaded_bytes: cur_total,
-                                    total_bytes: Some(total_bytes),
-                                    speed_bps,
-                                    eta_seconds,
-                                    active_workers: desired_conns,
-                                    status: DownloadStatus::Downloading,
-                                    status_text: "Downloading".to_string(),
-                                    resume_supported: Some(true),
-                                    server_ip: w_server_ip.clone(),
-                                    server_country_code: w_server_cc.clone(),
-                                    segments: Some(segs),
-                                    preserve_byte_totals: false,
-                                });
+                            if n == 0 {
+                                return Err(MhsError::Io(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    format!("FTP segment {seg_vec_idx} ended prematurely at {cursor}/{end_off}"),
+                                )));
+                            }
+                            apply_gcra_limit(item_lim.as_deref(), n, &w_cancel).await?;
+                            apply_gcra_limit(Some(&glob_lim), n, &w_cancel).await?;
+
+                            write_buf.extend_from_slice(&read_buf[..n]);
+                            cursor = cursor.saturating_add(n as u64);
+                            if let Some(seg_counter) = seg_dl_counters.get(seg_vec_idx) {
+                                seg_counter.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            let cur_total = dl_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+
+                            if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
+                                drain_ftp_pending_write(&mut pending_write, &mut spare_buf).await?;
+                                let write_off = cursor - write_buf.len() as u64;
+                                let next_buf = std::mem::take(&mut spare_buf);
+                                let owned = std::mem::replace(&mut write_buf, next_buf);
+                                pending_write = Some(
+                                    disk_pool
+                                        .start_write_reusable_at(pf_clone.clone(), write_off, owned)
+                                        .await?,
+                                );
+                            }
+
+                            if let Some(ref cb) = pcb {
+                                let elapsed = started_at.elapsed();
+                                let elapsed_ms = (elapsed.as_millis() as u64).max(1);
+                                let prev = last_emit.load(Ordering::Relaxed);
+                                if (prev == 0 || elapsed_ms.saturating_sub(prev) >= 200)
+                                    && last_emit
+                                        .compare_exchange(
+                                            prev,
+                                            elapsed_ms,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    let segs = {
+                                        let mut guard = seg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                        for (idx, seg_entry) in guard.iter_mut().enumerate() {
+                                            if let Some(c) = seg_dl_counters.get(idx) {
+                                                let dl = c.load(Ordering::Relaxed);
+                                                seg_entry.downloaded_bytes = dl as i64;
+                                                let seg_len = seg_entry
+                                                    .end_byte
+                                                    .saturating_sub(seg_entry.start_byte)
+                                                    .saturating_add(1)
+                                                    .max(0) as u64;
+                                                seg_entry.segment_state = if seg_len > 0 && dl >= seg_len {
+                                                    "Completed.".to_string()
+                                                } else if dl > 0 {
+                                                    "FTP Receiving...".to_string()
+                                                } else {
+                                                    "Connecting...".to_string()
+                                                };
+                                            }
+                                        }
+                                        guard.clone()
+                                    };
+                                    let elapsed_secs = elapsed.as_secs_f64().max(0.2);
+                                    let speed_bps = cur_total as f64 / elapsed_secs;
+                                    let eta_seconds = if speed_bps > 1.0 && total_bytes > cur_total {
+                                        Some(((total_bytes - cur_total) as f64 / speed_bps).round() as i64)
+                                    } else {
+                                        None
+                                    };
+                                    cb(TransferProgress {
+                                        downloaded_bytes: cur_total,
+                                        total_bytes: Some(total_bytes),
+                                        speed_bps,
+                                        eta_seconds,
+                                        active_workers: desired_conns,
+                                        status: DownloadStatus::Downloading,
+                                        status_text: "Downloading".to_string(),
+                                        resume_supported: Some(true),
+                                        server_ip: w_server_ip.clone(),
+                                        server_country_code: w_server_cc.clone(),
+                                        segments: Some(segs),
+                                        preserve_byte_totals: false,
+                                    });
+                                }
                             }
                         }
+                        Ok(())
                     }
+                    .await;
+
+                    let drain_res = drain_ftp_pending_write(&mut pending_write, &mut spare_buf).await;
+                    transfer_res?;
+                    drain_res?;
 
                     if !write_buf.is_empty() {
                         let write_off = cursor - write_buf.len() as u64;
@@ -749,10 +767,11 @@ impl FtpDownloader {
             let mut read_buf = vec![0u8; 64 * 1024];
             let mut write_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
             let mut spare_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+            let mut pending_write: Option<oneshot::Receiver<MhsResult<BytesMut>>> = None;
             let started_at = Instant::now();
-            let mut last_progress_emit = Instant::now()
+            let mut last_progress_emit = started_at
                 .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now);
+                .unwrap_or(started_at);
             let server_ip_opt = (!item.server_ip.is_empty()).then(|| item.server_ip.clone());
             let server_cc_opt =
                 (!item.server_country_code.is_empty()).then(|| item.server_country_code.clone());
@@ -773,69 +792,85 @@ impl FtpDownloader {
                 });
             }
 
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(MhsError::Cancelled);
-                }
-                let n = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(MhsError::Cancelled),
-                    res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf)) => {
-                        res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
+            let single_res: MhsResult<()> = async {
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(MhsError::Cancelled);
                     }
-                };
-                if n == 0 {
-                    break;
-                }
-                apply_gcra_limit(item_limiter.as_deref(), n, &cancel).await?;
-                apply_gcra_limit(Some(&self.global_limiter), n, &cancel).await?;
-
-                write_buf.extend_from_slice(&read_buf[..n]);
-                cursor = cursor.saturating_add(n as u64);
-
-                if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
-                    let write_off = cursor - write_buf.len() as u64;
-                    let next_buf = std::mem::replace(&mut spare_buf, BytesMut::new());
-                    let owned = std::mem::replace(&mut write_buf, next_buf);
-                    spare_buf = self
-                        .disk_pool
-                        .write_reusable_at(pf.clone(), write_off, owned)
-                        .await?;
-                }
-
-                if let Some(ref cb) = progress_cb
-                    && last_progress_emit.elapsed() >= Duration::from_millis(200)
-                {
-                    last_progress_emit = Instant::now();
-                    if let Some(seg) = item.segments.first_mut() {
-                        seg.downloaded_bytes = cursor as i64;
-                    }
-                    let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
-                    let speed_bps = cursor.saturating_sub(resume_offset) as f64 / elapsed;
-                    let eta_seconds = if speed_bps > 1.0
-                        && let Some(tot) = total_opt
-                        && tot > cursor
-                    {
-                        Some(((tot - cursor) as f64 / speed_bps).round() as i64)
-                    } else {
-                        None
+                    let n = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                        res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf)) => {
+                            res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
+                        }
                     };
-                    cb(TransferProgress {
-                        downloaded_bytes: cursor,
-                        total_bytes: total_opt,
-                        speed_bps,
-                        eta_seconds,
-                        active_workers: 1,
-                        status: DownloadStatus::Downloading,
-                        status_text: "Receiving FTP data...".to_string(),
-                        resume_supported: Some(item.resume_supported),
-                        server_ip: server_ip_opt.clone(),
-                        server_country_code: server_cc_opt.clone(),
-                        segments: Some(item.segments.clone()),
-                        preserve_byte_totals: false,
-                    });
+                    if n == 0 {
+                        break;
+                    }
+                    apply_gcra_limit(item_limiter.as_deref(), n, &cancel).await?;
+                    apply_gcra_limit(Some(&self.global_limiter), n, &cancel).await?;
+
+                    write_buf.extend_from_slice(&read_buf[..n]);
+                    cursor = cursor.saturating_add(n as u64);
+
+                    if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
+                        drain_ftp_pending_write(&mut pending_write, &mut spare_buf).await?;
+                        let write_off = cursor - write_buf.len() as u64;
+                        let next_buf = std::mem::take(&mut spare_buf);
+                        let owned = std::mem::replace(&mut write_buf, next_buf);
+                        pending_write = Some(
+                            self.disk_pool
+                                .start_write_reusable_at(pf.clone(), write_off, owned)
+                                .await?,
+                        );
+                    }
+
+                    if let Some(ref cb) = progress_cb {
+                        let now = Instant::now();
+                        if now.saturating_duration_since(last_progress_emit)
+                            >= Duration::from_millis(200)
+                        {
+                            last_progress_emit = now;
+                            if let Some(seg) = item.segments.first_mut() {
+                                seg.downloaded_bytes = cursor as i64;
+                            }
+                            let elapsed = now
+                                .saturating_duration_since(started_at)
+                                .as_secs_f64()
+                                .max(0.2);
+                            let speed_bps = cursor.saturating_sub(resume_offset) as f64 / elapsed;
+                            let eta_seconds = if speed_bps > 1.0
+                                && let Some(tot) = total_opt
+                                && tot > cursor
+                            {
+                                Some(((tot - cursor) as f64 / speed_bps).round() as i64)
+                            } else {
+                                None
+                            };
+                            cb(TransferProgress {
+                                downloaded_bytes: cursor,
+                                total_bytes: total_opt,
+                                speed_bps,
+                                eta_seconds,
+                                active_workers: 1,
+                                status: DownloadStatus::Downloading,
+                                status_text: "Receiving FTP data...".to_string(),
+                                resume_supported: Some(item.resume_supported),
+                                server_ip: server_ip_opt.clone(),
+                                server_country_code: server_cc_opt.clone(),
+                                segments: Some(item.segments.clone()),
+                                preserve_byte_totals: false,
+                            });
+                        }
+                    }
                 }
+                Ok(())
             }
+            .await;
+
+            let drain_res = drain_ftp_pending_write(&mut pending_write, &mut spare_buf).await;
+            single_res?;
+            drain_res?;
 
             if !write_buf.is_empty() {
                 let write_off = cursor - write_buf.len() as u64;
@@ -1504,8 +1539,22 @@ async fn upgrade_to_tls(
     }
 }
 
+async fn drain_ftp_pending_write(
+    pending_write: &mut Option<oneshot::Receiver<MhsResult<BytesMut>>>,
+    spare_buf: &mut BytesMut,
+) -> MhsResult<()> {
+    if let Some(rx) = pending_write.take() {
+        let returned = rx
+            .await
+            .map_err(|_| MhsError::Internal("disk pool worker dropped reply".into()))??;
+        *spare_buf = returned;
+    }
+    Ok(())
+}
+
 fn resolve_ftp_credentials(
     parsed: &Url,
+    effective_tls: FtpTlsMode,
     item: Option<&DownloadItem>,
     cfg: &AppConfig,
 ) -> MhsResult<(String, String)> {
@@ -1522,7 +1571,8 @@ fn resolve_ftp_credentials(
     }
 
     if user.trim().is_empty()
-        && let Some((saved_user, saved_pass)) = find_site_credential_for_url(parsed, cfg)
+        && let Some((saved_user, saved_pass)) =
+            find_site_credential_for_url(parsed, effective_tls, cfg)
     {
         user = saved_user;
         pass = saved_pass;
@@ -1540,7 +1590,11 @@ fn resolve_ftp_credentials(
     Ok((user, pass))
 }
 
-fn find_site_credential_for_url(target: &Url, cfg: &AppConfig) -> Option<(String, String)> {
+fn find_site_credential_for_url(
+    target: &Url,
+    effective_tls: FtpTlsMode,
+    cfg: &AppConfig,
+) -> Option<(String, String)> {
     let target_host = target.host_str()?.to_ascii_lowercase();
     let target_scheme = target.scheme().to_ascii_lowercase();
     let target_path = if target.path().is_empty() {
@@ -1551,20 +1605,33 @@ fn find_site_credential_for_url(target: &Url, cfg: &AppConfig) -> Option<(String
     .to_ascii_lowercase();
 
     for cred in &cfg.site_logins {
-        let mut pat = cred.server_pattern.trim().to_ascii_lowercase();
-        if pat.is_empty() {
+        let raw_pat = cred.server_pattern.trim().to_ascii_lowercase();
+        if raw_pat.is_empty() {
             continue;
         }
-        let mut required_scheme = "";
-        for prefix in ["https://", "http://", "ftps://", "ftp://"] {
-            if let Some(rest) = pat.strip_prefix(prefix) {
-                required_scheme = &prefix[..prefix.len() - 3];
-                pat = rest.to_string();
-                break;
+        let (required_scheme, pat) = match raw_pat.split_once("://") {
+            Some((scheme, rest)) => (scheme, rest),
+            None => ("", raw_pat.as_str()),
+        };
+        // Never send `https://`, `http://`, or bare-host credentials over plaintext `ftp://`
+        // (or explicit-TLS `ftp://`/`ftpes://` which negotiates in cleartext prior to AUTH TLS).
+        // Require an explicit matching FTP scheme prefix in `site_logins`.
+        match effective_tls {
+            FtpTlsMode::Plain => {
+                if required_scheme != "ftp" {
+                    continue;
+                }
             }
-        }
-        if !required_scheme.is_empty() && required_scheme != target_scheme {
-            continue;
+            FtpTlsMode::Explicit => {
+                if required_scheme != "ftp" && required_scheme != "ftpes" {
+                    continue;
+                }
+            }
+            FtpTlsMode::Implicit => {
+                if !required_scheme.is_empty() && required_scheme != target_scheme {
+                    continue;
+                }
+            }
         }
         let (mut pat_host, pat_path) = match pat.split_once('/') {
             Some((h, p)) => (h.trim_end_matches(':').to_string(), format!("/{p}")),
@@ -1650,5 +1717,66 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mhs_core::models::SiteLoginCredential;
+    use mhs_core::secret::SecretString;
+
+    fn site_cred(pattern: &str, user: &str, pass: &str) -> SiteLoginCredential {
+        SiteLoginCredential {
+            server_pattern: pattern.to_string(),
+            user_name: user.to_string(),
+            password: SecretString::new_plain(pass.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plaintext_ftp_requires_explicit_ftp_scheme_in_site_logins() {
+        let ftp_url = Url::parse("ftp://files.example.com/pub/archive.bin").unwrap();
+        let ftps_url = Url::parse("ftps://files.example.com/pub/archive.bin").unwrap();
+
+        let cfg_non_ftp = AppConfig {
+            site_logins: vec![
+                site_cred("https://files.example.com", "https_user", "secret1"),
+                site_cred("http://files.example.com", "http_user", "secret2"),
+                site_cred("ftps://files.example.com", "ftps_user", "secret3"),
+                site_cred("files.example.com", "bare_user", "secret4"),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            find_site_credential_for_url(&ftp_url, FtpTlsMode::Plain, &cfg_non_ftp),
+            None,
+            "plaintext ftp:// must reject https://, http://, ftps://, and bare-host site_logins"
+        );
+        assert_eq!(
+            find_site_credential_for_url(&ftp_url, FtpTlsMode::Explicit, &cfg_non_ftp),
+            None,
+            "explicit FTPS must reject https:// and bare-host site_logins"
+        );
+        assert_eq!(
+            find_site_credential_for_url(&ftps_url, FtpTlsMode::Implicit, &cfg_non_ftp),
+            Some(("ftps_user".to_string(), "secret3".to_string())),
+            "implicit ftps:// should match explicit ftps:// credential"
+        );
+
+        let cfg_ftp = AppConfig {
+            site_logins: vec![
+                site_cred("https://files.example.com", "https_user", "secret1"),
+                site_cred("ftp://files.example.com", "ftp_user", "ftp_pass"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_site_credential_for_url(&ftp_url, FtpTlsMode::Plain, &cfg_ftp),
+            Some(("ftp_user".to_string(), "ftp_pass".to_string())),
+            "plaintext ftp:// should match explicit ftp:// credential"
+        );
     }
 }

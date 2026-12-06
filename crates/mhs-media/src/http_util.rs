@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::fs::File;
 use std::path::Path;
 
 use mhs_core::checksum::{ChecksumAlgo, compute_reader_checksum, verify_hex_constant_time};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::path_safety::sanitize_file_name;
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
 /// Validates that `candidate` is strictly a 64-character ASCII hexadecimal SHA-256 digest.
@@ -185,16 +185,16 @@ pub(crate) async fn stream_response_to_verified_temp(
         )));
     }
 
-    if temp_path.exists() {
-        let _ = std::fs::remove_file(temp_path);
-    }
+    let _ = tokio::fs::remove_file(temp_path).await;
 
     let mut guard = TempFileCleanupGuard::new(temp_path);
-    let mut file = OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(temp_path)?;
+        .open(temp_path)
+        .await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
 
@@ -220,7 +220,7 @@ pub(crate) async fn stream_response_to_verified_temp(
                 "download exceeded maximum allowed {max_bytes} bytes"
             )));
         }
-        file.write_all(&bytes)?;
+        writer.write_all(&bytes).await?;
         hasher.update(&bytes);
         written = next_total;
         if let Some(cb) = progress_cb {
@@ -228,7 +228,9 @@ pub(crate) async fn stream_response_to_verified_temp(
         }
     }
 
-    file.sync_all()?;
+    writer.flush().await?;
+    let file = writer.into_inner();
+    file.sync_all().await?;
     drop(file);
 
     if known_size_bytes > 0 && written != known_size_bytes as u64 {

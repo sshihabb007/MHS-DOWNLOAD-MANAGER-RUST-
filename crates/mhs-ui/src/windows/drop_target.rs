@@ -368,11 +368,12 @@ pub fn show_drop_target_unlocked(hwnd: HWND, visible: bool) {
 
 impl Drop for FloatingDropTarget {
     fn drop(&mut self) {
-        let (hwnd, drop_reg) = {
-            let mut st = self.inner.borrow_mut();
+        let (hwnd, drop_reg) = if let Ok(mut st) = self.inner.try_borrow_mut() {
             let reg = st.drop_registered;
             st.drop_registered = false;
             (st.hwnd, reg)
+        } else {
+            (HWND::default(), false)
         };
         if !hwnd.is_invalid() {
             if drop_reg {
@@ -436,8 +437,7 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         if !raw_ptr.is_null() {
             unsafe {
                 let inner_ref = &*raw_ptr;
-                {
-                    let mut st = inner_ref.borrow_mut();
+                if let Ok(mut st) = inner_ref.try_borrow_mut() {
                     st.hwnd = hwnd;
                     st.attached.store(true, Ordering::Release);
                 }
@@ -453,8 +453,7 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let rc = Rc::from_raw(raw);
-                {
-                    let mut st = rc.borrow_mut();
+                if let Ok(mut st) = rc.try_borrow_mut() {
                     st.destroyed = true;
                     st.hwnd = HWND::default();
                 }
@@ -482,8 +481,7 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             let _ = unsafe { GetCursorPos(&mut pt) };
             let mut wr = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
-            {
-                let mut st = inner.borrow_mut();
+            if let Ok(mut st) = inner.try_borrow_mut() {
                 st.state.dragging = true;
                 st.state.drag_origin_cursor = (pt.x, pt.y);
                 st.state.drag_origin_window = (wr.left, wr.top);
@@ -492,8 +490,7 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let move_pos = {
-                let st = inner.borrow();
+            let move_pos = inner.try_borrow().ok().and_then(|st| {
                 if st.state.dragging {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
@@ -506,10 +503,12 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 } else {
                     None
                 }
-            };
+            });
             if let Some((nx, ny)) = move_pos {
-                inner.borrow_mut().state.x = nx;
-                inner.borrow_mut().state.y = ny;
+                if let Ok(mut st) = inner.try_borrow_mut() {
+                    st.state.x = nx;
+                    st.state.y = ny;
+                }
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
@@ -527,12 +526,11 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let was_dragging = {
-                let mut st = inner.borrow_mut();
+            let was_dragging = inner.try_borrow_mut().ok().is_some_and(|mut st| {
                 let d = st.state.dragging;
                 st.state.dragging = false;
                 d
-            };
+            });
             if was_dragging {
                 let _ = unsafe { ReleaseCapture() };
             }

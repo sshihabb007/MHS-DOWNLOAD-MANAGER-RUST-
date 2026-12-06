@@ -354,24 +354,20 @@ impl RunningServices {
             }));
 
             let cnl_kernel = kernel.clone();
-            cnl2_links_hook = Some(Arc::new(move |urls, safe_source, passwords| {
+            cnl2_links_hook = Some(Arc::new(move |urls, safe_source, _passwords| {
                 if urls.is_empty() {
                     return;
                 }
-                let first_password = passwords
-                    .split(['\r', '\n', ','])
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                    .map(str::to_string);
                 let referer = (!safe_source.is_empty()).then_some(safe_source.clone());
 
+                // Never auto-start downloads or auto-extract with untrusted CNL2 passwords (MED-06).
                 if urls.len() == 1 {
                     if let Some(url) = urls.into_iter().next() {
                         let _ = cnl_kernel.request_browser_capture(AddDownloadRequest {
                             url,
                             referer,
-                            archive_password: first_password,
-                            start_immediately: true,
+                            auto_extract: Some(false),
+                            start_immediately: false,
                             ..Default::default()
                         });
                     }
@@ -529,8 +525,12 @@ impl RunningServices {
     async fn shutdown(mut self) {
         self.exit_requested.store(true, Ordering::Release);
         self.exit_notify.notify_one();
-        if let Some(handle) = self.loop_task.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        if let Some(mut handle) = self.loop_task.take()
+            && tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
         }
         if let Some(cnl) = self.cnl2_handle.take() {
             cnl.shutdown_wait().await;
@@ -552,6 +552,14 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
     Ok(0)
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 async fn run_background_service_loop(
     kernel: Arc<AppKernel>,
     exit_requested: Arc<AtomicBool>,
@@ -566,6 +574,7 @@ async fn run_background_service_loop(
     let rss_polling = Arc::new(AtomicBool::new(false));
     let mut update_tick_counter: u32 = if auto_close_ms == 0 { 4319 } else { 0 };
     let update_polling = Arc::new(AtomicBool::new(false));
+    let mut pending_exit_on_idle = false;
 
     let auto_close_sleep = (auto_close_ms > 0)
         .then(|| tokio::time::sleep(Duration::from_millis(u64::from(auto_close_ms))));
@@ -604,6 +613,10 @@ async fn run_background_service_loop(
                     let _ = hb.write_now();
                 }
                 kernel.tick_scheduler();
+                if pending_exit_on_idle && kernel.snapshot().active_count == 0 {
+                    kernel.request_ui_shutdown();
+                    break;
+                }
 
                 rss_tick_counter = rss_tick_counter.saturating_add(1);
                 if rss_tick_counter >= 12
@@ -614,10 +627,10 @@ async fn run_background_service_loop(
                 {
                     rss_tick_counter = 0;
                     let k = kernel.clone();
-                    let guard = rss_polling.clone();
+                    let guard = AtomicFlagGuard(rss_polling.clone());
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let _ = k.poll_rss_feeds_once().await;
-                        guard.store(false, Ordering::Release);
                     });
                 }
 
@@ -630,26 +643,44 @@ async fn run_background_service_loop(
                 {
                     update_tick_counter = 0;
                     let k = kernel.clone();
-                    let guard = update_polling.clone();
+                    let guard = AtomicFlagGuard(update_polling.clone());
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let _ = k.check_for_updates(false).await;
-                        guard.store(false, Ordering::Release);
                     });
                 }
             }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(UiEvent::ShutdownRequested) => break,
+                    Ok(UiEvent::DownloadCompleted {
+                        exit_app_on_complete,
+                        ..
+                    }) => {
+                        if exit_app_on_complete {
+                            pending_exit_on_idle = true;
+                        }
+                        if pending_exit_on_idle && kernel.snapshot().active_count == 0 {
+                            kernel.request_ui_shutdown();
+                            break;
+                        }
+                    }
+                    Ok(UiEvent::DownloadFailed { .. }) => {
+                        if pending_exit_on_idle && kernel.snapshot().active_count == 0 {
+                            kernel.request_ui_shutdown();
+                            break;
+                        }
+                    }
                     Ok(UiEvent::UpdateCheckRequested) => {
                         if update_polling
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                         {
                             let k = kernel.clone();
-                            let guard = update_polling.clone();
+                            let guard = AtomicFlagGuard(update_polling.clone());
                             tokio::spawn(async move {
+                                let _guard = guard;
                                 let _ = k.check_for_updates(true).await;
-                                guard.store(false, Ordering::Release);
                             });
                         }
                     }
@@ -667,7 +698,8 @@ async fn run_background_service_loop(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         eprintln!("mdm warning: background event loop lagged by {skipped} event(s)");
-                        if exit_requested.load(Ordering::Acquire) {
+                        if exit_requested.load(Ordering::Acquire) || kernel.snapshot().shutting_down
+                        {
                             break;
                         }
                     }

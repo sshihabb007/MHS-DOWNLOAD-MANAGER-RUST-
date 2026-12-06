@@ -202,16 +202,33 @@ fn build_version_block(
     block
 }
 
+fn parse_version_words(ver: &str) -> (u32, u32) {
+    let mut parts = ver.split('.').map(|p| {
+        p.split('-')
+            .next()
+            .unwrap_or("0")
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    let major = parts.next().unwrap_or(0) & 0xFFFF;
+    let minor = parts.next().unwrap_or(0) & 0xFFFF;
+    let patch = parts.next().unwrap_or(0) & 0xFFFF;
+    ((major << 16) | minor, patch << 16)
+}
+
 fn build_vs_version_info() -> Vec<u8> {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let ver_quad = format!("{pkg_ver}.0");
+    let (ver_ms, ver_ls) = parse_version_words(pkg_ver);
     let entries = [
         ("CompanyName", "Shihab Mehedi"),
         ("FileDescription", "MHS Download Manager Setup"),
-        ("FileVersion", "2.0.0.0"),
+        ("FileVersion", ver_quad.as_str()),
         ("InternalName", "Setup.exe"),
         ("LegalCopyright", "Copyright (c) 2026 Mehedi Hasan Shihab"),
         ("OriginalFilename", "Setup.exe"),
         ("ProductName", "MHS Download Manager"),
-        ("ProductVersion", "2.0.0.0"),
+        ("ProductVersion", ver_quad.as_str()),
     ];
 
     let string_table = build_version_block("040904b0", 0, 1, |table| {
@@ -244,10 +261,10 @@ fn build_vs_version_info() -> Vec<u8> {
         let fixed_file_info: [u32; 13] = [
             0xFEEF_04BD,
             0x0001_0000,
-            0x0002_0000,
-            0x0000_0000,
-            0x0002_0000,
-            0x0000_0000,
+            ver_ms,
+            ver_ls,
+            ver_ms,
+            ver_ls,
             0x0000_003F,
             0x0000_0000,
             0x0004_0004,

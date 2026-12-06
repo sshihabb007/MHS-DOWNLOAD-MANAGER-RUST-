@@ -639,8 +639,28 @@ fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_
     std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::create_dir_all(&manifest_dir).unwrap();
 
-    // Seed existing manifest containing `\u0041`, `\t`, escaped quotes `\"`, `\b`, `\f`,
-    // surrogate pair `\uD83D\uDE00`, plus a control-injected entry that must be filtered.
+    // Direct RFC 8259 JSON parser roundtrip for unicode escapes, tabs, quotes, and UTF-16 surrogates.
+    let raw_json_sample = concat!(
+        "{\r\n",
+        "  \"sample\": [\r\n",
+        "    \"custom-origin-\\u0041\\t-\\\"quoted\\\"/\",\r\n",
+        "    \"emoji-\\uD83D\\uDE00-origin/\"\r\n",
+        "  ]\r\n",
+        "}\r\n"
+    );
+    let sample_path = tmp.path().join("sample_rfc8259.json");
+    std::fs::write(&sample_path, raw_json_sample).unwrap();
+    let parsed_sample = collect_json_string_array(&sample_path, "sample");
+    assert_eq!(
+        parsed_sample,
+        vec![
+            "custom-origin-A\t-\"quoted\"/".to_string(),
+            "emoji-\u{1F600}-origin/".to_string(),
+        ]
+    );
+
+    // Seed existing manifest containing a valid \u0041-encoded 32-char [a-p] Chrome extension ID
+    // alongside non-Chrome, wildcard, and control-injected entries that AUD-P2-13 MUST reject.
     let pre_chrome = concat!(
         "{\r\n",
         "  \"name\": \"com.shihab.mehedi.idm\",\r\n",
@@ -648,6 +668,9 @@ fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_
         "    \"chrome-extension://\\u0041bcdefghijklmnopabcdefghijklmnop/\",\r\n",
         "    \"custom-origin-\\u0041\\t-\\\"quoted\\\"/\",\r\n",
         "    \"emoji-\\uD83D\\uDE00-origin/\",\r\n",
+        "    \"chrome-extension://*/\",\r\n",
+        "    \"chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/\",\r\n",
+        "    \"https://evil.example/\",\r\n",
         "    \"bad-ctrl-\\u0007-origin/\",\r\n",
         "    \"bad-bs-\\b-origin/\"\r\n",
         "  ]\r\n",
@@ -655,6 +678,25 @@ fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_
     );
     let chrome_manifest = manifest_dir.join("com.shihab.mehedi.idm.json");
     std::fs::write(&chrome_manifest, pre_chrome).unwrap();
+
+    let pre_firefox = concat!(
+        "{\r\n",
+        "  \"name\": \"com.shihab.mehedi.idm\",\r\n",
+        "  \"allowed_extensions\": [\r\n",
+        "    \"custom-addon@example.org\",\r\n",
+        "    \"{12345678-1234-1234-1234-123456789abc}\",\r\n",
+        "    \"*\",\r\n",
+        "    \"bad addon with spaces\",\r\n",
+        "    \"evil\\u0007@example.org\"\r\n",
+        "  ],\r\n",
+        "  \"allowed_origins\": [\r\n",
+        "    \"chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/\",\r\n",
+        "    \"https://untrusted.example/\"\r\n",
+        "  ]\r\n",
+        "}\r\n"
+    );
+    let firefox_manifest = manifest_dir.join("com.shihab.mehedi.idm.firefox.json");
+    std::fs::write(&firefox_manifest, pre_firefox).unwrap();
 
     let exe_path = install_dir.join("mdm.exe");
     write_native_host_manifests(&manifest_dir, None, &exe_path, &ext_dir)
@@ -667,14 +709,11 @@ fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_
             .any(|c| (c as u32) < 0x20 && c != '\r' && c != '\n'),
         "RFC 8259 forbids unescaped control characters inside JSON output: {out_text:?}"
     );
-    assert!(
-        out_text.contains(r#"custom-origin-A\t-\"quoted\"/"#),
-        "expected decoded \\u0041, escaped \\t, and escaped \\\" in output JSON: {out_text}"
-    );
-    assert!(
-        out_text.contains("emoji-\u{1F600}-origin/"),
-        "expected UTF-16 surrogate pair roundtrip: {out_text}"
-    );
+    assert!(!out_text.contains("custom-origin"));
+    assert!(!out_text.contains("emoji-"));
+    assert!(!out_text.contains("chrome-extension://*/"));
+    assert!(!out_text.contains("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    assert!(!out_text.contains("evil.example"));
     assert!(!out_text.contains("bad-ctrl"));
     assert!(!out_text.contains("bad-bs"));
 
@@ -683,13 +722,26 @@ fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_
         roundtrip.contains(&"chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_string()),
         "decoded \\u0041 Chrome extension ID should normalize cleanly: {roundtrip:?}"
     );
-    assert!(
-        roundtrip.contains(&"custom-origin-A\t-\"quoted\"/".to_string()),
-        "tab + unicode + escaped quotes must roundtrip cleanly: {roundtrip:?}"
+    assert_eq!(
+        roundtrip.len(),
+        2,
+        "only computed unpacked origin + valid 32-char [a-p] Chrome origin should survive: {roundtrip:?}"
     );
+
+    let ff_exts = collect_json_string_array(&firefox_manifest, "allowed_extensions");
+    assert!(ff_exts.contains(&"idm@shihab.mehedi".to_string()));
+    assert!(ff_exts.contains(&"custom-addon@example.org".to_string()));
+    assert!(ff_exts.contains(&"{12345678-1234-1234-1234-123456789abc}".to_string()));
     assert!(
-        roundtrip.contains(&"emoji-\u{1F600}-origin/".to_string()),
-        "surrogate pair must roundtrip cleanly: {roundtrip:?}"
+        !ff_exts
+            .iter()
+            .any(|e| e == "*" || e.contains("bad addon") || e.contains("evil"))
+    );
+
+    let ff_origins = collect_json_string_array(&firefox_manifest, "allowed_origins");
+    assert_eq!(
+        ff_origins,
+        vec!["chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba/".to_string()]
     );
 }
 

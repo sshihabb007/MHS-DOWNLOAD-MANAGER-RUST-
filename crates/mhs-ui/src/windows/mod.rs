@@ -2955,11 +2955,23 @@ fn pump_desktop_cycle(
                     error.as_deref(),
                 );
             }
-            Ok(UiEvent::DownloadCompleted { id, .. }) => {
+            Ok(UiEvent::DownloadCompleted {
+                id,
+                exit_app_on_complete,
+                ..
+            }) => {
                 let latest_cfg = kernel.config_snapshot();
                 let current = kernel.snapshot();
                 if let Some(row) = current.items.iter().find(|r| r.id == id).cloned() {
                     popup_mgr.on_download_completed(row, &latest_cfg, Instant::now());
+                }
+                if exit_app_on_complete {
+                    main_win.request_exit();
+                    let _ = kernel.dispatch(EngineCommand::Shutdown);
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                    break;
                 }
             }
             Ok(UiEvent::ShutdownRequested) | Err(TryRecvError::Closed) => {

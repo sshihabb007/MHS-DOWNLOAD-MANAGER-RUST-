@@ -43,7 +43,7 @@ use mhs_win32::shell_link::{
 #[cfg(feature = "full")]
 use mhs_win32::acl::{
     apply_restricted_dir_acl, apply_restricted_file_acl, create_restricted_file,
-    get_local_app_data_dir, get_netbios_computer_name, get_windows_user_name,
+    get_local_app_data_dir, get_netbios_computer_name, get_windows_user_name, inspect_file_dacl,
 };
 #[cfg(feature = "full")]
 use mhs_win32::dpapi::{dpapi_protect, dpapi_unprotect};
@@ -1526,4 +1526,122 @@ fn scoped_process_try_wait_distinguishes_exit_code_259_still_active() {
     sleeper.kill().expect("kill sleeper");
     let killed_code = sleeper.wait().expect("wait sleeper");
     assert_ne!(killed_code, 0);
+}
+
+#[cfg(feature = "full")]
+#[test]
+fn inspect_file_dacl_distinguishes_allow_and_deny_ace_types() {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        DENY_ACCESS, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, WinBuiltinGuestsSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target = tmp.path().join("deny_ace_check.dat");
+    {
+        let _f = create_restricted_file(&target).expect("create_restricted_file");
+    }
+
+    let before = inspect_file_dacl(&target).expect("inspect initial DACL");
+    assert!(before.is_protected);
+    assert_eq!(before.aces.len(), 2);
+    assert!(before.denied_aces.is_empty());
+
+    // Add an explicit ACCESS_DENIED_ACE for Builtin Guests (S-1-5-32-546) to the DACL.
+    let mut guest_sid_size = SECURITY_MAX_SID_SIZE;
+    let mut guest_sid = vec![0u32; (guest_sid_size as usize).div_ceil(std::mem::size_of::<u32>())];
+    assert_ne!(
+        unsafe {
+            CreateWellKnownSid(
+                WinBuiltinGuestsSid,
+                ptr::null_mut(),
+                guest_sid.as_mut_ptr().cast(),
+                &mut guest_sid_size,
+            )
+        },
+        0,
+        "CreateWellKnownSid(WinBuiltinGuestsSid)"
+    );
+
+    let wide = to_wide_null(target.as_os_str());
+    let mut old_dacl: *mut ACL = ptr::null_mut();
+    let mut psd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut old_dacl,
+                ptr::null_mut(),
+                &mut psd,
+            )
+        },
+        ERROR_SUCCESS
+    );
+
+    let deny_ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: DENY_ACCESS,
+        grfInheritance: 0,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: guest_sid.as_mut_ptr().cast(),
+        },
+    };
+    let mut new_dacl: *mut ACL = ptr::null_mut();
+    let acl_status = unsafe { SetEntriesInAclW(1, &deny_ea, old_dacl, &mut new_dacl) };
+    if !psd.is_null() {
+        unsafe {
+            LocalFree(psd);
+        }
+    }
+    assert_eq!(acl_status, ERROR_SUCCESS, "SetEntriesInAclW(DENY_ACCESS)");
+    assert!(!new_dacl.is_null());
+
+    let set_status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_dacl,
+            ptr::null_mut(),
+        )
+    };
+    unsafe {
+        LocalFree(new_dacl.cast());
+    }
+    assert_eq!(set_status, ERROR_SUCCESS, "SetNamedSecurityInfoW");
+
+    let after = inspect_file_dacl(&target).expect("inspect DACL with deny ACE");
+    assert!(after.is_protected);
+    assert_eq!(
+        after.aces.len(),
+        2,
+        "ACCESS_DENIED_ACE must NOT be misclassified into allow aces: {:?}",
+        after.aces
+    );
+    assert!(
+        !after.aces.iter().any(|(sid, _)| sid == "S-1-5-32-546"),
+        "denied SID must not appear in allow aces"
+    );
+    assert_eq!(
+        after.denied_aces,
+        vec![("S-1-5-32-546".to_string(), FILE_ALL_ACCESS)],
+        "denied SID must be captured in denied_aces"
+    );
 }

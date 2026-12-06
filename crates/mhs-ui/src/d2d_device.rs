@@ -48,12 +48,17 @@ use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    FindResourceW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    LoadResource, LockResource, SizeofResource,
+};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+#[cfg(any(test, debug_assertions))]
+use windows::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON,
+    GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW,
+    LoadImageW, LookupIconIdFromDirectoryEx, RT_GROUP_ICON, RT_ICON, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON,
 };
 use windows::core::{Error as WinError, HRESULT, Interface, PCSTR, PCWSTR, Result as WinResult, w};
 
@@ -112,6 +117,7 @@ pub fn f32_rgba_to_u32(rgba: [f32; 4]) -> u32 {
 }
 
 static APP_LOGO_PREMULTIPLIED_BGRA: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
+#[cfg(any(test, debug_assertions))]
 const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../../assets/mdm.ico");
 static SHARED_APP_HICONS: OnceLock<(isize, isize)> = OnceLock::new();
 static AUTHOR_AVATAR_PREMULTIPLIED_BGRA: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
@@ -142,6 +148,7 @@ fn load_app_hicon_for_size(cx: i32, cy: i32) -> HICON {
 
     // 2. Fallback path (unit/integration test executables without mdm.res): build HICON from
     //    the closest resolution frame in embedded `assets/mdm.ico`.
+    #[cfg(any(test, debug_assertions))]
     if let Some(frame) = select_ico_frame_for_size(EMBEDDED_APP_ICO, target_w as u32)
         && let Ok(hicon) = unsafe {
             CreateIconFromResourceEx(
@@ -161,6 +168,7 @@ fn load_app_hicon_for_size(cx: i32, cy: i32) -> HICON {
     unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
 }
 
+#[cfg(any(test, debug_assertions))]
 fn select_ico_frame_for_size(ico: &[u8], target_dim: u32) -> Option<&[u8]> {
     if ico.len() < 6 {
         return None;
@@ -230,12 +238,94 @@ pub fn load_shared_app_hicon(small: bool) -> HICON {
     HICON(raw as *mut c_void)
 }
 
+fn load_app_logo_bgra_from_pe_resources() -> Option<(u32, u32, Vec<u8>)> {
+    // Load the 64×64 (or closest) `RT_ICON` entry directly from the executable's `.rsrc` section
+    // (`RT_GROUP_ICON` #1 linked by `bins/mhs-desktop/build.rs`), avoiding a duplicate 193.5 KiB
+    // copy of `assets/mdm.ico` in release `.rdata`.
+    let grp_res = unsafe {
+        FindResourceW(
+            None,
+            PCWSTR(ptr::without_provenance::<u16>(1)),
+            RT_GROUP_ICON,
+        )
+    };
+    if grp_res.is_invalid() {
+        return None;
+    }
+    let grp_size = unsafe { SizeofResource(None, grp_res) } as usize;
+    if grp_size < 6 {
+        return None;
+    }
+    let grp_hglob = unsafe { LoadResource(None, grp_res) }.ok()?;
+    let grp_ptr = unsafe { LockResource(grp_hglob) };
+    if grp_ptr.is_null() {
+        return None;
+    }
+
+    let icon_id = unsafe {
+        LookupIconIdFromDirectoryEx(
+            grp_ptr.cast::<u8>().cast_const(),
+            true,
+            64,
+            64,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    let icon_id = u16::try_from(icon_id).ok().filter(|&id| id != 0)?;
+
+    let icon_res = unsafe {
+        FindResourceW(
+            None,
+            PCWSTR(ptr::without_provenance::<u16>(usize::from(icon_id))),
+            RT_ICON,
+        )
+    };
+    if icon_res.is_invalid() {
+        return None;
+    }
+    let icon_size = unsafe { SizeofResource(None, icon_res) } as usize;
+    if icon_size < 8 {
+        return None;
+    }
+    let icon_hglob = unsafe { LoadResource(None, icon_res) }.ok()?;
+    let icon_ptr = unsafe { LockResource(icon_hglob) };
+    if icon_ptr.is_null() {
+        return None;
+    }
+
+    // SAFETY: `icon_ptr` points to `icon_size` immutable bytes mapped inside the executable's
+    // `.rsrc` section for the lifetime of the current process image.
+    let icon_bytes = unsafe { std::slice::from_raw_parts(icon_ptr.cast::<u8>(), icon_size) };
+    decode_rt_icon_bgra(icon_bytes).ok()
+}
+
+fn decode_rt_icon_bgra(icon_bytes: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if icon_bytes.starts_with(PNG_SIGNATURE) {
+        return decode_gdiplus_image_premultiplied_bgra(icon_bytes)
+            .ok_or_else(|| MhsError::Internal("failed to decode PNG RT_ICON via GDI+".into()));
+    }
+    decode_dib32_bgra(icon_bytes)
+}
+
 fn decoded_app_logo_bgra() -> MhsResult<&'static (u32, u32, Vec<u8>)> {
     if let Some(cached) = APP_LOGO_PREMULTIPLIED_BGRA.get() {
         return Ok(cached);
     }
-    let decoded = decode_ico_best_dib_bgra(EMBEDDED_APP_ICO)?;
-    Ok(APP_LOGO_PREMULTIPLIED_BGRA.get_or_init(|| decoded))
+    if let Some(decoded) = load_app_logo_bgra_from_pe_resources() {
+        return Ok(APP_LOGO_PREMULTIPLIED_BGRA.get_or_init(|| decoded));
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        let decoded = decode_ico_best_dib_bgra(EMBEDDED_APP_ICO)?;
+        Ok(APP_LOGO_PREMULTIPLIED_BGRA.get_or_init(|| decoded))
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        Err(MhsError::Internal(
+            "RT_GROUP_ICON #1 app logo resource not found in executable".into(),
+        ))
+    }
 }
 
 /// Decodes the embedded developer portrait (`assets/author_shihab.jpg`) once into a centered,
@@ -265,6 +355,7 @@ struct GpRect {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct GpBitmapData {
     width: u32,
     height: u32,
@@ -279,19 +370,61 @@ struct LibraryGuard(HMODULE);
 impl Drop for LibraryGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: `self.0` was loaded by `LoadLibraryW` and is freed exactly once.
+            // SAFETY: `self.0` was loaded by `LoadLibraryExW` and is freed exactly once.
             let _ = unsafe { FreeLibrary(self.0) };
         }
     }
 }
 
-/// Decodes an in-memory JPEG/PNG byte slice via built-in Windows `gdiplus.dll` into a centered
-/// square `target_dim × target_dim` circularly alpha-masked premultiplied BGRA buffer.
-pub fn decode_jpeg_circular_avatar_bgra(
+/// Validates GDI+ `BitmapData` geometry and stride invariants for a 32bpp PARGB lock,
+/// returning the verified signed byte stride on success.
+fn validate_gdiplus_bitmap_data(
+    expected_w: u32,
+    expected_h: u32,
+    data: &GpBitmapData,
+    expected_pixel_format: i32,
+) -> Option<isize> {
+    if data.scan0.is_null()
+        || expected_w == 0
+        || expected_h == 0
+        || data.width != expected_w
+        || data.height != expected_h
+        || data.pixel_format != expected_pixel_format
+        || data.stride == 0
+    {
+        return None;
+    }
+    let min_row_bytes = u64::from(expected_w).checked_mul(4)?;
+    let abs_stride = i64::from(data.stride).unsigned_abs();
+    if abs_stride < min_row_bytes {
+        return None;
+    }
+    let max_row = isize::try_from(expected_h - 1).ok()?;
+    let stride_isize = isize::try_from(data.stride).ok()?;
+    max_row.checked_mul(stride_isize)?;
+    Some(stride_isize)
+}
+
+/// Computes the signed byte offset from GDI+ `BitmapData::Scan0` to visual row `sy`.
+///
+/// Per the GDI+ `BitmapData` contract, `Scan0` always points to visual row 0:
+/// - When `stride > 0` (top-down), subsequent rows reside at higher addresses (`sy * stride`).
+/// - When `stride < 0` (bottom-up), `Scan0` sits at the highest row in the buffer and subsequent
+///   rows reside at lower addresses (`sy * stride < 0`).
+#[inline]
+fn gdiplus_row_byte_offset(sy: usize, src_h: u32, stride: isize) -> Option<isize> {
+    if stride == 0 || sy >= src_h as usize {
+        return None;
+    }
+    let sy_isize = isize::try_from(sy).ok()?;
+    sy_isize.checked_mul(stride)
+}
+
+fn with_gdiplus_locked_32bpp_pargb<T>(
     image_bytes: &[u8],
-    target_dim: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    if image_bytes.is_empty() || target_dim == 0 || target_dim > 512 {
+    f: impl FnOnce(u32, u32, *const u8, isize) -> Option<T>,
+) -> Option<T> {
+    if image_bytes.is_empty() {
         return None;
     }
 
@@ -307,9 +440,12 @@ pub fn decode_jpeg_circular_avatar_bgra(
 
     const IMAGE_LOCK_MODE_READ: u32 = 1;
     const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+    const MAX_IMAGE_DIM: u32 = 16_384;
 
-    // SAFETY: Loads the system `gdiplus.dll` and resolves well-known C ABI exports.
-    let module = unsafe { LoadLibraryW(w!("gdiplus.dll")) }.ok()?;
+    // SAFETY: Loads system `gdiplus.dll` strictly from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`)
+    // to prevent DLL search-order hijacking when running in Portable Mode (e.g. `Downloads`).
+    let module =
+        unsafe { LoadLibraryExW(w!("gdiplus.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
     let _lib_guard = LibraryGuard(module);
 
     macro_rules! load_gp_fn {
@@ -329,7 +465,7 @@ pub fn decode_jpeg_circular_avatar_bgra(
     let gp_lock = load_gp_fn!("GdipBitmapLockBits", FnBitmapLockBits);
     let gp_unlock = load_gp_fn!("GdipBitmapUnlockBits", FnBitmapUnlockBits);
 
-    // Copy encoded JPEG bytes into an HGLOBAL-backed COM IStream owned by the stream.
+    // Copy encoded image bytes into an HGLOBAL-backed COM IStream owned by the stream.
     let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, image_bytes.len()) }.ok()?;
     let locked = unsafe { GlobalLock(hmem) };
     if locked.is_null() {
@@ -400,6 +536,8 @@ pub fn decode_jpeg_circular_avatar_bgra(
         || unsafe { gp_height(gp_bitmap, &mut src_h) } != 0
         || src_w == 0
         || src_h == 0
+        || src_w > MAX_IMAGE_DIM
+        || src_h > MAX_IMAGE_DIM
     {
         return None;
     }
@@ -410,95 +548,203 @@ pub fn decode_jpeg_circular_avatar_bgra(
         width: i32::try_from(src_w).ok()?,
         height: i32::try_from(src_h).ok()?,
     };
-    let mut data = GpBitmapData {
-        width: 0,
-        height: 0,
-        stride: 0,
-        pixel_format: 0,
-        scan0: ptr::null_mut(),
-        reserved: 0,
+
+    struct GpBitmapLockGuard {
+        bmp: *mut c_void,
+        data: GpBitmapData,
+        unlock: FnBitmapUnlockBits,
+        locked: bool,
+    }
+    impl Drop for GpBitmapLockGuard {
+        fn drop(&mut self) {
+            if self.locked {
+                // SAFETY: Paired 1:1 with successful `GdipBitmapLockBits` and dropped strictly
+                // before `_bmp_guard` invokes `GdipDisposeImage`.
+                let _ = unsafe { (self.unlock)(self.bmp, &mut self.data) };
+            }
+        }
+    }
+
+    let mut lock_guard = GpBitmapLockGuard {
+        bmp: gp_bitmap,
+        data: GpBitmapData {
+            width: 0,
+            height: 0,
+            stride: 0,
+            pixel_format: 0,
+            scan0: ptr::null_mut(),
+            reserved: 0,
+        },
+        unlock: gp_unlock,
+        locked: false,
     };
+
     if unsafe {
         gp_lock(
             gp_bitmap,
             &rect,
             IMAGE_LOCK_MODE_READ,
             PIXEL_FORMAT_32BPP_PARGB,
-            &mut data,
+            &mut lock_guard.data,
         )
     } != 0
-        || data.scan0.is_null()
-        || data.stride == 0
     {
         return None;
     }
+    lock_guard.locked = true;
 
-    // Center-crop square region and area-average downsample to `target_dim × target_dim` with
-    // smooth anti-aliased circular masking.
-    let crop_side = src_w.min(src_h) as usize;
-    let crop_x0 = (src_w as usize - crop_side) / 2;
-    let crop_y0 = (src_h as usize - crop_side) / 2;
-    let dst_dim = target_dim as usize;
-    let mut out = vec![0u8; dst_dim * dst_dim * 4];
-    let center = (dst_dim as f32) * 0.5;
-    let radius = center - 0.75;
-    let stride = data.stride as isize;
-    let src_h_isize = src_h as isize;
+    let stride =
+        validate_gdiplus_bitmap_data(src_w, src_h, &lock_guard.data, PIXEL_FORMAT_32BPP_PARGB)?;
 
-    for dy in 0..dst_dim {
-        let sy0 = crop_y0 + (dy * crop_side) / dst_dim;
-        let sy1 = (crop_y0 + ((dy + 1) * crop_side) / dst_dim).max(sy0 + 1);
-        let py = (dy as f32) + 0.5 - center;
+    f(src_w, src_h, lock_guard.data.scan0.cast_const(), stride)
+}
 
-        for dx in 0..dst_dim {
-            let px = (dx as f32) + 0.5 - center;
-            let dist = (px * px + py * py).sqrt();
-            let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-
-            let sx0 = crop_x0 + (dx * crop_side) / dst_dim;
-            let sx1 = (crop_x0 + ((dx + 1) * crop_side) / dst_dim).max(sx0 + 1);
-            let mut sum_b = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_r = 0u64;
-            let mut sum_a = 0u64;
-            let mut count = 0u64;
-
-            for sy in sy0..sy1.min(src_h as usize) {
-                let row_ptr = if stride >= 0 {
-                    unsafe { data.scan0.offset((sy as isize) * stride) }
-                } else {
-                    unsafe {
-                        data.scan0
-                            .offset((src_h_isize - 1 - sy as isize) * (-stride))
-                    }
-                };
-                for sx in sx0..sx1.min(src_w as usize) {
-                    let px_ptr = unsafe { row_ptr.add(sx * 4) };
-                    sum_b += u64::from(unsafe { *px_ptr });
-                    sum_g += u64::from(unsafe { *px_ptr.add(1) });
-                    sum_r += u64::from(unsafe { *px_ptr.add(2) });
-                    sum_a += u64::from(unsafe { *px_ptr.add(3) });
-                    count += 1;
-                }
-            }
-
-            if count > 0 {
-                let scale = cov / (count as f32);
-                let idx = (dy * dst_dim + dx) * 4;
-                // Output is premultiplied BGRA scaled by circular edge coverage.
-                out[idx] = (sum_b as f32 * scale).round().clamp(0.0, 255.0) as u8;
-                out[idx + 1] = (sum_g as f32 * scale).round().clamp(0.0, 255.0) as u8;
-                out[idx + 2] = (sum_r as f32 * scale).round().clamp(0.0, 255.0) as u8;
-                out[idx + 3] = (sum_a as f32 * scale).round().clamp(0.0, 255.0) as u8;
-            }
+fn decode_gdiplus_image_premultiplied_bgra(image_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    with_gdiplus_locked_32bpp_pargb(image_bytes, |src_w, src_h, scan0, stride| {
+        let row_bytes = (src_w as usize).checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(src_h as usize)?;
+        let mut out = vec![0u8; total_bytes];
+        for sy in 0..(src_h as usize) {
+            let row_off = gdiplus_row_byte_offset(sy, src_h, stride)?;
+            // SAFETY: `validate_gdiplus_bitmap_data` verified `|stride| >= src_w * 4`,
+            // `src_h == data.height`, and `(src_h - 1) * stride` is within the locked buffer.
+            let src_row = unsafe { std::slice::from_raw_parts(scan0.offset(row_off), row_bytes) };
+            let dst_off = sy * row_bytes;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
         }
+        Some((src_w, src_h, out))
+    })
+}
+
+/// Decodes an in-memory JPEG/PNG byte slice via built-in Windows `gdiplus.dll` into a centered
+/// square `target_dim × target_dim` circularly alpha-masked premultiplied BGRA buffer.
+pub fn decode_jpeg_circular_avatar_bgra(
+    image_bytes: &[u8],
+    target_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if image_bytes.is_empty() || target_dim == 0 || target_dim > 512 {
+        return None;
     }
 
-    let _ = unsafe { gp_unlock(gp_bitmap, &mut data) };
-    Some((target_dim, target_dim, out))
+    with_gdiplus_locked_32bpp_pargb(image_bytes, |src_w, src_h, scan0, stride| {
+        // Center-crop square region and area-average downsample to `target_dim × target_dim` with
+        // smooth anti-aliased circular masking.
+        let crop_side = src_w.min(src_h) as usize;
+        let crop_x0 = (src_w as usize - crop_side) / 2;
+        let crop_y0 = (src_h as usize - crop_side) / 2;
+        let dst_dim = target_dim as usize;
+        let mut out = vec![0u8; dst_dim * dst_dim * 4];
+        let center = (dst_dim as f32) * 0.5;
+        let radius = center - 0.75;
+
+        for dy in 0..dst_dim {
+            let sy0 = crop_y0 + (dy * crop_side) / dst_dim;
+            let sy1 = (crop_y0 + ((dy + 1) * crop_side) / dst_dim).max(sy0 + 1);
+            let py = (dy as f32) + 0.5 - center;
+
+            for dx in 0..dst_dim {
+                let px = (dx as f32) + 0.5 - center;
+                let dist = (px * px + py * py).sqrt();
+                let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let sx0 = crop_x0 + (dx * crop_side) / dst_dim;
+                let sx1 = (crop_x0 + ((dx + 1) * crop_side) / dst_dim).max(sx0 + 1);
+                let mut sum_b = 0u64;
+                let mut sum_g = 0u64;
+                let mut sum_r = 0u64;
+                let mut sum_a = 0u64;
+                let mut count = 0u64;
+
+                for sy in sy0..sy1.min(src_h as usize) {
+                    let row_off = gdiplus_row_byte_offset(sy, src_h, stride)?;
+                    // SAFETY: `validate_gdiplus_bitmap_data` verified `scan0`, `stride`, and
+                    // bounds for both positive (top-down) and negative (bottom-up) strides.
+                    let row_ptr = unsafe { scan0.offset(row_off) };
+                    for sx in sx0..sx1.min(src_w as usize) {
+                        let px_ptr = unsafe { row_ptr.add(sx * 4) };
+                        sum_b += u64::from(unsafe { *px_ptr });
+                        sum_g += u64::from(unsafe { *px_ptr.add(1) });
+                        sum_r += u64::from(unsafe { *px_ptr.add(2) });
+                        sum_a += u64::from(unsafe { *px_ptr.add(3) });
+                        count += 1;
+                    }
+                }
+
+                if count > 0 {
+                    let scale = cov / (count as f32);
+                    let idx = (dy * dst_dim + dx) * 4;
+                    // Output is premultiplied BGRA scaled by circular edge coverage.
+                    out[idx] = (sum_b as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 1] = (sum_g as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 2] = (sum_r as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                    out[idx + 3] = (sum_a as f32 * scale).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        Some((target_dim, target_dim, out))
+    })
+}
+
+fn decode_dib32_bgra(dib: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
+    if dib.len() < 40 {
+        return Err(MhsError::Internal("DIB header truncated".into()));
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if bi_size != 40 {
+        return Err(MhsError::Internal("unsupported DIB header size".into()));
+    }
+    let w_i32 = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let h_i32 = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    if w_i32 <= 0 || h_i32 == 0 || bpp != 32 || compression != 0 {
+        return Err(MhsError::Internal("unsupported 32bpp DIB frame".into()));
+    }
+    let w = w_i32 as u32;
+    // ICO BITMAPINFOHEADER stores `2 * height` (XOR color rows + 1bpp AND mask rows).
+    let h = (h_i32.unsigned_abs() / 2).max(1);
+    let pixel_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| MhsError::Internal("DIB pixel size overflow".into()))?;
+    if 40usize
+        .checked_add(pixel_bytes)
+        .is_none_or(|end| end > dib.len())
+    {
+        return Err(MhsError::Internal("DIB pixel buffer truncated".into()));
+    }
+
+    let pixels = &dib[40..40 + pixel_bytes];
+    let row_bytes = (w as usize) * 4;
+    let mut bgra_pm = vec![0u8; pixel_bytes];
+    let top_down = h_i32 < 0;
+
+    for dst_row in 0..(h as usize) {
+        let src_row = if top_down {
+            dst_row
+        } else {
+            (h as usize) - 1 - dst_row
+        };
+        let src = &pixels[src_row * row_bytes..(src_row + 1) * row_bytes];
+        let dst = &mut bgra_pm[dst_row * row_bytes..(dst_row + 1) * row_bytes];
+        for (sp, dp) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = u16::from(sp[3]);
+            dp[0] = ((u16::from(sp[0]) * a + 127) / 255) as u8;
+            dp[1] = ((u16::from(sp[1]) * a + 127) / 255) as u8;
+            dp[2] = ((u16::from(sp[2]) * a + 127) / 255) as u8;
+            dp[3] = sp[3];
+        }
+    }
+    Ok((w, h, bgra_pm))
 }
 
 /// Decodes the highest-resolution uncompressed 32bpp BGRA DIB image (`<= 64x64`, preferring
@@ -515,7 +761,7 @@ pub fn decode_ico_best_dib_bgra(ico: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
         return Err(MhsError::Internal("invalid ICO directory header".into()));
     }
 
-    let mut best: Option<(u32, u32, usize, usize)> = None;
+    let mut best: Option<(u32, usize, usize)> = None;
     for idx in 0..count {
         let dir_off = 6 + idx * 16;
         if dir_off + 16 > ico.len() {
@@ -555,7 +801,6 @@ pub fn decode_ico_best_dib_bgra(ico: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
             continue;
         }
         let w = w_i32 as u32;
-        // ICO BITMAPINFOHEADER stores `2 * height` (XOR color rows + 1bpp AND mask rows).
         let h = (h_i32.unsigned_abs() / 2).max(1);
         let pixel_bytes = (w as usize)
             .checked_mul(h as usize)
@@ -565,47 +810,16 @@ pub fn decode_ico_best_dib_bgra(ico: &[u8]) -> MhsResult<(u32, u32, Vec<u8>)> {
         }
         let is_better = match best {
             None => true,
-            Some((bw, _, _, _)) => w > bw && w <= 64,
+            Some((bw, _, _)) => w > bw && w <= 64,
         };
         if is_better {
-            best = Some((w, h, img_off, img_sz));
+            best = Some((w, img_off, img_sz));
         }
     }
 
-    let (w, h, img_off, img_sz) =
+    let (_, img_off, img_sz) =
         best.ok_or_else(|| MhsError::Internal("no uncompressed 32bpp DIB frame in ICO".into()))?;
-    let pixels = &ico[img_off + 40..img_off + img_sz];
-    let row_bytes = (w as usize) * 4;
-    let mut bgra_pm = vec![0u8; (w as usize) * (h as usize) * 4];
-    let top_down = i32::from_le_bytes([
-        ico[img_off + 8],
-        ico[img_off + 9],
-        ico[img_off + 10],
-        ico[img_off + 11],
-    ]) < 0;
-
-    for dst_row in 0..(h as usize) {
-        let src_row = if top_down {
-            dst_row
-        } else {
-            (h as usize) - 1 - dst_row
-        };
-        let src = &pixels[src_row * row_bytes..(src_row + 1) * row_bytes];
-        let dst = &mut bgra_pm[dst_row * row_bytes..(dst_row + 1) * row_bytes];
-        for (sp, dp) in src
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let a = u16::from(sp[3]);
-            dp[0] = ((u16::from(sp[0]) * a + 127) / 255) as u8;
-            dp[1] = ((u16::from(sp[1]) * a + 127) / 255) as u8;
-            dp[2] = ((u16::from(sp[2]) * a + 127) / 255) as u8;
-            dp[3] = sp[3];
-        }
-    }
-    Ok((w, h, bgra_pm))
+    decode_dib32_bgra(&ico[img_off..img_off + img_sz])
 }
 
 /// Device-epoch-aware cache of Direct2D solid brushes, vertical gradient brushes,
@@ -1632,4 +1846,131 @@ fn create_d3d11_device(driver: D3D_DRIVER_TYPE) -> WinResult<ID3D11Device> {
         return fallback.ok_or_else(|| WinError::from(E_FAIL));
     }
     device.ok_or_else(|| WinError::from(E_FAIL))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+
+    #[test]
+    fn gdiplus_positive_and_negative_stride_offsets_stay_in_bounds() {
+        let w = 3u32;
+        let h = 4u32;
+        let row_stride = 16usize; // 12 pixel bytes + 4 bytes alignment padding
+        let mut buf = vec![0u8; row_stride * (h as usize)];
+        let base_addr = buf.as_ptr() as usize;
+        let end_addr = base_addr + buf.len();
+
+        // 1. Top-down (`stride > 0`): row `sy` starts at `buf + sy * 16`.
+        for sy in 0..(h as usize) {
+            buf[sy * row_stride] = (sy as u8) + 10;
+        }
+        let top_down_data = GpBitmapData {
+            width: w,
+            height: h,
+            stride: row_stride as i32,
+            pixel_format: PIXEL_FORMAT_32BPP_PARGB,
+            scan0: buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        let pos_stride =
+            validate_gdiplus_bitmap_data(w, h, &top_down_data, PIXEL_FORMAT_32BPP_PARGB)
+                .expect("valid positive stride");
+        assert_eq!(pos_stride, 16);
+        for sy in 0..(h as usize) {
+            let off = gdiplus_row_byte_offset(sy, h, pos_stride).expect("valid top-down offset");
+            let row_ptr = unsafe { top_down_data.scan0.offset(off) };
+            let addr = row_ptr as usize;
+            assert!(
+                addr >= base_addr && addr + (w as usize) * 4 <= end_addr,
+                "top-down row {sy} out of buffer bounds"
+            );
+            assert_eq!(unsafe { *row_ptr }, (sy as u8) + 10);
+        }
+
+        // 2. Bottom-up (`stride < 0`): GDI+ sets `scan0` to visual row 0 at the HIGHEST row address
+        //    in the buffer (`buf + (h - 1) * 16`), and subsequent rows walk DOWNWARD (`sy * -16`).
+        buf.fill(0);
+        for sy in 0..(h as usize) {
+            let mem_row = (h as usize) - 1 - sy;
+            buf[mem_row * row_stride] = (sy as u8) + 100;
+        }
+        let bottom_up_scan0 = unsafe { buf.as_mut_ptr().add(((h as usize) - 1) * row_stride) };
+        let bottom_up_data = GpBitmapData {
+            width: w,
+            height: h,
+            stride: -(row_stride as i32),
+            pixel_format: PIXEL_FORMAT_32BPP_PARGB,
+            scan0: bottom_up_scan0,
+            reserved: 0,
+        };
+        let neg_stride =
+            validate_gdiplus_bitmap_data(w, h, &bottom_up_data, PIXEL_FORMAT_32BPP_PARGB)
+                .expect("valid negative stride");
+        assert_eq!(neg_stride, -16);
+        for sy in 0..(h as usize) {
+            let off = gdiplus_row_byte_offset(sy, h, neg_stride).expect("valid bottom-up offset");
+            assert!(
+                off <= 0,
+                "negative stride must never walk forward past scan0"
+            );
+            let row_ptr = unsafe { bottom_up_data.scan0.offset(off) };
+            let addr = row_ptr as usize;
+            assert!(
+                addr >= base_addr && addr + (w as usize) * 4 <= end_addr,
+                "bottom-up row {sy} out of buffer bounds"
+            );
+            assert_eq!(unsafe { *row_ptr }, (sy as u8) + 100);
+        }
+    }
+
+    #[test]
+    fn gdiplus_bitmap_data_validation_rejects_malformed_metadata() {
+        let mut dummy = [0u8; 64];
+        let valid = GpBitmapData {
+            width: 4,
+            height: 4,
+            stride: -16,
+            pixel_format: PIXEL_FORMAT_32BPP_PARGB,
+            scan0: dummy.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(
+            validate_gdiplus_bitmap_data(4, 4, &valid, PIXEL_FORMAT_32BPP_PARGB),
+            Some(-16)
+        );
+
+        let null_scan = GpBitmapData {
+            scan0: ptr::null_mut(),
+            ..valid
+        };
+        assert!(validate_gdiplus_bitmap_data(4, 4, &null_scan, PIXEL_FORMAT_32BPP_PARGB).is_none());
+
+        let zero_stride = GpBitmapData { stride: 0, ..valid };
+        assert!(
+            validate_gdiplus_bitmap_data(4, 4, &zero_stride, PIXEL_FORMAT_32BPP_PARGB).is_none()
+        );
+
+        let short_stride = GpBitmapData {
+            stride: -12,
+            ..valid
+        };
+        assert!(
+            validate_gdiplus_bitmap_data(4, 4, &short_stride, PIXEL_FORMAT_32BPP_PARGB).is_none()
+        );
+
+        let bad_dims = GpBitmapData { width: 3, ..valid };
+        assert!(validate_gdiplus_bitmap_data(4, 4, &bad_dims, PIXEL_FORMAT_32BPP_PARGB).is_none());
+
+        let bad_fmt = GpBitmapData {
+            pixel_format: 0x0026_200A,
+            ..valid
+        };
+        assert!(validate_gdiplus_bitmap_data(4, 4, &bad_fmt, PIXEL_FORMAT_32BPP_PARGB).is_none());
+
+        assert!(gdiplus_row_byte_offset(4, 4, 16).is_none());
+        assert!(gdiplus_row_byte_offset(0, 4, 0).is_none());
+    }
 }

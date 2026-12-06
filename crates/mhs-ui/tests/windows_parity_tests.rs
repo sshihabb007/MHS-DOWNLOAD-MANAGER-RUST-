@@ -2700,15 +2700,22 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
             },
         ],
         start_immediately: false,
+        incognito: true,
     });
     assert_eq!(batch_dlg.selected_count(), 1);
+    assert!(batch_dlg.incognito);
     batch_dlg.uncheck_all_visible();
     assert!(batch_dlg.to_engine_command().is_err());
     batch_dlg.check_all_visible();
-    assert!(matches!(
-        batch_dlg.to_engine_command(),
-        Ok(EngineCommand::AddBatch(_))
-    ));
+    match batch_dlg.to_engine_command() {
+        Ok(EngineCommand::AddBatch(req)) => {
+            assert!(
+                req.incognito,
+                "BrowserBatchLinksDialog must propagate incognito flag into EngineCommand::AddBatch"
+            );
+        }
+        other => panic!("expected Ok(EngineCommand::AddBatch(_)), got {other:?}"),
+    }
 }
 
 #[test]
@@ -2871,6 +2878,7 @@ fn real_win32_standalone_popup_manager_handle_soak_and_chrome_config() {
                     referer: String::new(),
                 }],
                 start_immediately: false,
+                incognito: false,
             },
             &cfg,
         );

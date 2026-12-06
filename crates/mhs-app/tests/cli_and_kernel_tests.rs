@@ -472,6 +472,7 @@ async fn kernel_command_dispatch_prefix_matching_delete_all_guard_and_filtering(
                 },
             ],
             start_immediately: false,
+            incognito: false,
         })
         .expect("add_batch");
     assert_eq!(batch.len(), 1);
@@ -1701,6 +1702,7 @@ async fn kernel_browser_capture_flow_dedup_progress_popup_and_url_probe() {
             referer: String::new(),
         }],
         start_immediately: false,
+        incognito: false,
     });
     let mut saw_manual_prog = false;
     let mut saw_batch_req = false;
@@ -1975,6 +1977,255 @@ async fn kernel_live_telemetry_resume_supported_1_based_segments_and_rebuilding_
     assert_eq!(done_row.status, DownloadStatus::Completed);
     assert_eq!(done_row.downloaded_bytes, payload.len() as i64);
     assert_eq!(done_row.sha256_hex, expected_sha);
+
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn batch_cookie_scoping_incognito_and_audio_url_validation() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::Deny).expect("kernel init");
+
+    // 1. Batch capture must scope cookies strictly to same-origin / same-site HTTPS without downgrade,
+    //    and propagate `incognito: true` without persisting private items to disk.
+    let added = kernel
+        .add_batch(BatchCaptureRequest {
+            page_url: "https://www.example.com/gallery".into(),
+            page_title: "Private Batch".into(),
+            cookies: "sid=secret_session_cookie".into(),
+            user_agent: "TestUA".into(),
+            links: vec![
+                BatchLinkEntry {
+                    url: "https://www.example.com/same_origin.zip".into(),
+                    text: "SameOrigin".into(),
+                    file_type: "zip".into(),
+                    referer: String::new(),
+                },
+                BatchLinkEntry {
+                    url: "https://cdn.example.com/same_site_https.zip".into(),
+                    text: "SameSiteHttps".into(),
+                    file_type: "zip".into(),
+                    referer: String::new(),
+                },
+                BatchLinkEntry {
+                    url: "http://www.example.com/downgrade.zip".into(),
+                    text: "Downgrade".into(),
+                    file_type: "zip".into(),
+                    referer: String::new(),
+                },
+                BatchLinkEntry {
+                    url: "https://evil.thirdparty.test/leak.zip".into(),
+                    text: "ThirdParty".into(),
+                    file_type: "zip".into(),
+                    referer: String::new(),
+                },
+            ],
+            start_immediately: false,
+            incognito: true,
+        })
+        .expect("add_batch");
+    assert_eq!(added.len(), 4);
+
+    let items = kernel.items_snapshot();
+    let by_url = |needle: &str| {
+        items
+            .iter()
+            .find(|it| it.url.contains(needle))
+            .expect("item present")
+    };
+    assert!(by_url("same_origin.zip").is_private_incognito);
+    assert!(by_url("same_site_https.zip").is_private_incognito);
+    assert!(by_url("downgrade.zip").is_private_incognito);
+    assert!(by_url("leak.zip").is_private_incognito);
+
+    assert!(
+        !by_url("same_origin.zip").cookies.is_empty(),
+        "same-origin link should keep page cookies"
+    );
+    assert!(
+        !by_url("same_site_https.zip").cookies.is_empty(),
+        "same-site HTTPS link should keep page cookies"
+    );
+    assert!(
+        by_url("downgrade.zip").cookies.is_empty(),
+        "HTTPS -> HTTP downgrade must strip page cookies"
+    );
+    assert!(
+        by_url("leak.zip").cookies.is_empty(),
+        "cross-site third-party link must strip page cookies"
+    );
+
+    // Multi-tenant suffix (`github.io`) must NOT share cookies across distinct tenant subdomains.
+    let tenant_added = kernel
+        .add_batch(BatchCaptureRequest {
+            page_url: "https://alice.github.io/index.html".into(),
+            page_title: "Tenant".into(),
+            cookies: "tok=alice_only".into(),
+            user_agent: String::new(),
+            links: vec![BatchLinkEntry {
+                url: "https://bob.github.io/payload.zip".into(),
+                text: "Bob".into(),
+                file_type: "zip".into(),
+                referer: String::new(),
+            }],
+            start_immediately: false,
+            incognito: false,
+        })
+        .expect("tenant batch");
+    assert_eq!(tenant_added.len(), 1);
+    let bob_item = kernel
+        .items_snapshot()
+        .into_iter()
+        .find(|it| it.id == tenant_added[0].id)
+        .expect("bob item");
+    assert!(
+        bob_item.cookies.is_empty(),
+        "multi-tenant suffix subdomains must not receive page cookies"
+    );
+
+    // Flushing downloads must NOT persist incognito batch items to disk.
+    kernel.flush_downloads_now().expect("flush");
+    let persisted = store.load_downloads().expect("reload downloads");
+    assert!(
+        persisted.iter().all(|it| !it.is_private_incognito),
+        "private incognito batch items must never persist when keep_private_downloads == false"
+    );
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, tenant_added[0].id);
+
+    // 2. `add_capture` must validate `audio_url` via `validate_external_uri(..., false)` & HTTP(S) scheme.
+    for bad_audio in [
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "ftp://example.com/track.m4a",
+        "mailto:attacker@example.com",
+        "https://cdn.example.com/bad\r\nheader.m4a",
+    ] {
+        let err = kernel.add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/video.mp4".into(),
+            audio_url: Some(bad_audio.into()),
+            start_immediately: false,
+            ..Default::default()
+        });
+        assert!(
+            err.is_err(),
+            "add_capture must reject unsafe audio_url {bad_audio:?}"
+        );
+    }
+
+    let ok_audio = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/video.mp4".into(),
+            audio_url: Some("https://cdn.example.com/audio.m4a".into()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("valid HTTPS audio_url accepted");
+    assert!(!ok_audio.id.is_empty());
+
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn apply_action_scoped_hides_private_items_and_item_store_tracks_tallies() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store, LoopbackPolicy::Deny).expect("kernel init");
+
+    let pub_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/public.bin".into(),
+            queue: Some("Main Download Queue".into()),
+            start_immediately: false,
+            incognito: false,
+            ..Default::default()
+        })
+        .expect("add public");
+    let priv_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/secret.bin".into(),
+            queue: Some("Main Download Queue".into()),
+            start_immediately: false,
+            incognito: true,
+            ..Default::default()
+        })
+        .expect("add private");
+
+    // Verify single-pass snapshot queue tallies reflect both queued items.
+    let snap = kernel.snapshot();
+    let main_q = snap
+        .queues
+        .iter()
+        .find(|q| q.queue_name == "Main Download Queue")
+        .expect("Main Download Queue summary");
+    assert_eq!(main_q.total_items, 2);
+    assert_eq!(main_q.queued_items, 2);
+
+    // Scoped (`include_private = false`) exact ID and prefix actions MUST NOT find or mutate private item.
+    assert!(
+        kernel
+            .apply_action_scoped("pause", &priv_row.id, None, false)
+            .is_err(),
+        "scoped action must not resolve private item by exact ID"
+    );
+    let priv_prefix = &priv_row.id[..8];
+    assert!(
+        kernel
+            .apply_action_scoped("remove", priv_prefix, None, false)
+            .is_err(),
+        "scoped action must not resolve private item by prefix"
+    );
+
+    // Scoped `pause all` must pause ONLY the public item, leaving private item Queued.
+    let paused = kernel
+        .apply_action_scoped("pause", "all", None, false)
+        .expect("scoped pause all");
+    assert_eq!(paused.matched_ids, vec![pub_row.id.clone()]);
+    assert_eq!(paused.affected, 1);
+
+    let snap_after_pause = kernel.snapshot();
+    let priv_after = snap_after_pause
+        .items
+        .iter()
+        .find(|r| r.id == priv_row.id)
+        .expect("private row");
+    assert_eq!(priv_after.status, DownloadStatus::Queued);
+
+    // Scoped `remove all` must remove ONLY the public item and leave the private item intact.
+    let removed = kernel
+        .apply_action_scoped("remove", "all", None, false)
+        .expect("scoped remove all");
+    assert_eq!(removed.matched_ids, vec![pub_row.id.clone()]);
+    assert_eq!(removed.affected, 1);
+    assert_eq!(kernel.items_snapshot().len(), 1);
+    assert_eq!(kernel.items_snapshot()[0].id, priv_row.id);
+
+    // Scoped `start_queue` must not start the remaining private item.
+    let started_scoped = kernel
+        .apply_action_scoped("start_queue", "", Some("Main Download Queue"), false)
+        .expect("scoped start_queue");
+    assert!(
+        started_scoped.matched_ids.is_empty(),
+        "scoped start_queue must skip private items"
+    );
+
+    // Unscoped `apply_action` still finds and pauses the private item cleanly (ItemStore index intact).
+    let full_pause = kernel
+        .apply_action("pause", &priv_row.id, None)
+        .expect("full-scope pause private");
+    assert_eq!(full_pause.affected, 1);
+    assert_eq!(full_pause.matched_ids, vec![priv_row.id.clone()]);
+
+    let final_snap = kernel.snapshot();
+    let final_q = final_snap
+        .queues
+        .iter()
+        .find(|q| q.queue_name == "Main Download Queue")
+        .expect("Main Download Queue summary");
+    assert_eq!(final_q.total_items, 1);
+    assert_eq!(final_q.paused_items, 1);
+    assert_eq!(final_q.queued_items, 0);
 
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

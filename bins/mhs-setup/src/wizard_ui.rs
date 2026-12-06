@@ -1,12 +1,18 @@
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use mhs_win32::{acquire_installer_mutex, spawn_detached_shell_execute};
+use mhs_win32::{
+    acquire_installer_mutex, open_pinned_read_only_no_inherit, spawn_detached_shell_execute,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_CANCELLED, GlobalFree, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_CANCELLED, GlobalFree, HWND, LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -28,13 +34,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ICON_SMALL, IDC_ARROW, LoadCursorW, LoadIconW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MSG,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
     SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WM_SETICON,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NCCREATE,
+    WM_NCDESTROY, WM_SETFONT, WM_SETICON, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::install_ops::{
-    SetupOptions, build_elevated_worker_cmdline, current_module_path, default_install_dir,
+    PRODUCT_TITLE, SetupOptions, apply_unelevated_post_machine_install_cleanup,
+    build_elevated_worker_cmdline, current_module_path, default_install_dir,
     install_from_payload_zip_reader, is_safe_install_dir, needs_elevation_for_install,
     read_embedded_payload_zip, relaunch_installed_mdm, run_child_and_wait, str_to_wide_null_ascii,
 };
@@ -117,10 +124,76 @@ struct InstallDoneMsg {
     result: Result<(PathBuf, bool), (i32, String)>,
 }
 
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        // SAFETY: Initializes STA COM apartment on GUI thread (for `SHBrowseForFolderW` & Shell).
+        let hr = unsafe {
+            CoInitializeEx(
+                ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        // Only pair `CoUninitialize` when `CoInitializeEx` succeeded with `S_OK` or `S_FALSE`
+        // (never on `RPC_E_CHANGED_MODE` or other error HRESULTs).
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired 1:1 with `CoInitializeEx` returning `S_OK` or `S_FALSE`.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct WizardUserData {
+    state: Rc<RefCell<WizardState>>,
+    reclaimed: Arc<AtomicBool>,
+}
+
+struct WizardCreateParams {
+    user_data: *mut WizardUserData,
+    attached_to_hwnd: Arc<AtomicBool>,
+}
+
+enum DeferredWizardOp {
+    SetFocus(HWND),
+    ShowMessage {
+        title: &'static str,
+        text: String,
+        style: u32,
+    },
+    ShowStep(u8),
+    CopyToClipboard {
+        text: String,
+        btn_feedback: Option<HWND>,
+    },
+    BrowseForFolder {
+        edit_dir: HWND,
+    },
+    OpenDir(PathBuf),
+    RelaunchMdm {
+        install_dir: PathBuf,
+        updated_from: Option<String>,
+    },
+    DestroyWindow,
+}
+
 struct WizardState {
     opts: SetupOptions,
     step: u8,
     installing: bool,
+    destroyed: bool,
     hwnd_main: HWND,
     font_regular: HFONT,
     font_bold: HFONT,
@@ -172,6 +245,7 @@ impl WizardState {
             opts,
             step: 0,
             installing: false,
+            destroyed: false,
             hwnd_main: ptr::null_mut(),
             font_regular: ptr::null_mut(),
             font_bold: ptr::null_mut(),
@@ -203,6 +277,20 @@ impl WizardState {
             btn_back: ptr::null_mut(),
             btn_next: ptr::null_mut(),
             btn_cancel: ptr::null_mut(),
+        }
+    }
+
+    fn destroy_fonts(&mut self) {
+        // SAFETY: Deletes owned GDI fonts at most once and clears their handles.
+        unsafe {
+            if !self.font_regular.is_null() {
+                let _ = DeleteObject(self.font_regular);
+                self.font_regular = ptr::null_mut();
+            }
+            if !self.font_bold.is_null() {
+                let _ = DeleteObject(self.font_bold);
+                self.font_bold = ptr::null_mut();
+            }
         }
     }
 
@@ -350,9 +438,24 @@ fn execute_wizard_install_worker(
         post_progress(15, "Requesting Administrator approval...");
         let self_exe =
             current_module_path().ok_or((1, "Unable to locate Setup.exe".to_string()))?;
+        let self_pin = open_pinned_read_only_no_inherit(&self_exe).map_err(|e| {
+            (
+                1,
+                format!("Unable to lock Setup.exe before elevation ({e})."),
+            )
+        })?;
         let worker_cmd = build_elevated_worker_cmdline(install_dir, opts);
-        match run_child_and_wait(&self_exe, &worker_cmd, true) {
-            Ok(code @ (0 | 2)) => return Ok((install_dir.to_path_buf(), code == 2)),
+        let child_res = run_child_and_wait(&self_exe, &worker_cmd, true);
+        drop(self_pin);
+        match child_res {
+            Ok(code @ (0 | 2)) => {
+                let post_migrated = if !opts.no_registry {
+                    apply_unelevated_post_machine_install_cleanup(install_dir, opts)
+                } else {
+                    false
+                };
+                return Ok((install_dir.to_path_buf(), code == 2 || post_migrated));
+            }
             Ok(code) => {
                 return Err((
                     code,
@@ -389,13 +492,7 @@ fn execute_wizard_install_worker(
 
 /// Runs the native Win32 graphical Setup wizard and returns process exit code.
 pub fn run_setup_wizard(opts: SetupOptions) -> i32 {
-    // SAFETY: Initializes STA COM apartment on GUI thread (for `SHBrowseForFolderW` & Shell).
-    let _ = unsafe {
-        CoInitializeEx(
-            ptr::null(),
-            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-        )
-    };
+    let _com = ComGuard::init_sta();
 
     let icc = InitCommonControlsExData {
         dw_size: std::mem::size_of::<InitCommonControlsExData>() as u32,
@@ -431,7 +528,6 @@ pub fn run_setup_wizard(opts: SetupOptions) -> i32 {
 
     // SAFETY: `wc` holds valid NUL-terminated class name and `WndProc`.
     if unsafe { RegisterClassExW(&wc) } == 0 {
-        unsafe { CoUninitialize() };
         return 1;
     }
 
@@ -443,12 +539,27 @@ pub fn run_setup_wizard(opts: SetupOptions) -> i32 {
     let pos_x = ((screen_w - win_w) / 2).max(0);
     let pos_y = ((screen_h - win_h) / 2).max(0);
 
-    let title_w = str_to_wide_null_ascii("MHS Download Manager 2.0.0 — Setup");
+    let title_w = str_to_wide_null_ascii(concat!(
+        "MHS Download Manager ",
+        env!("CARGO_PKG_VERSION"),
+        " — Setup"
+    ));
     let auto_install = opts.auto_install;
-    let state_ptr = Box::into_raw(Box::new(WizardState::new(opts)));
+    let attached_to_hwnd = Arc::new(AtomicBool::new(false));
+    let reclaimed = Arc::new(AtomicBool::new(false));
+    let state_rc = Rc::new(RefCell::new(WizardState::new(opts)));
+    let user_data_ptr = Box::into_raw(Box::new(WizardUserData {
+        state: Rc::clone(&state_rc),
+        reclaimed: Arc::clone(&reclaimed),
+    }));
+    let create_params = WizardCreateParams {
+        user_data: user_data_ptr,
+        attached_to_hwnd: Arc::clone(&attached_to_hwnd),
+    };
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    // SAFETY: Creates main Setup window passing `state_ptr` into `WM_CREATE`.
+    // SAFETY: `create_params` lives on this stack frame for the synchronous duration of `CreateWindowExW`.
+    // Ownership of `user_data_ptr` transfers to `GWLP_USERDATA` in `WM_NCCREATE` and is reclaimed once in `WM_NCDESTROY`.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -462,14 +573,17 @@ pub fn run_setup_wizard(opts: SetupOptions) -> i32 {
             ptr::null_mut(),
             ptr::null_mut(),
             h_instance,
-            state_ptr.cast(),
+            (&raw const create_params).cast(),
         )
     };
     if hwnd.is_null() {
-        // SAFETY: `WM_CREATE` did not take ownership if `CreateWindowExW` failed.
-        unsafe {
-            drop(Box::from_raw(state_ptr));
-            CoUninitialize();
+        // Reclaim `user_data_ptr` ONLY if `WM_NCCREATE` never attached it to `GWLP_USERDATA`
+        // (and `WM_NCDESTROY` therefore did not already reclaim it).
+        if !attached_to_hwnd.load(Ordering::Acquire) && !reclaimed.load(Ordering::Acquire) {
+            // SAFETY: Unattached `user_data_ptr` is still uniquely owned here.
+            unsafe {
+                drop(Box::from_raw(user_data_ptr));
+            }
         }
         return 1;
     }
@@ -510,10 +624,6 @@ pub fn run_setup_wizard(opts: SetupOptions) -> i32 {
         }
     }
 
-    // SAFETY: Paired with `CoInitializeEx` at start of wizard.
-    unsafe {
-        CoUninitialize();
-    }
     0
 }
 
@@ -535,19 +645,30 @@ unsafe extern "system" fn wizard_wnd_proc(
 
 unsafe fn wizard_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_CREATE => {
-            // SAFETY: `lparam` points to `CREATESTRUCTW` during `WM_CREATE`.
-            let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
-            let state_ptr = cs.lpCreateParams as *mut WizardState;
-            // SAFETY: Stores `WizardState` pointer in `GWLP_USERDATA`.
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        WM_NCCREATE => {
+            // SAFETY: Standard Win32 non-client creation must run `DefWindowProcW` first.
+            let def = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if def != 0 && lparam != 0 {
+                // SAFETY: `lparam` points to `CREATESTRUCTW` during `WM_NCCREATE`.
+                let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
+                if !cs.lpCreateParams.is_null() {
+                    // SAFETY: `lpCreateParams` points to live stack `WizardCreateParams` in `run_setup_wizard`.
+                    let params = unsafe { &*(cs.lpCreateParams as *const WizardCreateParams) };
+                    // SAFETY: Attaches `WizardUserData` pointer to `GWLP_USERDATA` until `WM_NCDESTROY`.
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, params.user_data as isize);
+                    }
+                    params.attached_to_hwnd.store(true, Ordering::Release);
+                }
             }
-            if !state_ptr.is_null() {
-                // SAFETY: `state_ptr` is uniquely owned on the UI thread until `WM_DESTROY`.
-                let state = unsafe { &mut *state_ptr };
+            def
+        }
+        WM_CREATE => {
+            if let Some(state_rc) = unsafe { clone_state_rc(hwnd) }
+                && let Ok(mut state) = state_rc.try_borrow_mut()
+            {
                 state.hwnd_main = hwnd;
-                create_wizard_controls(hwnd, state);
+                create_wizard_controls(hwnd, &mut state);
                 state.show_step(0);
             }
             0
@@ -556,15 +677,27 @@ unsafe fn wizard_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let id = (wparam & 0xFFFF) as u16;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             if code == BN_CLICKED as u16
-                && let Some(state) = unsafe { get_state_mut(hwnd) }
+                && let Some(state_rc) = unsafe { clone_state_rc(hwnd) }
             {
-                handle_button_click(hwnd, state, id);
+                let ops = {
+                    let Ok(mut state) = state_rc.try_borrow_mut() else {
+                        return 0;
+                    };
+                    if state.destroyed {
+                        return 0;
+                    }
+                    collect_button_click_ops(&mut state, id)
+                };
+                // `RefMut<WizardState>` is dropped BEFORE executing any modal/destroy/shell ops!
+                execute_deferred_ops(hwnd, &state_rc, ops);
             }
             0
         }
         WM_APP_AUTO_INSTALL => {
-            if let Some(state) = unsafe { get_state_mut(hwnd) }
+            if let Some(state_rc) = unsafe { clone_state_rc(hwnd) }
+                && let Ok(mut state) = state_rc.try_borrow_mut()
                 && !state.installing
+                && !state.destroyed
             {
                 state.start_install();
             }
@@ -575,7 +708,10 @@ unsafe fn wizard_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if !raw.is_null() {
                 // SAFETY: Reclaims `ProgressUpdateMsg` posted by worker thread.
                 let upd = unsafe { Box::from_raw(raw) };
-                if let Some(state) = unsafe { get_state_mut(hwnd) } {
+                if let Some(state_rc) = unsafe { clone_state_rc(hwnd) }
+                    && let Ok(state) = state_rc.try_borrow_mut()
+                    && !state.destroyed
+                {
                     // SAFETY: Sets Win32 progress bar position.
                     unsafe {
                         SendMessageW(state.prog_bar, PBM_SETPOS, upd.pct.min(100) as usize, 0);
@@ -591,82 +727,109 @@ unsafe fn wizard_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if !raw.is_null() {
                 // SAFETY: Reclaims `InstallDoneMsg` posted by worker thread.
                 let done = unsafe { Box::from_raw(raw) };
-                if let Some(state) = unsafe { get_state_mut(hwnd) } {
-                    state.installing = false;
-                    match done.result {
-                        Ok((install_dir, migrated)) => {
-                            // SAFETY: Sets progress bar to 100%.
-                            unsafe {
-                                SendMessageW(state.prog_bar, PBM_SETPOS, 100, 0);
-                            }
-                            let ext_dir = install_dir.join("extension");
-                            let ext_str = ext_dir.to_string_lossy().into_owned();
-                            set_window_text(state.edit_ext_path, &ext_str);
-                            let _ = copy_text_to_clipboard(&ext_str);
-                            if migrated {
-                                set_window_text(
-                                    state.fin_note,
-                                    "Migrated from legacy AppData install. Your settings & downloads were preserved.",
-                                );
-                            }
-                            state.show_step(3);
+                if let Some(state_rc) = unsafe { clone_state_rc(hwnd) } {
+                    let ops = {
+                        let Ok(mut state) = state_rc.try_borrow_mut() else {
+                            return 0;
+                        };
+                        state.installing = false;
+                        if state.destroyed {
+                            return 0;
                         }
-                        Err((_code, err_msg)) => {
-                            show_msg(hwnd, "MHS Setup Error", &err_msg, MB_OK | MB_ICONERROR);
-                            state.show_step(1);
+                        let mut ops = Vec::new();
+                        match done.result {
+                            Ok((install_dir, migrated)) => {
+                                // SAFETY: Sets progress bar to 100%.
+                                unsafe {
+                                    SendMessageW(state.prog_bar, PBM_SETPOS, 100, 0);
+                                }
+                                let ext_dir = install_dir.join("extension");
+                                let ext_str = ext_dir.to_string_lossy().into_owned();
+                                set_window_text(state.edit_ext_path, &ext_str);
+                                ops.push(DeferredWizardOp::CopyToClipboard {
+                                    text: ext_str,
+                                    btn_feedback: None,
+                                });
+                                if migrated {
+                                    set_window_text(
+                                        state.fin_note,
+                                        "Migrated from legacy AppData install. Your settings & downloads were preserved.",
+                                    );
+                                }
+                                state.show_step(3);
+                            }
+                            Err((_code, err_msg)) => {
+                                ops.push(DeferredWizardOp::ShowMessage {
+                                    title: "MHS Setup Error",
+                                    text: err_msg,
+                                    style: MB_OK | MB_ICONERROR,
+                                });
+                                ops.push(DeferredWizardOp::ShowStep(1));
+                            }
                         }
-                    }
+                        ops
+                    };
+                    execute_deferred_ops(hwnd, &state_rc, ops);
                 }
             }
             0
         }
         WM_CLOSE => {
-            if let Some(state) = unsafe { get_state_mut(hwnd) }
-                && state.installing
-            {
+            let is_installing = unsafe { clone_state_rc(hwnd) }
+                .and_then(|rc| rc.try_borrow().ok().map(|s| s.installing))
+                .unwrap_or(false);
+            if is_installing {
                 return 0;
             }
-            // SAFETY: Destroys main wizard window when idle.
+            // SAFETY: No `WizardState` borrow is held across `DestroyWindow`.
             unsafe {
                 DestroyWindow(hwnd);
             }
             0
         }
         WM_DESTROY => {
-            // SAFETY: Takes and drops `WizardState` stored in `GWLP_USERDATA`.
-            let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut WizardState;
-            if !raw.is_null() {
-                let state = unsafe { Box::from_raw(raw) };
-                unsafe {
-                    if !state.font_regular.is_null() {
-                        let _ = DeleteObject(state.font_regular);
-                    }
-                    if !state.font_bold.is_null() {
-                        let _ = DeleteObject(state.font_bold);
-                    }
-                }
+            if let Some(state_rc) = unsafe { clone_state_rc(hwnd) }
+                && let Ok(mut state) = state_rc.try_borrow_mut()
+            {
+                state.destroyed = true;
+                state.destroy_fonts();
             }
-            // SAFETY: Exits Win32 message loop cleanly.
+            // SAFETY: Exits Win32 message loop cleanly; `GWLP_USERDATA` is reclaimed in `WM_NCDESTROY`.
             unsafe {
                 PostQuitMessage(0);
             }
             0
         }
+        WM_NCDESTROY => {
+            // SAFETY: Reclaims `WizardUserData` stored in `GWLP_USERDATA` exactly once.
+            let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut WizardUserData;
+            if !raw.is_null() {
+                let user_data = unsafe { Box::from_raw(raw) };
+                user_data.reclaimed.store(true, Ordering::Release);
+                if let Ok(mut state) = user_data.state.try_borrow_mut() {
+                    state.destroyed = true;
+                    state.destroy_fonts();
+                }
+            }
+            // SAFETY: Completes non-client destruction cleanly.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-unsafe fn get_state_mut<'a>(hwnd: HWND) -> Option<&'a mut WizardState> {
-    // SAFETY: `GWLP_USERDATA` holds `WizardState` pointer initialized in `WM_CREATE`.
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WizardState;
+unsafe fn clone_state_rc(hwnd: HWND) -> Option<Rc<RefCell<WizardState>>> {
+    // SAFETY: `GWLP_USERDATA` holds `*mut WizardUserData` from `WM_NCCREATE` until `WM_NCDESTROY` on the UI thread.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WizardUserData;
     if raw.is_null() {
         None
     } else {
-        Some(unsafe { &mut *raw })
+        Some(Rc::clone(unsafe { &(*raw).state }))
     }
 }
 
-fn handle_button_click(hwnd: HWND, state: &mut WizardState, id: u16) {
+fn collect_button_click_ops(state: &mut WizardState, id: u16) -> Vec<DeferredWizardOp> {
+    let mut ops = Vec::new();
     match id {
         ID_BTN_BACK => {
             if state.step == 1 && !state.installing {
@@ -675,26 +838,23 @@ fn handle_button_click(hwnd: HWND, state: &mut WizardState, id: u16) {
         }
         ID_BTN_NEXT => {
             if state.installing {
-                return;
+                return ops;
             }
             match state.step {
                 0 => {
                     state.show_step(1);
-                    // SAFETY: Focus destination edit control on step 1.
-                    unsafe {
-                        SetFocus(state.edit_dir);
-                    }
+                    ops.push(DeferredWizardOp::SetFocus(state.edit_dir));
                 }
                 1 => {
                     let chosen = get_window_text(state.edit_dir).trim().to_string();
                     if chosen.is_empty() || !is_safe_install_dir(Path::new(&chosen)) {
-                        show_msg(
-                            hwnd,
-                            "MHS Setup",
-                            "Please select a dedicated local installation folder (never a drive root, Windows, Program Files root, or junction).",
-                            MB_OK | MB_ICONWARNING,
-                        );
-                        return;
+                        ops.push(DeferredWizardOp::ShowMessage {
+                            title: "MHS Setup",
+                            text: "Please select a dedicated local installation folder (never a drive root, Windows, Program Files root, or junction)."
+                                .to_string(),
+                            style: MB_OK | MB_ICONWARNING,
+                        });
+                        return ops;
                     }
                     state.opts.install_dir = Some(PathBuf::from(chosen));
                     state.opts.desktop_shortcut = is_checked(state.chk_desktop);
@@ -711,54 +871,115 @@ fn handle_button_click(hwnd: HWND, state: &mut WizardState, id: u16) {
                         .clone()
                         .unwrap_or_else(default_install_dir);
                     if is_checked(state.chk_launch) {
-                        relaunch_installed_mdm(&install_dir, state.opts.updated_from.as_deref());
+                        ops.push(DeferredWizardOp::RelaunchMdm {
+                            install_dir,
+                            updated_from: state.opts.updated_from.clone(),
+                        });
                     }
-                    // SAFETY: Closes wizard cleanly on Finish.
-                    unsafe {
-                        DestroyWindow(hwnd);
-                    }
+                    ops.push(DeferredWizardOp::DestroyWindow);
                 }
                 _ => {}
             }
         }
         ID_BTN_CANCEL => {
             if !state.installing {
-                // SAFETY: Cancels Setup cleanly.
-                unsafe {
-                    DestroyWindow(hwnd);
-                }
+                ops.push(DeferredWizardOp::DestroyWindow);
             }
         }
         ID_CHK_STARTUP => {
             state.opts.interactive_startup_toggled = true;
         }
         ID_BTN_BROWSE => {
-            if let Some(picked) = browse_for_folder(hwnd) {
-                let mut final_dir = picked;
-                if !final_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("MHS Download Manager"))
-                {
-                    final_dir = final_dir.join("MHS Download Manager");
-                }
-                set_window_text(state.edit_dir, &final_dir.to_string_lossy());
-            }
+            ops.push(DeferredWizardOp::BrowseForFolder {
+                edit_dir: state.edit_dir,
+            });
         }
         ID_BTN_COPY_EXT => {
             let ext_text = get_window_text(state.edit_ext_path);
-            if copy_text_to_clipboard(&ext_text) {
-                set_window_text(state.btn_copy_ext, "Copied!");
-            }
+            ops.push(DeferredWizardOp::CopyToClipboard {
+                text: ext_text,
+                btn_feedback: Some(state.btn_copy_ext),
+            });
         }
         ID_BTN_OPEN_EXT => {
             let ext_text = get_window_text(state.edit_ext_path);
-            let ext_path = Path::new(ext_text.trim());
-            if ext_path.is_dir() {
-                let _ = spawn_detached_shell_execute(ext_path, "", false);
+            let trimmed = ext_text.trim();
+            if !trimmed.is_empty() {
+                ops.push(DeferredWizardOp::OpenDir(PathBuf::from(trimmed)));
             }
         }
         _ => {}
+    }
+    ops
+}
+
+fn execute_deferred_ops(
+    hwnd: HWND,
+    state_rc: &Rc<RefCell<WizardState>>,
+    ops: Vec<DeferredWizardOp>,
+) {
+    for op in ops {
+        match op {
+            DeferredWizardOp::SetFocus(target) => {
+                if !target.is_null() {
+                    // SAFETY: `target` is a valid child HWND; no `WizardState` borrow is held.
+                    unsafe {
+                        SetFocus(target);
+                    }
+                }
+            }
+            DeferredWizardOp::ShowMessage { title, text, style } => {
+                show_msg(hwnd, title, &text, style);
+            }
+            DeferredWizardOp::ShowStep(step) => {
+                if let Ok(mut state) = state_rc.try_borrow_mut()
+                    && !state.destroyed
+                {
+                    state.show_step(step);
+                }
+            }
+            DeferredWizardOp::CopyToClipboard { text, btn_feedback } => {
+                if copy_text_to_clipboard(&text)
+                    && let Some(btn) = btn_feedback
+                {
+                    set_window_text(btn, "Copied!");
+                }
+            }
+            DeferredWizardOp::BrowseForFolder { edit_dir } => {
+                if let Some(picked) = browse_for_folder(hwnd) {
+                    let still_alive = state_rc.try_borrow().map(|s| !s.destroyed).unwrap_or(false);
+                    if still_alive {
+                        let mut final_dir = picked;
+                        if !final_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("MHS Download Manager"))
+                        {
+                            final_dir = final_dir.join("MHS Download Manager");
+                        }
+                        set_window_text(edit_dir, &final_dir.to_string_lossy());
+                    }
+                }
+            }
+            DeferredWizardOp::OpenDir(ext_path) => {
+                if ext_path.is_dir() {
+                    let _ = spawn_detached_shell_execute(&ext_path, "", false);
+                }
+            }
+            DeferredWizardOp::RelaunchMdm {
+                install_dir,
+                updated_from,
+            } => {
+                relaunch_installed_mdm(&install_dir, updated_from.as_deref());
+            }
+            DeferredWizardOp::DestroyWindow => {
+                // SAFETY: `RefMut<WizardState>` is not held; `WM_DESTROY`/`WM_NCDESTROY` run safely.
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -817,7 +1038,7 @@ fn create_wizard_controls(hwnd: HWND, state: &mut WizardState) {
     state.lbl_title = create_ctrl(
         hwnd,
         "STATIC",
-        "MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)",
+        PRODUCT_TITLE,
         WS_CHILD | WS_VISIBLE,
         20,
         14,
@@ -843,7 +1064,11 @@ fn create_wizard_controls(hwnd: HWND, state: &mut WizardState) {
     state.wel_heading = create_ctrl(
         hwnd,
         "STATIC",
-        "Welcome to MHS Download Manager 2.0.0 Setup",
+        concat!(
+            "Welcome to MHS Download Manager ",
+            env!("CARGO_PKG_VERSION"),
+            " Setup"
+        ),
         WS_CHILD,
         20,
         78,
@@ -991,7 +1216,11 @@ fn create_wizard_controls(hwnd: HWND, state: &mut WizardState) {
     state.prog_heading = create_ctrl(
         hwnd,
         "STATIC",
-        "Installing MHS Download Manager 2.0.0...",
+        concat!(
+            "Installing MHS Download Manager ",
+            env!("CARGO_PKG_VERSION"),
+            "..."
+        ),
         WS_CHILD,
         20,
         78,
@@ -1109,7 +1338,11 @@ fn create_wizard_controls(hwnd: HWND, state: &mut WizardState) {
     );
     state.chk_launch = create_checkbox(
         hwnd,
-        "Launch MHS Download Manager 2.0.0 now",
+        concat!(
+            "Launch MHS Download Manager ",
+            env!("CARGO_PKG_VERSION"),
+            " now"
+        ),
         22,
         192,
         cw - 44,

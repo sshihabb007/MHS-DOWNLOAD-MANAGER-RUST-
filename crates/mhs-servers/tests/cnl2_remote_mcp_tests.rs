@@ -229,14 +229,23 @@ async fn d4_sec06_cnl2_vectors_ssrf_caps_and_429_body_drain() {
             .to_ascii_lowercase()
             .contains("access-control-allow-private-network: true")
     );
+    assert!(
+        opt_hdr.to_ascii_lowercase().contains("vary: origin"),
+        "CNL2 CORS response must emit Vary: Origin, got: {opt_hdr}"
+    );
 
     // GET /jdcheck.js -> 200
     let jd = client
         .get(format!("http://127.0.0.1:{port}/jdcheck.js"))
+        .header("Origin", "https://example.org")
         .send()
         .await
         .expect("GET /jdcheck.js");
     assert_eq!(jd.status().as_u16(), 200);
+    assert_eq!(
+        jd.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
     assert_eq!(
         jd.text().await.unwrap(),
         "jdownloader=true;\nvar version='2.0.0';\n"
@@ -474,6 +483,11 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
     );
     let body1 = r1.text().await.unwrap();
     assert!(body1.contains("MHS Download Manager"));
+    assert!(body1.contains("#pair="));
+    assert!(
+        !body1.contains("location.search"),
+        "Remote UI must not extract pairing codes from query string"
+    );
 
     let r2 = client
         .get(format!("http://127.0.0.1:{port}/"))
@@ -674,6 +688,32 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
         .find(|it| it.file_name == "public.zip")
         .unwrap()
         .id;
+    let priv_id = kernel
+        .items_snapshot()
+        .into_iter()
+        .find(|it| it.file_name == "secret_via_ext.zip")
+        .unwrap()
+        .id;
+
+    // Remote UI MUST NOT allow acting on (pausing/removing/deleting) private/incognito downloads!
+    for forbidden_act in ["pause", "remove", "delete"] {
+        let priv_act = client
+            .post(format!("http://127.0.0.1:{port}/api/action"))
+            .header("Authorization", format!("Bearer {paired_token}"))
+            .json(&json!({"action": forbidden_act, "id": &priv_id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            priv_act.status().as_u16(),
+            400,
+            "Remote UI must refuse {forbidden_act} on private/incognito item"
+        );
+    }
+    assert!(
+        kernel.items_snapshot().iter().any(|it| it.id == priv_id),
+        "Private/incognito item must remain untouched after Remote UI action attempts"
+    );
 
     // 7. /api/action & /api/act enforce prefix >= 8 chars and block delete+all
     let short_prefix = client
@@ -1900,4 +1940,197 @@ async fn slow_video_and_playlist_info_succeed_above_2_5s_via_35s_live_bridge_tim
     assert_eq!(cli_body["isPlaylist"], json!(false));
 
     bridge.shutdown_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn med02_remote_ui_pair_concurrent_burst_enforces_limit_without_toctou() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_store, kernel) = make_test_kernel(&tmp);
+
+    let handle = start_remote_ui_server_with_options(
+        kernel,
+        RemoteUiServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start remote UI");
+    let port = handle.port();
+
+    let mut tasks = Vec::new();
+    for _ in 0..12 {
+        let url = format!("http://127.0.0.1:{port}/api/pair");
+        tasks.push(tokio::spawn(async move {
+            make_http_client()
+                .post(url)
+                .json(&json!({"code": "00000000", "device": "Burst"}))
+                .send()
+                .await
+                .expect("pair burst response")
+                .status()
+                .as_u16()
+        }));
+    }
+
+    let mut count_403 = 0usize;
+    let mut count_429 = 0usize;
+    for t in tasks {
+        match t.await.expect("join burst task") {
+            403 => count_403 += 1,
+            429 => count_429 += 1,
+            other => panic!("unexpected status in pairing burst: {other}"),
+        }
+    }
+    assert_eq!(
+        count_403, 5,
+        "at most 5 concurrent failed pairing attempts may pass rate limiter"
+    );
+    assert_eq!(
+        count_429, 7,
+        "remaining concurrent pairing attempts must receive 429"
+    );
+
+    handle.shutdown_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn med07_mcp_remove_downloads_delete_file_requires_exact_full_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+
+    let dl_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let dl_dir_str = dl_dir.to_string_lossy().into_owned();
+    kernel
+        .modify_config(|c| {
+            for cat in &mut c.categories {
+                cat.default_folder = dl_dir_str.clone();
+            }
+        })
+        .expect("redirect category folders into tempdir");
+
+    let seeded_live = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/live_target.bin".to_string(),
+            file_name: Some("live_target.bin".to_string()),
+            save_directory: Some(dl_dir_str.clone()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("seed live item");
+    let live_id = seeded_live.id.clone();
+    let live_file = PathBuf::from(&seeded_live.save_directory).join(&seeded_live.file_name);
+    assert!(
+        live_file.starts_with(tmp.path()),
+        "test file must stay isolated inside tempdir: {}",
+        live_file.display()
+    );
+    std::fs::create_dir_all(live_file.parent().unwrap()).unwrap();
+    std::fs::write(&live_file, b"important-live-payload").unwrap();
+
+    let bridge = start_bridge_server_with_options(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            use_ambient_app_paths: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start bridge");
+
+    let opts_live = McpServerOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge.port()),
+        ..Default::default()
+    };
+
+    let call_mcp = |opts: &McpServerOptions, id_arg: &str, del_file: bool| -> String {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 700,
+            "method": "tools/call",
+            "params": {
+                "name": "remove_downloads",
+                "arguments": { "id": id_arg, "deleteFile": del_file }
+            }
+        })
+        .to_string();
+        let raw = handle_mcp_line(&req, opts).expect("mcp reply");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. Live mode: 6-char and 8-char prefixes MUST be rejected when deleteFile=true
+    for prefix in [&live_id[..6], &live_id[..8]] {
+        let txt = call_mcp(&opts_live, prefix, true);
+        assert!(
+            txt.starts_with("Error:") && txt.to_ascii_lowercase().contains("exact full"),
+            "MCP remove_downloads(deleteFile=true) must reject prefix {prefix:?}, got: {txt}"
+        );
+        assert!(
+            live_file.exists(),
+            "disk file must NOT be deleted when prefix {prefix:?} is rejected"
+        );
+        assert!(kernel.items_snapshot().iter().any(|it| it.id == live_id));
+    }
+
+    // Exact full ID succeeds in live mode
+    let ok_live = call_mcp(&opts_live, &live_id, true);
+    assert!(
+        ok_live.contains("Deleted"),
+        "expected Deleted on exact full ID, got: {ok_live}"
+    );
+    assert!(!kernel.items_snapshot().iter().any(|it| it.id == live_id));
+    assert!(!live_file.exists());
+
+    bridge.shutdown_wait().await;
+
+    // 2. Offline mode: short prefix MUST also be rejected when deleteFile=true
+    let seeded_off = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/offline_target.bin".to_string(),
+            file_name: Some("offline_target.bin".to_string()),
+            save_directory: Some(dl_dir.to_string_lossy().into_owned()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("seed offline item");
+    kernel.flush_downloads_now().expect("flush offline item");
+    let off_id = seeded_off.id.clone();
+    let offline_file = PathBuf::from(&seeded_off.save_directory).join(&seeded_off.file_name);
+    assert!(
+        offline_file.starts_with(tmp.path()),
+        "offline test file must stay isolated inside tempdir: {}",
+        offline_file.display()
+    );
+    std::fs::create_dir_all(offline_file.parent().unwrap()).unwrap();
+    std::fs::write(&offline_file, b"important-offline-payload").unwrap();
+
+    let opts_offline = McpServerOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(1),
+        ..Default::default()
+    };
+
+    let off_prefix_err = call_mcp(&opts_offline, &off_id[..6], true);
+    assert!(
+        off_prefix_err.starts_with("Error:")
+            && off_prefix_err.to_ascii_lowercase().contains("exact full"),
+        "offline MCP deleteFile=true must reject 6-char prefix, got: {off_prefix_err}"
+    );
+    assert!(offline_file.exists());
+
+    let off_exact_ok = call_mcp(&opts_offline, &off_id, true);
+    assert!(
+        off_exact_ok.contains("Removed 1"),
+        "offline MCP deleteFile=true must succeed on exact full ID, got: {off_exact_ok}"
+    );
+    assert!(!offline_file.exists());
 }

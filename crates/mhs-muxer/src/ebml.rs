@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use mhs_core::error::{MhsError, MhsResult};
@@ -1382,10 +1382,12 @@ fn write_interleaved_ebml_streaming(
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
 
     {
-        let mut src_files = [File::open(src0_path)?, File::open(src1_path)?];
-        let src_lens = [
-            src_files[0].metadata()?.len(),
-            src_files[1].metadata()?.len(),
+        let src0 = File::open(src0_path)?;
+        let src1 = File::open(src1_path)?;
+        let src_lens = [src0.metadata()?.len(), src1.metadata()?.len()];
+        let mut src_readers = [
+            BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, src0),
+            BufReader::with_capacity(STREAM_COPY_BUFFER_BYTES, src1),
         ];
         let mut src_cursors = [0u64, 0u64];
 
@@ -1476,14 +1478,15 @@ fn write_interleaved_ebml_streaming(
 
                 if frame.size > 0 {
                     let si = frame.source_idx as usize;
-                    if src_cursors[si] != frame.file_offset {
-                        src_files[si].seek(SeekFrom::Start(frame.file_offset))?;
-                        src_cursors[si] = frame.file_offset;
-                    }
+                    seek_buffered(
+                        &mut src_readers[si],
+                        &mut src_cursors[si],
+                        frame.file_offset,
+                    )?;
                     let mut remaining = frame.size as usize;
                     while remaining > 0 {
                         let ask = remaining.min(copy_buf.len());
-                        match src_files[si].read(&mut copy_buf[..ask]) {
+                        match src_readers[si].read(&mut copy_buf[..ask]) {
                             Ok(0) => {
                                 return Err(MhsError::MuxerError(
                                     "unexpected EOF while streaming frame payload".to_string(),
@@ -1513,6 +1516,26 @@ fn write_interleaved_ebml_streaming(
     ensure_safe_path(&temp_path)?;
     mhs_win32::move_file_atomic(&temp_path, out_path).map_err(map_win32)?;
     temp_guard.disarm();
+    Ok(())
+}
+
+fn seek_buffered(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    target_offset: u64,
+) -> io::Result<()> {
+    if *pos == target_offset {
+        return Ok(());
+    }
+    let delta = i128::from(target_offset) - i128::from(*pos);
+    if let Ok(rel) = i64::try_from(delta)
+        && rel != i64::MIN
+    {
+        reader.seek_relative(rel)?;
+    } else {
+        reader.seek(SeekFrom::Start(target_offset))?;
+    }
+    *pos = target_offset;
     Ok(())
 }
 

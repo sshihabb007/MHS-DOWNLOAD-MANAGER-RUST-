@@ -357,6 +357,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           mehediAudioCompanionUrl: shihabStream.mehediAudioCompanionUrl || "",
           shihabAudioCompanionBytes: shihabStream.shihabAudioCompanionBytes || -1,
           shihabQualityLabel: shihabStream.shihabQualityLabel || shihabStream.shihabResolution || (shihabIsAudio ? "Audio" : ""),
+          shihabIncognito: Boolean(mehediActiveTab && mehediActiveTab.incognito),
           shihabTabId: shihabActiveTabId
         }, 6500);
         if (shihabHandleSendDownloadAck(shihabAck)) {
@@ -465,7 +466,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (shihabActiveTabId >= 0) {
       await shihabSendRuntimeMessageBounded({
         shihabCmd: "mehedi_grab_tab_links",
-        mehediTabId: shihabActiveTabId
+        mehediTabId: shihabActiveTabId,
+        shihabIncognito: Boolean(mehediActiveTab && mehediActiveTab.incognito)
       }, 5500);
       window.close();
     }

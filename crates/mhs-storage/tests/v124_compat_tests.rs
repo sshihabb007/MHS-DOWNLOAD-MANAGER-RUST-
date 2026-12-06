@@ -1300,3 +1300,21 @@ text_secondary = "#2B2B2B"
         Err(MhsError::PathUnsafe(_))
     ));
 }
+
+#[test]
+fn state_store_debug_redacts_cached_bridge_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(Some(tmp.path())).unwrap();
+    let tok = store.load_or_create_bridge_token().unwrap();
+    assert_eq!(tok.len(), 64);
+
+    let cfg = store.load_config().unwrap();
+    store.save_config(&cfg).unwrap();
+
+    let dbg = format!("{store:?}");
+    assert!(
+        !dbg.contains(&tok),
+        "StateStore Debug output must never leak cached bridge token: {dbg}"
+    );
+    assert!(dbg.contains("[REDACTED]"));
+}

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use mhs_win32::{
     CHROMIUM_NATIVE_HOST_KEYS, FIREFOX_EXTENSION_ID, GECKO_NATIVE_HOST_KEYS,
-    NATIVE_MESSAGING_HOST_NAME, RegHive, RegView, ShortcutSpec, UninstallEntry,
+    NATIVE_MESSAGING_HOST_NAME, RegHive, RegView, ShortcutSpec, UNINSTALL_REG_KEY, UninstallEntry,
     acquire_installer_mutex, build_windows_command_line, create_or_update_shortcut,
     get_long_path_no_verbatim, get_loopback_listener_pid, has_reparse_point_in_path,
     has_run_startup_entry, notify_shell_icon_cache, open_pinned_read_only_no_inherit,
-    query_process_image_path, read_uninstall_install_location, reg_read_sz,
+    query_process_image_path, read_uninstall_install_location, reg_delete_tree, reg_read_sz,
     register_magnet_and_torrent, remove_native_host_keys, remove_run_startup_entry,
     remove_uninstall_entry, safe_delete_dir_no_follow, set_run_startup_entry,
     spawn_detached_shell_execute, strip_verbatim_prefix, try_get_shortcut_target_path,
@@ -61,9 +61,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::GUID;
 use zip::{HasZipMetadata, ZipArchive};
 
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PRODUCT_NAME: &str = "MHS Download Manager";
-pub const PRODUCT_TITLE: &str = "MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)";
+pub const PRODUCT_TITLE: &str = concat!(
+    "MHS Download Manager ",
+    env!("CARGO_PKG_VERSION"),
+    " (Mehedi Hasan Shihab)"
+);
 pub const PUBLISHER_NAME: &str = "Mehedi Hasan Shihab";
 pub const URL_INFO_ABOUT: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER";
 const APP_DATA_DIR_NAME: &str = "ShihabMehediIDM";
@@ -1159,13 +1163,14 @@ where
         wait_for_owned_pid_exit(wait_pid, &installed_exe, progress_cb);
     }
 
+    let elevated = is_process_elevated();
     let data_dir = data_dir_override
         .map(strip_verbatim_prefix)
-        .or_else(get_app_data_dir);
+        .or_else(|| (!elevated).then(get_app_data_dir).flatten());
     let bridge_port = resolve_configured_bridge_port(data_dir.as_deref());
     stop_running_mdm(&clean_dir, data_dir.as_deref(), bridge_port, progress_cb);
 
-    let legacy_dirs = if !opts.no_registry {
+    let legacy_dirs = if !opts.no_registry && !elevated {
         find_legacy_install_dirs(&clean_dir)
     } else {
         Vec::new()
@@ -1253,22 +1258,27 @@ pub fn apply_system_integrations<F>(
 where
     F: FnMut(u32, &str),
 {
-    let per_machine = is_process_elevated() && is_per_machine_location(install_dir);
+    let elevated = is_process_elevated();
+    let per_machine = elevated && is_per_machine_location(install_dir);
     let mut updated_files: Vec<PathBuf> =
         vec![installed_exe.to_path_buf(), uninstaller_exe.to_path_buf()];
     let mut updated_dirs: Vec<PathBuf> = vec![install_dir.to_path_buf()];
 
-    if let Some(dd) = data_dir {
+    if !elevated && let Some(dd) = data_dir {
         backup_existing_registry_state(dd);
     }
 
-    // 1. Desktop shortcut
+    // 1. Desktop shortcut (when elevated, ONLY touch machine-scope Public Desktop)
     let target_desktop = if per_machine {
-        known_folder_wide(&FOLDERID_PublicDesktop).or_else(|| known_folder_wide(&FOLDERID_Desktop))
-    } else {
+        known_folder_wide(&FOLDERID_PublicDesktop)
+    } else if !elevated {
         known_folder_wide(&FOLDERID_Desktop)
+    } else {
+        None
     };
-    let user_desktop = known_folder_wide(&FOLDERID_Desktop);
+    let user_desktop = (!elevated)
+        .then(|| known_folder_wide(&FOLDERID_Desktop))
+        .flatten();
 
     if let Some(ref desk_w) = target_desktop {
         let desktop_dir = wide_to_pathbuf(desk_w);
@@ -1298,49 +1308,42 @@ where
             updated_files.push(desktop_lnk.clone());
             updated_dirs.push(desktop_dir);
         }
-        if per_machine
-            && let Some(ref u_lnk) = user_lnk
-            && !paths_eq_ci(u_lnk, &desktop_lnk)
-        {
-            remove_shortcut_if_mdm(u_lnk, &mut updated_files, &mut updated_dirs);
-        }
-        if let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
+        if !elevated && let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
             let od_lnk = wide_to_pathbuf(&join_wide_no_null(&profile_w, r"OneDrive\Desktop"))
                 .join("MHS Download Manager.lnk");
-            if !paths_eq_ci(&od_lnk, &desktop_lnk) && od_lnk.exists() {
-                if per_machine {
-                    remove_shortcut_if_mdm(&od_lnk, &mut updated_files, &mut updated_dirs);
-                } else if let Ok(Some(target)) = try_get_shortcut_target_path(&od_lnk)
-                    && paths_eq_ci(&target, installed_exe)
-                {
-                    let _ = create_or_update_shortcut(
-                        &od_lnk,
-                        &ShortcutSpec {
-                            target_path: installed_exe,
-                            arguments: "",
-                            working_dir: Some(install_dir),
-                            description: PRODUCT_TITLE,
-                            icon_path: Some(installed_exe),
-                            icon_index: 0,
-                        },
-                    );
-                    updated_files.push(od_lnk.clone());
-                    if let Some(p) = od_lnk.parent() {
-                        updated_dirs.push(p.to_path_buf());
-                    }
+            if !paths_eq_ci(&od_lnk, &desktop_lnk)
+                && od_lnk.exists()
+                && let Ok(Some(target)) = try_get_shortcut_target_path(&od_lnk)
+                && paths_eq_ci(&target, installed_exe)
+            {
+                let _ = create_or_update_shortcut(
+                    &od_lnk,
+                    &ShortcutSpec {
+                        target_path: installed_exe,
+                        arguments: "",
+                        working_dir: Some(install_dir),
+                        description: PRODUCT_TITLE,
+                        icon_path: Some(installed_exe),
+                        icon_index: 0,
+                    },
+                );
+                updated_files.push(od_lnk.clone());
+                if let Some(p) = od_lnk.parent() {
+                    updated_dirs.push(p.to_path_buf());
                 }
             }
         }
     }
 
-    // 2. Start Menu shortcuts
+    // 2. Start Menu shortcuts (when elevated, ONLY touch machine-scope Common Programs)
     if opts.start_menu {
         progress_cb(87, "Creating Start Menu shortcuts...");
         let start_root_w = if per_machine {
             known_folder_wide(&FOLDERID_CommonPrograms)
-                .or_else(|| known_folder_wide(&FOLDERID_Programs))
-        } else {
+        } else if !elevated {
             known_folder_wide(&FOLDERID_Programs)
+        } else {
+            None
         };
         if let Some(root_w) = start_root_w {
             let start_dir = wide_to_pathbuf(&join_wide_no_null(&root_w, PRODUCT_NAME));
@@ -1382,39 +1385,33 @@ where
                     },
                 );
                 updated_files.extend([app_lnk, ext_lnk, uninst_lnk]);
-                updated_dirs.push(start_dir.clone());
-            }
-            if per_machine && let Some(user_prog_w) = known_folder_wide(&FOLDERID_Programs) {
-                let user_start_dir =
-                    wide_to_pathbuf(&join_wide_no_null(&user_prog_w, PRODUCT_NAME));
-                if !paths_eq_ci(&user_start_dir, &start_dir)
-                    && user_start_dir.exists()
-                    && !has_reparse_point_in_path(&user_start_dir)
-                {
-                    let _ = safe_delete_dir_no_follow(&user_start_dir);
-                }
+                updated_dirs.push(start_dir);
             }
         }
     }
 
-    // 3. Taskbar pinned shortcuts refresh
-    refresh_pinned_taskbar_shortcuts(
-        installed_exe,
-        install_dir,
-        legacy_dirs,
-        &mut updated_files,
-        &mut updated_dirs,
-    );
-
-    // 4. Windows Startup (`Run` key)
-    let had_startup = has_run_startup_entry();
-    if (opts.startup && !opts.update_mode) || (opts.update_mode && had_startup) {
-        progress_cb(91, "Configuring Windows startup entry...");
-        let _ = set_run_startup_entry(installed_exe);
-    } else if !opts.update_mode {
-        let _ = remove_run_startup_entry();
+    // 3. Taskbar pinned shortcuts refresh (strictly un-elevated per-user profile folder)
+    if !elevated {
+        refresh_pinned_taskbar_shortcuts(
+            installed_exe,
+            install_dir,
+            legacy_dirs,
+            &mut updated_files,
+            &mut updated_dirs,
+        );
     }
-    sync_startup_config_if_allowed(data_dir, opts, prior_installed);
+
+    // 4. Windows Startup (`Run` key + per-user config sync — strictly un-elevated)
+    if !elevated {
+        let had_startup = has_run_startup_entry();
+        if (opts.startup && !opts.update_mode) || (opts.update_mode && had_startup) {
+            progress_cb(91, "Configuring Windows startup entry...");
+            let _ = set_run_startup_entry(installed_exe);
+        } else if !opts.update_mode {
+            let _ = remove_run_startup_entry();
+        }
+        sync_startup_config_if_allowed(data_dir, opts, prior_installed);
+    }
 
     // 5. Magnet & .torrent associations
     if opts.torrent_assoc {
@@ -1428,17 +1425,21 @@ where
     }
 
     // 6. Native Messaging manifests + 20 browser registry keys
+    // Never merge unprivileged HKCU/AppData manifest entries into a per-machine HKLM manifest (AUD-P2-13).
     if opts.browser_host && ext_dir.is_dir() {
         progress_cb(95, "Registering 20-Browser Native Messaging host...");
-        let manifest_dir = if per_machine {
-            install_dir.to_path_buf()
+        let (manifest_dir, legacy_manifest_dir) = if per_machine {
+            (install_dir.to_path_buf(), None)
         } else {
-            data_dir
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| install_dir.to_path_buf())
+            (
+                data_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| install_dir.to_path_buf()),
+                data_dir,
+            )
         };
         if let Ok((chrome_manifest, firefox_manifest)) =
-            write_native_host_manifests(&manifest_dir, data_dir, installed_exe, ext_dir)
+            write_native_host_manifests(&manifest_dir, legacy_manifest_dir, installed_exe, ext_dir)
         {
             let _ =
                 write_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, &chrome_manifest, per_machine);
@@ -1468,18 +1469,20 @@ where
         },
     );
 
-    // 8. Legacy AppData installation migration
+    // 8. Legacy AppData installation migration (strictly un-elevated; never delete user folders as admin)
     let mut migrated = false;
-    for legacy_dir in legacy_dirs {
-        progress_cb(
-            98,
-            &format!(
-                "Cleaning up migrated legacy binaries in: {}",
-                legacy_dir.display()
-            ),
-        );
-        cleanup_migrated_legacy_install_dir(legacy_dir);
-        migrated = true;
+    if !elevated {
+        for legacy_dir in legacy_dirs {
+            progress_cb(
+                98,
+                &format!(
+                    "Cleaning up migrated legacy binaries in: {}",
+                    legacy_dir.display()
+                ),
+            );
+            cleanup_migrated_legacy_install_dir(legacy_dir);
+            migrated = true;
+        }
     }
 
     progress_cb(99, "Refreshing Windows Desktop & Taskbar icon cache...");
@@ -1533,15 +1536,22 @@ pub fn write_native_host_manifests(
     let computed_ext_id = compute_chromium_unpacked_ext_id(&ext_long);
     let primary_origin = format!("chrome-extension://{computed_ext_id}/");
 
+    // Never merge unprivileged HKCU/AppData manifest origins into per-machine HKLM manifests (AUD-P2-13).
+    let effective_legacy_data_dir = if is_per_machine_location(manifest_dir) {
+        None
+    } else {
+        legacy_data_dir
+    };
+
     let mut origins: Vec<String> = Vec::new();
     let mut seen_origins: HashSet<String> = HashSet::new();
     push_unique_ci(&mut origins, &mut seen_origins, &primary_origin);
 
+    let legacy_chrome_manifest =
+        effective_legacy_data_dir.map(|d| d.join("com.shihab.mehedi.idm.json"));
     for existing_path in [
         Some(chrome_manifest.as_path()),
-        legacy_data_dir
-            .map(|d| d.join("com.shihab.mehedi.idm.json"))
-            .as_deref(),
+        legacy_chrome_manifest.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -1549,8 +1559,6 @@ pub fn write_native_host_manifests(
         for orig in collect_json_string_array(existing_path, "allowed_origins") {
             if let Some(normalized) = normalize_chrome_origin_if_valid(&orig) {
                 push_unique_ci(&mut origins, &mut seen_origins, &normalized);
-            } else if let Some(clean) = normalize_manifest_entry(&orig) {
-                push_unique_ci(&mut origins, &mut seen_origins, &clean);
             }
         }
     }
@@ -1570,23 +1578,27 @@ pub fn write_native_host_manifests(
     let mut gecko_extra_origins: Vec<String> = Vec::new();
     let mut seen_gecko_origins: HashSet<String> = HashSet::new();
 
+    let legacy_firefox_manifest =
+        effective_legacy_data_dir.map(|d| d.join("com.shihab.mehedi.idm.firefox.json"));
     for existing_ff in [
         Some(firefox_manifest.as_path()),
-        legacy_data_dir
-            .map(|d| d.join("com.shihab.mehedi.idm.firefox.json"))
-            .as_deref(),
+        legacy_firefox_manifest.as_deref(),
     ]
     .into_iter()
     .flatten()
     {
         for ext in collect_json_string_array(existing_ff, "allowed_extensions") {
-            if let Some(clean) = normalize_manifest_entry(&ext) {
+            if let Some(clean) = normalize_gecko_extension_id_if_valid(&ext) {
                 push_unique_ci(&mut gecko_exts, &mut seen_gecko, &clean);
             }
         }
         for orig in collect_json_string_array(existing_ff, "allowed_origins") {
-            if let Some(clean) = normalize_manifest_entry(&orig) {
-                push_unique_ci(&mut gecko_extra_origins, &mut seen_gecko_origins, &clean);
+            if let Some(normalized) = normalize_chrome_origin_if_valid(&orig) {
+                push_unique_ci(
+                    &mut gecko_extra_origins,
+                    &mut seen_gecko_origins,
+                    &normalized,
+                );
             }
         }
     }
@@ -1644,18 +1656,42 @@ fn write_file_atomic_in_dir(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     res
 }
 
-fn normalize_manifest_entry(raw: &str) -> Option<String> {
+fn normalize_gecko_extension_id_if_valid(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 255 {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|c| ((c as u32) < 0x20 && c != '\t') || c == '\x7F')
-    {
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.len() == 36
+            && inner.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Some(trimmed.to_string());
+        }
         return None;
     }
-    Some(trimmed.to_string())
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return None;
+    }
+    let valid_part = |s: &str| {
+        !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if valid_part(local) && valid_part(domain) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 fn push_unique_ci(out: &mut Vec<String>, seen: &mut HashSet<String>, val: &str) {
@@ -1843,14 +1879,15 @@ fn find_legacy_install_dirs(target_install_dir: &Path) -> Vec<PathBuf> {
     }
 
     for cand in candidates {
-        if has_reparse_point_in_path(&cand) {
+        if !is_safe_install_dir(&cand) || has_reparse_point_in_path(&cand) {
             continue;
         }
         let cand_norm = normalize_wide_no_trailing(&cand);
         if wide_eq_ci(&cand_norm, &target_norm) {
             continue;
         }
-        if cand.join("mdm.exe").is_file() {
+        let mdm_exe = cand.join("mdm.exe");
+        if mdm_exe.is_file() && !has_reparse_point_in_path(&mdm_exe) {
             let key = String::from_utf16_lossy(&cand_norm).to_ascii_lowercase();
             if seen.insert(key) {
                 out.push(cand);
@@ -1861,7 +1898,13 @@ fn find_legacy_install_dirs(target_install_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn cleanup_migrated_legacy_install_dir(legacy_dir: &Path) {
-    if !legacy_dir.is_dir() || has_reparse_point_in_path(legacy_dir) {
+    if !is_safe_install_dir(legacy_dir)
+        || !legacy_dir.is_dir()
+        || has_reparse_point_in_path(legacy_dir)
+    {
+        return;
+    }
+    if is_process_elevated() && !is_per_machine_location(legacy_dir) {
         return;
     }
     for name in [
@@ -1877,6 +1920,100 @@ fn cleanup_migrated_legacy_install_dir(legacy_dir: &Path) {
     }
     clean_stale_install_temp_and_old_files(legacy_dir);
     let _ = remove_empty_dir_no_follow(legacy_dir);
+}
+
+/// Runs per-user shortcut deduplication, startup configuration, taskbar refresh, and legacy AppData
+/// migration strictly inside the UN-ELEVATED parent after an elevated machine-scope install succeeds.
+pub(crate) fn apply_unelevated_post_machine_install_cleanup(
+    install_dir: &Path,
+    opts: &SetupOptions,
+) -> bool {
+    if is_process_elevated() || opts.no_registry || !is_safe_install_dir(install_dir) {
+        return false;
+    }
+
+    let installed_exe = install_dir.join("mdm.exe");
+    let data_dir = get_app_data_dir();
+    if let Some(ref dd) = data_dir {
+        backup_existing_registry_state(dd);
+    }
+
+    let mut updated_files: Vec<PathBuf> = Vec::new();
+    let mut updated_dirs: Vec<PathBuf> = Vec::new();
+
+    if is_per_machine_location(install_dir) {
+        if let Some(user_desk_w) = known_folder_wide(&FOLDERID_Desktop) {
+            let u_lnk = wide_to_pathbuf(&user_desk_w).join("MHS Download Manager.lnk");
+            remove_shortcut_if_mdm(&u_lnk, &mut updated_files, &mut updated_dirs);
+        }
+        if let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
+            let od_lnk = wide_to_pathbuf(&join_wide_no_null(&profile_w, r"OneDrive\Desktop"))
+                .join("MHS Download Manager.lnk");
+            remove_shortcut_if_mdm(&od_lnk, &mut updated_files, &mut updated_dirs);
+        }
+        if let Some(user_prog_w) = known_folder_wide(&FOLDERID_Programs) {
+            let user_start_dir = wide_to_pathbuf(&join_wide_no_null(&user_prog_w, PRODUCT_NAME));
+            if user_start_dir.is_dir() && !has_reparse_point_in_path(&user_start_dir) {
+                if let Ok(entries) = fs::read_dir(&user_start_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                            && !has_reparse_point_in_path(&p)
+                            && let Ok(Some(target)) = try_get_shortcut_target_path(&p)
+                            && target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| {
+                                    n.eq_ignore_ascii_case("mdm.exe")
+                                        || n.eq_ignore_ascii_case("Uninstall.exe")
+                                        || n.eq_ignore_ascii_case("extension")
+                                })
+                            && delete_regular_file_no_follow(&p)
+                        {
+                            updated_files.push(p);
+                        }
+                    }
+                }
+                if remove_empty_dir_no_follow(&user_start_dir) {
+                    updated_dirs.push(user_start_dir);
+                }
+            }
+        }
+        let _ = remove_uninstall_entry(false);
+    }
+
+    let legacy_dirs = find_legacy_install_dirs(install_dir);
+    refresh_pinned_taskbar_shortcuts(
+        &installed_exe,
+        install_dir,
+        &legacy_dirs,
+        &mut updated_files,
+        &mut updated_dirs,
+    );
+
+    let had_startup = has_run_startup_entry();
+    if (opts.startup && !opts.update_mode) || (opts.update_mode && had_startup) {
+        let _ = set_run_startup_entry(&installed_exe);
+    } else if !opts.update_mode {
+        let _ = remove_run_startup_entry();
+    }
+    sync_startup_config_if_allowed(data_dir.as_deref(), opts, opts.update_mode);
+
+    let mut migrated = false;
+    for legacy_dir in &legacy_dirs {
+        cleanup_migrated_legacy_install_dir(legacy_dir);
+        migrated = true;
+    }
+
+    if !updated_files.is_empty() || !updated_dirs.is_empty() {
+        let file_refs: Vec<&Path> = updated_files.iter().map(PathBuf::as_path).collect();
+        let dir_refs: Vec<&Path> = updated_dirs.iter().map(PathBuf::as_path).collect();
+        notify_shell_icon_cache(&file_refs, &dir_refs);
+    }
+
+    migrated
 }
 
 fn backup_existing_registry_state(data_dir: &Path) {
@@ -2406,7 +2543,10 @@ fn collect_registered_install_locations(no_registry: bool) -> Vec<PathBuf> {
         (RegHive::CurrentUser, RegView::Default),
     ] {
         if let Ok(Some(loc)) = read_uninstall_install_location(hive, view) {
-            locs.push(strip_verbatim_prefix(&loc));
+            let clean = strip_verbatim_prefix(&loc);
+            if is_safe_install_dir(&clean) {
+                locs.push(clean);
+            }
         }
     }
     locs
@@ -2474,12 +2614,17 @@ pub fn validate_and_cleanup_uninstall_fallback_dir(
     Ok(remove_empty_dir_no_follow(&clean_dir))
 }
 
-fn remove_uninstall_shortcuts(install_dir: &Path) {
+fn remove_uninstall_shortcuts(install_dir: &Path, machine_scope_only: bool) {
     let install_norm = normalize_wide_no_trailing(install_dir);
     let mut updated_files: Vec<PathBuf> = Vec::new();
     let mut updated_dirs: Vec<PathBuf> = Vec::new();
 
-    for fid in [&FOLDERID_PublicDesktop, &FOLDERID_Desktop] {
+    let desktop_fids: &[&GUID] = if machine_scope_only {
+        &[&FOLDERID_PublicDesktop]
+    } else {
+        &[&FOLDERID_Desktop]
+    };
+    for fid in desktop_fids {
         if let Some(dir_w) = known_folder_wide(fid) {
             let desktop_dir = wide_to_pathbuf(&dir_w);
             let lnk = desktop_dir.join("MHS Download Manager.lnk");
@@ -2489,7 +2634,7 @@ fn remove_uninstall_shortcuts(install_dir: &Path) {
             }
         }
     }
-    if let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
+    if !machine_scope_only && let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
         let od_dir = wide_to_pathbuf(&join_wide_no_null(&profile_w, r"OneDrive\Desktop"));
         let lnk = od_dir.join("MHS Download Manager.lnk");
         if remove_shortcut_if_targeting_install_dir(&lnk, &install_norm) {
@@ -2498,7 +2643,12 @@ fn remove_uninstall_shortcuts(install_dir: &Path) {
         }
     }
 
-    for fid in [&FOLDERID_CommonPrograms, &FOLDERID_Programs] {
+    let start_fids: &[&GUID] = if machine_scope_only {
+        &[&FOLDERID_CommonPrograms]
+    } else {
+        &[&FOLDERID_Programs]
+    };
+    for fid in start_fids {
         let Some(root_w) = known_folder_wide(fid) else {
             continue;
         };
@@ -2526,6 +2676,30 @@ fn remove_uninstall_shortcuts(install_dir: &Path) {
     let file_refs: Vec<&Path> = updated_files.iter().map(PathBuf::as_path).collect();
     let dir_refs: Vec<&Path> = updated_dirs.iter().map(PathBuf::as_path).collect();
     notify_shell_icon_cache(&file_refs, &dir_refs);
+}
+
+fn cleanup_unelevated_uninstall_fallback_user_state(install_dir: &Path, no_registry: bool) {
+    if is_process_elevated() || no_registry {
+        return;
+    }
+    remove_uninstall_shortcuts(install_dir, false);
+    let _ = remove_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, false);
+    let _ = remove_native_host_keys(&GECKO_NATIVE_HOST_KEYS, false);
+    let _ = unregister_magnet_and_torrent(RegHive::CurrentUser);
+    let _ = remove_run_startup_entry();
+    let _ = remove_uninstall_entry(false);
+
+    if let Some(ref dd) = get_app_data_dir()
+        && !has_reparse_point_in_path(dd)
+    {
+        for artifact in [
+            "shihab_native_host_launcher.cmd",
+            "com.shihab.mehedi.idm.json",
+            "com.shihab.mehedi.idm.firefox.json",
+        ] {
+            let _ = delete_regular_file_no_follow(&dd.join(artifact));
+        }
+    }
 }
 
 fn remove_shortcut_if_targeting_install_dir(lnk_path: &Path, install_norm: &[u16]) -> bool {
@@ -2611,6 +2785,19 @@ fn run_uninstall_fallback(install_dir: &Path, opts: &SetupOptions) -> i32 {
         let Some(self_exe) = current_module_path() else {
             return 1;
         };
+        // Stop running per-user mdm.exe before elevation so elevated worker never reads `%LOCALAPPDATA%`.
+        let user_data_dir = get_app_data_dir();
+        let bridge_port = resolve_configured_bridge_port(user_data_dir.as_deref());
+        stop_running_mdm(
+            install_dir,
+            user_data_dir.as_deref(),
+            bridge_port,
+            &mut |_, _| {},
+        );
+
+        let Ok(self_pin) = open_pinned_read_only_no_inherit(&self_exe) else {
+            return 1;
+        };
         let dir_str = install_dir.to_string_lossy();
         let mut worker_args: Vec<&str> = vec![
             "--shihab-elevated-worker",
@@ -2623,8 +2810,11 @@ fn run_uninstall_fallback(install_dir: &Path, opts: &SetupOptions) -> i32 {
             worker_args.push("--shihab-no-registry");
         }
         let cmdline = build_windows_command_line(&worker_args);
-        return match run_child_and_wait(&self_exe, &cmdline, true) {
+        let child_res = run_child_and_wait(&self_exe, &cmdline, true);
+        drop(self_pin);
+        return match child_res {
             Ok(0) => {
+                cleanup_unelevated_uninstall_fallback_user_state(install_dir, opts.no_registry);
                 if !opts.silent {
                     show_message_box(
                         "Uninstall Complete",
@@ -2659,7 +2849,8 @@ fn run_uninstall_fallback(install_dir: &Path, opts: &SetupOptions) -> i32 {
     }
 
     let _installer_mutex = acquire_installer_mutex().ok().flatten();
-    let data_dir = get_app_data_dir();
+    let elevated = is_process_elevated();
+    let data_dir = (!elevated).then(get_app_data_dir).flatten();
     let bridge_port = resolve_configured_bridge_port(data_dir.as_deref());
     stop_running_mdm(
         install_dir,
@@ -2668,26 +2859,21 @@ fn run_uninstall_fallback(install_dir: &Path, opts: &SetupOptions) -> i32 {
         &mut |_, _| {},
     );
     if !opts.no_registry {
-        remove_uninstall_shortcuts(install_dir);
-        let _ = remove_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, true);
-        let _ = remove_native_host_keys(&GECKO_NATIVE_HOST_KEYS, true);
-        let _ = unregister_magnet_and_torrent(RegHive::CurrentUser);
-        if is_process_elevated() {
-            let _ = unregister_magnet_and_torrent(RegHive::LocalMachine);
-        }
-        let _ = remove_run_startup_entry();
-        let _ = remove_uninstall_entry(true);
-
-        if let Some(ref dd) = data_dir
-            && !has_reparse_point_in_path(dd)
-        {
-            for artifact in [
-                "shihab_native_host_launcher.cmd",
-                "com.shihab.mehedi.idm.json",
-                "com.shihab.mehedi.idm.firefox.json",
-            ] {
-                let _ = delete_regular_file_no_follow(&dd.join(artifact));
+        if elevated {
+            // Machine-scope cleanup only while running elevated (never touch user profile folders or HKCU).
+            remove_uninstall_shortcuts(install_dir, true);
+            for &key in CHROMIUM_NATIVE_HOST_KEYS
+                .iter()
+                .chain(GECKO_NATIVE_HOST_KEYS.iter())
+            {
+                let _ = reg_delete_tree(RegHive::LocalMachine, RegView::Wow64_64, key);
+                let _ = reg_delete_tree(RegHive::LocalMachine, RegView::Wow64_32, key);
             }
+            let _ = unregister_magnet_and_torrent(RegHive::LocalMachine);
+            let _ = reg_delete_tree(RegHive::LocalMachine, RegView::Wow64_64, UNINSTALL_REG_KEY);
+            let _ = reg_delete_tree(RegHive::LocalMachine, RegView::Wow64_32, UNINSTALL_REG_KEY);
+        } else {
+            cleanup_unelevated_uninstall_fallback_user_state(install_dir, false);
         }
     }
 
@@ -2722,7 +2908,10 @@ fn resolve_uninstall_target_dir(opts: &SetupOptions) -> Option<PathBuf> {
             (RegHive::CurrentUser, RegView::Default),
         ] {
             if let Ok(Some(loc)) = read_uninstall_install_location(hive, view) {
-                return Some(strip_verbatim_prefix(&loc));
+                let clean = strip_verbatim_prefix(&loc);
+                if is_safe_install_dir(&clean) {
+                    return Some(clean);
+                }
             }
         }
     }
@@ -2741,9 +2930,19 @@ fn run_silent_install(opts: &SetupOptions) -> i32 {
         let Some(self_exe) = current_module_path() else {
             return 1;
         };
+        let Ok(self_pin) = open_pinned_read_only_no_inherit(&self_exe) else {
+            log_silent_error("Refused unpinned Setup.exe before UAC elevation.");
+            return 1;
+        };
         let worker_cmd = build_elevated_worker_cmdline(&clean_dir, opts);
-        match run_child_and_wait(&self_exe, &worker_cmd, true) {
-            Ok(0) | Ok(2) => {}
+        let child_res = run_child_and_wait(&self_exe, &worker_cmd, true);
+        drop(self_pin);
+        match child_res {
+            Ok(0) | Ok(2) => {
+                if !opts.no_registry {
+                    let _ = apply_unelevated_post_machine_install_cleanup(&clean_dir, opts);
+                }
+            }
             Ok(code) => {
                 log_silent_error(&format!(
                     "Elevated installation worker exited with code {code}."
@@ -2859,6 +3058,19 @@ pub(crate) fn needs_elevation_for_install(install_dir: &Path, no_registry: bool)
 }
 
 pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> Result<i32, u32> {
+    // Keep the target executable pinned read-only (`FILE_SHARE_READ`, non-inheritable) across
+    // UAC elevation consent so an unprivileged process cannot swap the binary (`SEC-10` / AUD-P2-02).
+    let exe_pin = if runas {
+        Some(
+            open_pinned_read_only_no_inherit(exe).map_err(|err| match err {
+                mhs_win32::Win32Error::Win32 { code, .. } if code != 0 => code,
+                _ => 5u32,
+            })?,
+        )
+    } else {
+        None
+    };
+
     let Ok(exe_w) = to_wide_null(exe.as_os_str()) else {
         return Err(1);
     };
@@ -2881,8 +3093,9 @@ pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> Result<
     sei.lpDirectory = work_dir_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
     sei.nShow = SW_SHOWNORMAL;
 
-    // SAFETY: Wide buffers remain valid across `ShellExecuteExW`.
+    // SAFETY: Wide buffers and optional read-only pin handle remain valid across `ShellExecuteExW`.
     let ok = unsafe { ShellExecuteExW(&mut sei) };
+    drop(exe_pin);
     if ok == 0 {
         // SAFETY: Captures immediate Win32 error.
         let err = unsafe { GetLastError() };
@@ -2907,6 +3120,10 @@ pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> Result<
 }
 
 fn log_silent_error(msg: &str) {
+    // Never write into user-writable `%LOCALAPPDATA%` while running elevated as admin (AUD-P2-06).
+    if is_process_elevated() {
+        return;
+    }
     let Some(dd) = get_app_data_dir() else {
         return;
     };

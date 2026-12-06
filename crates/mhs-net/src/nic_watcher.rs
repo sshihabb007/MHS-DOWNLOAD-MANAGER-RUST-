@@ -767,17 +767,19 @@ unsafe extern "system" fn ip_interface_change_callback(
     _row: *const MIB_IPINTERFACE_ROW,
     _notification_type: MIB_NOTIFICATION_TYPE,
 ) {
-    if caller_context.is_null() {
-        return;
-    }
-    // SAFETY: `caller_context` holds a `Weak::into_raw` kept alive until `CancelMibChangeNotify2` completes.
-    // Wrap in `ManuallyDrop` so we do NOT consume the `Weak` pointer's refcount on callback exit.
-    let weak = unsafe {
-        std::mem::ManuallyDrop::new(Weak::from_raw(caller_context.cast::<NicManagerInner>()))
-    };
-    if let Some(inner) = weak.upgrade() {
-        inner.handle_adapter_change();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` holds a `Weak::into_raw` kept alive until `CancelMibChangeNotify2` completes.
+        // Wrap in `ManuallyDrop` so we do NOT consume the `Weak` pointer's refcount on callback exit.
+        let weak = unsafe {
+            std::mem::ManuallyDrop::new(Weak::from_raw(caller_context.cast::<NicManagerInner>()))
+        };
+        if let Some(inner) = weak.upgrade() {
+            inner.handle_adapter_change();
+        }
+    }));
 }
 
 fn wide_ptr_to_string(ptr: *const u16) -> String {
@@ -860,8 +862,10 @@ fn enumerate_win32_adapters() -> MhsResult<Vec<NetworkAdapterInfo>> {
                 // SAFETY: `ua` walks the unicast linked list inside `aligned_buf`.
                 let unicast = unsafe { &*ua };
                 let sa = unicast.Address.lpSockaddr;
-                let sa_len = unicast.Address.iSockaddrLength as usize;
-                if !sa.is_null() && sa_len >= size_of::<u16>() {
+                if !sa.is_null()
+                    && let Ok(sa_len) = usize::try_from(unicast.Address.iSockaddrLength)
+                    && sa_len >= size_of::<u16>()
+                {
                     // SAFETY: `sa` points to a valid `SOCKADDR` of `sa_len` bytes.
                     let family = unsafe { (*sa).sa_family };
                     if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() {
