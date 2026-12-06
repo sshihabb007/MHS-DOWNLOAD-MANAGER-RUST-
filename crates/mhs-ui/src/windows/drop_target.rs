@@ -398,8 +398,10 @@ fn register_drop_window_class(hinstance: HINSTANCE) -> MhsResult<()> {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(drop_wnd_proc),
         hInstance: hinstance,
+        hIcon: crate::d2d_device::load_shared_app_hicon(false),
         hCursor: cursor,
         lpszClassName: DROP_CLASS_NAME,
+        hIconSm: crate::d2d_device::load_shared_app_hicon(true),
         ..Default::default()
     };
     let atom = unsafe { RegisterClassExW(&wc) };

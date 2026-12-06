@@ -7,12 +7,13 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, HICON, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx,
 };
 use windows::core::PCWSTR;
 
+use crate::d2d_device::load_shared_app_hicon;
 use crate::font_cache::to_wide_null;
 use crate::widgets::SpeedUnit;
 
@@ -177,8 +178,12 @@ pub struct TrayIconController {
 
 impl TrayIconController {
     pub fn new(hwnd: HWND, add_now: bool, main_window_visible: bool) -> MhsResult<Self> {
-        let hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }
-            .map_err(|e| MhsError::Internal(format!("LoadIconW failed: {e}")))?;
+        let hicon = load_shared_app_hicon(true);
+        if hicon.is_invalid() {
+            return Err(MhsError::Internal(
+                "load_shared_app_hicon(small) returned invalid HICON".into(),
+            ));
+        }
         let msg_name = to_wide_null("TaskbarCreated");
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(msg_name.as_ptr())) };
         let mut ctrl = Self {

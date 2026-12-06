@@ -25,16 +25,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, IsZoomed,
-    LoadCursorW, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, RegisterClassExW, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IsWindowVisible, IsZoomed, LoadCursorW, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -652,6 +653,7 @@ impl ChromeWindow {
         };
 
         apply_dwm_chrome_attributes(hwnd, dwm_colors);
+        apply_window_icons(hwnd);
 
         let mut swp_flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
         let (final_x, final_y) = if center_on_screen {
@@ -1298,13 +1300,13 @@ fn register_chrome_window_class(hinstance: HINSTANCE) -> MhsResult<()> {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: Default::default(),
+        hIcon: crate::d2d_device::load_shared_app_hicon(false),
         hCursor: cursor,
         // `WM_ERASEBKGND` returns 1 and Direct2D paints the client area; avoid allocating per-class HBRUSH.
         hbrBackground: Default::default(),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: CHROME_CLASS_NAME,
-        hIconSm: Default::default(),
+        hIconSm: crate::d2d_device::load_shared_app_hicon(true),
     };
 
     let atom = unsafe { RegisterClassExW(&wc) };
@@ -1316,6 +1318,32 @@ fn register_chrome_window_class(hinstance: HINSTANCE) -> MhsResult<()> {
     }
     let _ = CLASS_ATOM.set(atom);
     Ok(())
+}
+
+fn apply_window_icons(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let big_icon = crate::d2d_device::load_shared_app_hicon(false);
+    let small_icon = crate::d2d_device::load_shared_app_hicon(true);
+    unsafe {
+        if !big_icon.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big_icon.0 as isize)),
+            );
+        }
+        if !small_icon.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small_icon.0 as isize)),
+            );
+        }
+    }
 }
 
 fn apply_dwm_chrome_attributes(hwnd: HWND, colors: DwmPaletteColors) {

@@ -630,9 +630,40 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
     }
 
     // Verify embedded author_shihab.jpg decodes to a circular premultiplied BGRA avatar
-    // (serialize GDI+ init/shutdown against process-wide GetGuiResources soak measurements)
+    // and official mdm.ico loads as shared small/big HICONs (never generic IDI_APPLICATION)
+    // (serialize GDI+/USER init against process-wide GetGuiResources soak measurements)
     let (aw, ah, abgra) = {
         let _gdi_guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sm_icon = mhs_ui::load_shared_app_hicon(true);
+        let lg_icon = mhs_ui::load_shared_app_hicon(false);
+        assert!(
+            !sm_icon.is_invalid(),
+            "small tray/window HICON must be valid"
+        );
+        assert!(
+            !lg_icon.is_invalid(),
+            "large taskbar/window HICON must be valid"
+        );
+        let default_app = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+                None,
+                windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
+            )
+            .unwrap_or_default()
+        };
+        assert_ne!(
+            sm_icon, default_app,
+            "tray icon must load official mdm.ico, not generic IDI_APPLICATION"
+        );
+        assert_ne!(
+            lg_icon, default_app,
+            "window icon must load official mdm.ico, not generic IDI_APPLICATION"
+        );
+        assert_eq!(
+            sm_icon,
+            mhs_ui::load_shared_app_hicon(true),
+            "shared tray HICON must be cached without leaking new USER handles"
+        );
         mhs_ui::decoded_author_avatar_bgra()
             .expect("embedded assets/author_shihab.jpg must decode cleanly via GDI+")
     };

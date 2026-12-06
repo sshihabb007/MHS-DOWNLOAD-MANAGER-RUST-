@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 
 use mhs_core::error::{MhsError, MhsResult};
 use windows::Win32::Foundation::{
-    D2DERR_RECREATE_TARGET, E_FAIL, FreeLibrary, GlobalFree, HMODULE, HWND, RPC_E_CHANGED_MODE,
-    S_OK,
+    D2DERR_RECREATE_TARGET, E_FAIL, FreeLibrary, GlobalFree, HINSTANCE, HMODULE, HWND,
+    RPC_E_CHANGED_MODE, S_OK,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -48,9 +48,14 @@ use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::core::{Error as WinError, HRESULT, Interface, PCSTR, Result as WinResult, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconFromResourceEx, GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON,
+};
+use windows::core::{Error as WinError, HRESULT, Interface, PCSTR, PCWSTR, Result as WinResult, w};
 
 use crate::font_cache::FontCache;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
@@ -108,9 +113,122 @@ pub fn f32_rgba_to_u32(rgba: [f32; 4]) -> u32 {
 
 static APP_LOGO_PREMULTIPLIED_BGRA: OnceLock<(u32, u32, Vec<u8>)> = OnceLock::new();
 const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../../assets/mdm.ico");
+static SHARED_APP_HICONS: OnceLock<(isize, isize)> = OnceLock::new();
 static AUTHOR_AVATAR_PREMULTIPLIED_BGRA: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
 const EMBEDDED_AUTHOR_JPG: &[u8] = include_bytes!("../../../assets/author_shihab.jpg");
 const AUTHOR_AVATAR_TARGET_DIM: u32 = 192;
+
+fn load_app_hicon_for_size(cx: i32, cy: i32) -> HICON {
+    let target_w = cx.max(16);
+    let target_h = cy.max(16);
+
+    // 1. Primary path (production `mdm.exe`): load shared HICON from embedded RT_GROUP_ICON #1.
+    if let Ok(hmod) = unsafe { GetModuleHandleW(None) } {
+        let hinst = HINSTANCE::from(hmod);
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(hinst),
+                PCWSTR(ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                target_w,
+                target_h,
+                LR_SHARED,
+            )
+        } && !handle.is_invalid()
+        {
+            return HICON(handle.0);
+        }
+    }
+
+    // 2. Fallback path (unit/integration test executables without mdm.res): build HICON from
+    //    the closest resolution frame in embedded `assets/mdm.ico`.
+    if let Some(frame) = select_ico_frame_for_size(EMBEDDED_APP_ICO, target_w as u32)
+        && let Ok(hicon) = unsafe {
+            CreateIconFromResourceEx(
+                frame,
+                true,
+                0x0003_0000,
+                target_w,
+                target_h,
+                LR_DEFAULTCOLOR,
+            )
+        }
+        && !hicon.is_invalid()
+    {
+        return hicon;
+    }
+
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+}
+
+fn select_ico_frame_for_size(ico: &[u8], target_dim: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let ico_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+    let mut best: Option<(u32, usize, usize)> = None;
+    for idx in 0..count {
+        let dir_off = 6 + idx * 16;
+        if dir_off + 16 > ico.len() {
+            break;
+        }
+        let w = match ico[dir_off] {
+            0 => 256u32,
+            v => u32::from(v),
+        };
+        let img_sz = u32::from_le_bytes([
+            ico[dir_off + 8],
+            ico[dir_off + 9],
+            ico[dir_off + 10],
+            ico[dir_off + 11],
+        ]) as usize;
+        let img_off = u32::from_le_bytes([
+            ico[dir_off + 12],
+            ico[dir_off + 13],
+            ico[dir_off + 14],
+            ico[dir_off + 15],
+        ]) as usize;
+        if img_sz == 0
+            || img_off
+                .checked_add(img_sz)
+                .is_none_or(|end| end > ico.len())
+        {
+            continue;
+        }
+        let score = w.abs_diff(target_dim);
+        let better = match best {
+            None => true,
+            Some((best_score, _, _)) => score < best_score,
+        };
+        if better {
+            best = Some((score, img_off, img_sz));
+        }
+    }
+    best.map(|(_, off, sz)| &ico[off..off + sz])
+}
+
+/// Returns a process-lifetime shared official MHS `HICON` (`small=true` for system tray and
+/// small title-bar/Alt+Tab icons; `small=false` for large taskbar/Alt+Tab icons).
+///
+/// Never call `DestroyIcon` on the returned handle; it is cached once per process.
+pub fn load_shared_app_hicon(small: bool) -> HICON {
+    let &(small_raw, big_raw) = SHARED_APP_HICONS.get_or_init(|| {
+        let sm_x = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let sm_y = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        let lg_x = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+        let lg_y = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+        let sm = load_app_hicon_for_size(sm_x, sm_y);
+        let lg = load_app_hicon_for_size(lg_x, lg_y);
+        (sm.0 as isize, lg.0 as isize)
+    });
+    let raw = if small { small_raw } else { big_raw };
+    HICON(raw as *mut c_void)
+}
 
 fn decoded_app_logo_bgra() -> MhsResult<&'static (u32, u32, Vec<u8>)> {
     if let Some(cached) = APP_LOGO_PREMULTIPLIED_BGRA.get() {
