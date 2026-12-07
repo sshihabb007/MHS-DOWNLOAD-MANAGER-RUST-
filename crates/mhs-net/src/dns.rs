@@ -21,7 +21,10 @@ use hickory_resolver::proto::xfer::Protocol as DnsProtocol;
 use hickory_resolver::system_conf::read_system_conf;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::AppConfig;
-use mhs_core::ssrf::{is_disallowed_hostname, is_disallowed_internal_ip, validate_external_uri};
+use mhs_core::ssrf::{
+    is_always_blocked_ssrf_hostname, is_always_blocked_ssrf_ip, is_disallowed_hostname,
+    is_disallowed_internal_ip, validate_external_uri,
+};
 use reqwest::dns::{Addrs, Name as ReqwestDnsName, Resolve, Resolving};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpSocket, UdpSocket};
@@ -113,6 +116,17 @@ pub enum LoopbackPolicy {
     /// Local-bridge / test mode: permits ONLY explicit `localhost` / `*.localhost` / `127.0.0.1` / `::1`
     /// while STILL blocking RFC1918/CGNAT/link-local/metadata IPs AND external-domain DNS rebinding to loopback.
     AllowLoopbackLiteral,
+}
+
+/// Controls whether routable private LAN / ISP / BDIX targets are permitted by the SSRF resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateNetworkPolicy {
+    /// Strict public-only SSRF enforcement (default for background/untrusted/cloud subsystems).
+    Deny,
+    /// Permits routable RFC 1918, CGNAT (excluding 100.100.100.200), IPv6 ULA (excluding fd00:ec2::/32),
+    /// and `*.local` targets when `AppConfig::allow_private_network_downloads` is `true`.
+    /// Always blocks loopback, link-local/IMDS, unspecified, multicast, and public->private redirects.
+    AllowRoutableLan,
 }
 
 /// Hickory `RuntimeProvider` binding all DNS TCP and UDP sockets to the configured VPN NIC when set.
@@ -1014,7 +1028,7 @@ async fn query_doh_json(
     Ok(ips)
 }
 
-fn is_loopback_host_name(host: &str) -> bool {
+pub(crate) fn is_loopback_host_name(host: &str) -> bool {
     let clean = host
         .trim()
         .trim_start_matches('[')
@@ -1052,6 +1066,7 @@ struct ResolverInner {
     config: RwLock<AppConfig>,
     nic_manager: Arc<NicBindingManager>,
     loopback_policy: LoopbackPolicy,
+    private_network_policy: PrivateNetworkPolicy,
     backend: Arc<dyn DnsLookupBackend>,
     cache: Mutex<HashMap<String, CachedDnsRecord>>,
 }
@@ -1063,16 +1078,32 @@ pub struct HickorySsrfResolver {
 }
 
 impl HickorySsrfResolver {
-    /// Creates a production [`HickorySsrfResolver`].
+    /// Creates a production [`HickorySsrfResolver`] with strict [`PrivateNetworkPolicy::Deny`].
     pub fn new(
         config: AppConfig,
         nic_manager: Arc<NicBindingManager>,
         loopback_policy: LoopbackPolicy,
     ) -> Self {
-        Self::with_backend(
+        Self::with_private_network_policy(
             config,
             nic_manager,
             loopback_policy,
+            PrivateNetworkPolicy::Deny,
+        )
+    }
+
+    /// Creates a production [`HickorySsrfResolver`] with an explicit [`PrivateNetworkPolicy`].
+    pub fn with_private_network_policy(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+        private_network_policy: PrivateNetworkPolicy,
+    ) -> Self {
+        Self::with_backend_and_private_policy(
+            config,
+            nic_manager,
+            loopback_policy,
+            private_network_policy,
             Arc::new(HickoryDnsBackend::new()),
         )
     }
@@ -1083,19 +1114,37 @@ impl HickorySsrfResolver {
         nic_manager: Arc<NicBindingManager>,
         loopback_policy: LoopbackPolicy,
     ) -> Self {
-        Self::with_backend(
+        Self::with_backend_and_private_policy(
             config,
             nic_manager,
             loopback_policy,
+            PrivateNetworkPolicy::Deny,
             Arc::new(HickoryDnsBackend::new_for_tests()),
         )
     }
 
-    /// Creates a [`HickorySsrfResolver`] with an injected [`DnsLookupBackend`] (for deterministic tests).
+    /// Creates a [`HickorySsrfResolver`] with an injected [`DnsLookupBackend`] (strict [`PrivateNetworkPolicy::Deny`]).
     pub fn with_backend(
         config: AppConfig,
         nic_manager: Arc<NicBindingManager>,
         loopback_policy: LoopbackPolicy,
+        backend: Arc<dyn DnsLookupBackend>,
+    ) -> Self {
+        Self::with_backend_and_private_policy(
+            config,
+            nic_manager,
+            loopback_policy,
+            PrivateNetworkPolicy::Deny,
+            backend,
+        )
+    }
+
+    /// Creates a [`HickorySsrfResolver`] with an explicit [`PrivateNetworkPolicy`] and injected [`DnsLookupBackend`].
+    pub fn with_backend_and_private_policy(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+        private_network_policy: PrivateNetworkPolicy,
         backend: Arc<dyn DnsLookupBackend>,
     ) -> Self {
         Self {
@@ -1103,6 +1152,7 @@ impl HickorySsrfResolver {
                 config: RwLock::new(config),
                 nic_manager,
                 loopback_policy,
+                private_network_policy,
                 backend,
                 cache: Mutex::new(HashMap::new()),
             }),
@@ -1130,8 +1180,34 @@ impl HickorySsrfResolver {
         self.inner.loopback_policy
     }
 
+    /// Returns the configured [`PrivateNetworkPolicy`].
+    pub fn private_network_policy(&self) -> PrivateNetworkPolicy {
+        self.inner.private_network_policy
+    }
+
+    /// Returns `true` when both [`PrivateNetworkPolicy::AllowRoutableLan`] and
+    /// `AppConfig::allow_private_network_downloads` are enabled.
+    pub fn allows_routable_private_lan(&self) -> bool {
+        self.inner.private_network_policy == PrivateNetworkPolicy::AllowRoutableLan
+            && self
+                .inner
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_private_network_downloads
+    }
+
     /// Validates a host string against SSRF rules before dialing or DNS lookup.
     pub fn validate_target_host(&self, host: &str) -> MhsResult<()> {
+        self.validate_target_host_with_mode(host, self.allows_routable_private_lan())
+    }
+
+    /// Strictly validates a host string under public-only SSRF rules (ignoring `AllowRoutableLan`).
+    pub(crate) fn validate_target_host_strict(&self, host: &str) -> MhsResult<()> {
+        self.validate_target_host_with_mode(host, false)
+    }
+
+    fn validate_target_host_with_mode(&self, host: &str, allow_private_lan: bool) -> MhsResult<()> {
         let clean = host
             .trim()
             .trim_start_matches('[')
@@ -1150,6 +1226,14 @@ impl HickorySsrfResolver {
         {
             return Ok(());
         }
+        if allow_private_lan {
+            if is_always_blocked_ssrf_hostname(clean) {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "host '{clean}' is blocked by SSRF policy"
+                )));
+            }
+            return Ok(());
+        }
         if is_disallowed_hostname(clean) {
             return Err(MhsError::SsrfBlocked(format!(
                 "host '{clean}' is blocked by SSRF policy"
@@ -1158,7 +1242,12 @@ impl HickorySsrfResolver {
         Ok(())
     }
 
-    fn is_ip_allowed(&self, requested_host_is_loopback: bool, ip: IpAddr) -> bool {
+    fn is_ip_allowed_with_mode(
+        &self,
+        requested_host_is_loopback: bool,
+        ip: IpAddr,
+        allow_private_lan: bool,
+    ) -> bool {
         if self.inner.loopback_policy == LoopbackPolicy::AllowLoopbackLiteral
             && requested_host_is_loopback
             && ip.is_loopback()
@@ -1166,23 +1255,41 @@ impl HickorySsrfResolver {
         {
             return true;
         }
+        if allow_private_lan {
+            return !is_always_blocked_ssrf_ip(ip);
+        }
         !is_disallowed_internal_ip(ip)
     }
 
     /// Resolves `host` to validated, NIC-compatible `IpAddr`s (zero DNS-rebinding TOCTOU).
     pub async fn resolve_ips_for_host(&self, host: &str) -> MhsResult<Vec<IpAddr>> {
+        self.resolve_ips_for_host_with_mode(host, self.allows_routable_private_lan())
+            .await
+    }
+
+    /// Resolves `host` strictly under public-only SSRF rules (`allow_private_lan = false`),
+    /// regardless of [`PrivateNetworkPolicy::AllowRoutableLan`]. Uses an isolated DNS cache key.
+    pub async fn resolve_ips_for_host_strict(&self, host: &str) -> MhsResult<Vec<IpAddr>> {
+        self.resolve_ips_for_host_with_mode(host, false).await
+    }
+
+    async fn resolve_ips_for_host_with_mode(
+        &self,
+        host: &str,
+        allow_private_lan: bool,
+    ) -> MhsResult<Vec<IpAddr>> {
         let clean = host
             .trim()
             .trim_start_matches('[')
             .trim_end_matches(']')
             .trim_end_matches('.');
-        self.validate_target_host(clean)?;
+        self.validate_target_host_with_mode(clean, allow_private_lan)?;
 
         let binding = self.inner.nic_manager.resolve_active_binding()?;
 
         // Handle literal IPs directly (including NIC family enforcement).
         if let Ok(ip) = clean.parse::<IpAddr>() {
-            if !self.is_ip_allowed(is_loopback_host_name(clean), ip) {
+            if !self.is_ip_allowed_with_mode(is_loopback_host_name(clean), ip, allow_private_lan) {
                 return Err(MhsError::SsrfBlocked(format!(
                     "IP address {ip} is blocked by SSRF policy"
                 )));
@@ -1208,8 +1315,9 @@ impl HickorySsrfResolver {
             .clone();
         let mode = DnsMode::from_config(&cfg);
         let nic_epoch = self.inner.nic_manager.epoch();
+        let lan_flag = u8::from(allow_private_lan);
         let cache_key = format!(
-            "{lower}|{mode:?}|{}|{}|{}|{nic_epoch}",
+            "{lower}|{mode:?}|{}|{}|{}|{nic_epoch}|lan={lan_flag}",
             cfg.dns_provider.trim(),
             cfg.plain_dns_server.trim(),
             cfg.custom_doh_url.trim()
@@ -1239,7 +1347,7 @@ impl HickorySsrfResolver {
 
         let ssrf_safe: Vec<IpAddr> = raw_ips
             .into_iter()
-            .filter(|ip| self.is_ip_allowed(req_is_localhost, *ip))
+            .filter(|ip| self.is_ip_allowed_with_mode(req_is_localhost, *ip, allow_private_lan))
             .collect();
         if ssrf_safe.is_empty() {
             return Err(MhsError::SsrfBlocked(format!(
@@ -1301,6 +1409,19 @@ impl HickorySsrfResolver {
             .collect())
     }
 
+    /// Strictly resolves `host` to public-only `SocketAddr`s with `port` (used for PAC fetches).
+    pub(crate) async fn resolve_socket_addrs_strict(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> MhsResult<Vec<SocketAddr>> {
+        let ips = self.resolve_ips_for_host_strict(host).await?;
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+
     /// Resolves `host` to its primary IP and coarse GeoIP country code (`"UN"` / `"LO"` / `"BD"` / ...).
     pub async fn resolve_with_geoip(&self, host: &str) -> MhsResult<(IpAddr, &'static str)> {
         let ips = self.resolve_ips_for_host(host).await?;
@@ -1316,6 +1437,26 @@ impl Resolve for HickorySsrfResolver {
         Box::pin(async move {
             let ips = resolver
                 .resolve_ips_for_host(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
+
+/// Adapter implementing `reqwest::dns::Resolve` with strict public-only SSRF enforcement
+/// (used for internal fetches such as PAC scripts that must never target private LANs).
+#[derive(Clone)]
+pub(crate) struct StrictSsrfReqwestResolver(pub(crate) HickorySsrfResolver);
+
+impl Resolve for StrictSsrfReqwestResolver {
+    fn resolve(&self, name: ReqwestDnsName) -> Resolving {
+        let resolver = self.0.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = resolver
+                .resolve_ips_for_host_strict(&host)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));

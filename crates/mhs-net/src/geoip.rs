@@ -2,7 +2,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn lookup_ipv4_geoip(ip: Ipv4Addr) -> &'static str {
     let [b0, b1, _, _] = ip.octets();
-    if b0 == 10 || (b0 == 172 && (16..=31).contains(&b1)) || (b0 == 192 && b1 == 168) || b0 == 127 {
+    if b0 == 10
+        || (b0 == 172 && (16..=31).contains(&b1))
+        || (b0 == 192 && b1 == 168)
+        || (b0 == 100 && (64..=127).contains(&b1))
+        || b0 == 127
+    {
         return "LO";
     }
     if b0 == 103 {
@@ -43,7 +48,7 @@ fn lookup_ipv4_geoip(ip: Ipv4Addr) -> &'static str {
 }
 
 fn lookup_ipv6_geoip(ip: Ipv6Addr) -> &'static str {
-    if ip.is_loopback() {
+    if ip.is_loopback() || (ip.octets()[0] & 0xfe) == 0xfc {
         return "LO";
     }
     if let Some(mapped_v4) = ip.to_ipv4_mapped() {

@@ -10,6 +10,7 @@ use mhs_app::kernel::{
 };
 use mhs_app::snapshot::{CommandOutcome, EngineCommand, SnapshotBus, UiEvent, UiSnapshot};
 use mhs_core::checksum::{ChecksumAlgo, compute_reader_checksum};
+use mhs_core::error::MhsError;
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
 use mhs_core::secret::SecretString;
 use mhs_net::LoopbackPolicy;
@@ -2226,6 +2227,144 @@ async fn apply_action_scoped_hides_private_items_and_item_store_tracks_tallies()
     assert_eq!(final_q.total_items, 1);
     assert_eq!(final_q.paused_items, 1);
     assert_eq!(final_q.queued_items, 0);
+
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn two_tier_network_policy_allows_routable_lan_for_downloads_only_and_tracks_config() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store, LoopbackPolicy::Deny).expect("kernel init");
+
+    // Both policy tiers share the exact same NicBindingManager so VPN kill-switch & reconnect events stay synchronized.
+    assert!(
+        Arc::ptr_eq(
+            kernel.policy().nic_manager(),
+            kernel.download_policy().nic_manager()
+        ),
+        "strict policy and download_policy must share the same Arc<NicBindingManager>"
+    );
+
+    // Default AppConfig enables routable private LAN / ISP-FTP downloads for user transfer engines only.
+    assert!(kernel.config_snapshot().allow_private_network_downloads);
+    assert!(
+        kernel
+            .download_policy()
+            .resolver()
+            .allows_routable_private_lan(),
+        "download_policy must allow routable private LAN when allow_private_network_downloads is true"
+    );
+    assert!(
+        !kernel.policy().resolver().allows_routable_private_lan(),
+        "strict policy must ALWAYS deny routable private LAN even when allow_private_network_downloads is true"
+    );
+
+    // RFC 1918 ISP/LAN target succeeds on download_policy when enabled, while strict policy blocks it;
+    // loopback and cloud metadata remain unconditionally blocked on both policies.
+    assert!(
+        kernel
+            .download_policy()
+            .resolver()
+            .validate_target_host("172.16.172.166")
+            .is_ok(),
+        "download_policy must accept RFC 1918 LAN/ISP target when enabled"
+    );
+    assert!(
+        matches!(
+            kernel
+                .policy()
+                .resolver()
+                .validate_target_host("172.16.172.166"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "strict policy must reject RFC 1918 host even when download setting is enabled"
+    );
+    assert!(
+        matches!(
+            kernel
+                .download_policy()
+                .resolver()
+                .validate_target_host("127.0.0.1"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "download_policy must always block loopback"
+    );
+    assert!(
+        matches!(
+            kernel
+                .download_policy()
+                .resolver()
+                .validate_target_host("169.254.169.254"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "download_policy must always block cloud metadata / link-local"
+    );
+
+    // Disabling allow_private_network_downloads propagates immediately to download_policy.
+    kernel
+        .modify_config(|c| c.allow_private_network_downloads = false)
+        .expect("disable private network downloads");
+    assert!(
+        !kernel
+            .download_policy()
+            .resolver()
+            .allows_routable_private_lan(),
+        "download_policy must flip immediately to false after disabling allow_private_network_downloads"
+    );
+    assert!(
+        !kernel.policy().resolver().allows_routable_private_lan(),
+        "strict policy remains false after disabling"
+    );
+    assert!(
+        matches!(
+            kernel
+                .download_policy()
+                .resolver()
+                .validate_target_host("172.16.172.166"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "download_policy must block RFC 1918 target with SsrfBlocked once disabled"
+    );
+    assert!(
+        matches!(
+            kernel
+                .download_policy()
+                .resolver()
+                .validate_target_host("127.0.0.1"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "download_policy must still block loopback when disabled"
+    );
+    assert!(
+        matches!(
+            kernel
+                .download_policy()
+                .resolver()
+                .validate_target_host("169.254.169.254"),
+            Err(MhsError::SsrfBlocked(_))
+        ),
+        "download_policy must still block cloud metadata when disabled"
+    );
+
+    // Re-enabling restores download_policy LAN access while strict policy stays locked down.
+    kernel
+        .modify_config(|c| c.allow_private_network_downloads = true)
+        .expect("re-enable private network downloads");
+    assert!(
+        kernel
+            .download_policy()
+            .resolver()
+            .allows_routable_private_lan()
+    );
+    assert!(!kernel.policy().resolver().allows_routable_private_lan());
+    assert!(
+        kernel
+            .download_policy()
+            .resolver()
+            .validate_target_host("172.16.172.166")
+            .is_ok()
+    );
 
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

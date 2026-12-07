@@ -17,7 +17,7 @@ pub use ftp::{
 };
 pub use hls::{
     HLS_SEGMENT_RETRIES, HlsDownloader, HlsTransferOutcome, MAX_HLS_PLAYLIST_BYTES,
-    MAX_HLS_WORKERS, has_encrypted_hls_key_tag,
+    MAX_HLS_WORKERS, has_encrypted_hls_key_tag, is_safe_hls_subresource_uri,
 };
 pub use http_transfer::{
     DynamicSegmentEngine, ProgressCallback, TransferOutcome, TransferProgress,

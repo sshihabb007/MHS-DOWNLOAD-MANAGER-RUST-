@@ -33,7 +33,7 @@ use mhs_media::{
 };
 use mhs_net::{
     HttpRequestSpec, LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, NicBindingManager,
-    extract_filename_from_url, is_same_http_origin,
+    PrivateNetworkPolicy, extract_filename_from_url, is_same_http_origin,
 };
 use mhs_storage::{SecretsVault, StateStore, ThemePreset, ThemeRegistry};
 #[cfg(feature = "torrent")]
@@ -455,6 +455,7 @@ pub struct AppKernel {
     config: Arc<RwLock<AppConfig>>,
     items: Arc<RwLock<ItemStore>>,
     policy: Arc<NetworkPolicyManager>,
+    download_policy: Arc<NetworkPolicyManager>,
     disk_pool: Arc<OverlappedDiskPool>,
     http_engine: Arc<DynamicSegmentEngine>,
     hls_downloader: Arc<HlsDownloader>,
@@ -514,17 +515,30 @@ impl AppKernel {
         let _ = vault.seal_config_in_place(&mut cfg);
 
         let nic_manager = Arc::new(NicBindingManager::new(cfg.bound_network_adapter.clone()));
-        let policy =
-            NetworkPolicyManager::with_components(cfg.clone(), nic_manager, loopback_policy);
+        let policy = NetworkPolicyManager::with_components_and_private_policy(
+            cfg.clone(),
+            nic_manager.clone(),
+            loopback_policy,
+            PrivateNetworkPolicy::Deny,
+        );
+        let download_policy = NetworkPolicyManager::with_components_and_private_policy(
+            cfg.clone(),
+            nic_manager,
+            loopback_policy,
+            PrivateNetworkPolicy::AllowRoutableLan,
+        );
         let disk_pool = Arc::new(OverlappedDiskPool::default_pool()?);
         let relay_hub = Arc::new(BrowserRelayHub::new(disk_pool.clone()));
         let http_engine = Arc::new(DynamicSegmentEngine::new(
-            policy.clone(),
+            download_policy.clone(),
             disk_pool.clone(),
             relay_hub.clone(),
         ));
-        let hls_downloader = Arc::new(HlsDownloader::new(policy.clone()));
-        let ftp_downloader = Arc::new(FtpDownloader::new(policy.clone(), disk_pool.clone()));
+        let hls_downloader = Arc::new(HlsDownloader::new(download_policy.clone()));
+        let ftp_downloader = Arc::new(FtpDownloader::new(
+            download_policy.clone(),
+            disk_pool.clone(),
+        ));
         let youtube_resolver = Arc::new(YouTubeInnerTubeResolver::new(policy.clone()));
         let media_helpers = Arc::new(MediaHelpersManager::new(store.base_dir(), policy.clone()));
         let debrid_manager = Arc::new(DebridManager::new(policy.clone(), vault.clone()));
@@ -533,7 +547,7 @@ impl AppKernel {
         #[cfg(feature = "torrent")]
         let torrent_service = Arc::new(TorrentService::with_policy(cfg.clone(), policy.clone()));
         let post_processor = Arc::new(
-            DownloadPostProcessor::new(policy.clone())
+            DownloadPostProcessor::new(download_policy.clone())
                 .with_store(store.clone())
                 .with_disk_pool(disk_pool.clone())
                 .with_relay_hub(relay_hub.clone()),
@@ -552,6 +566,7 @@ impl AppKernel {
             config: Arc::new(RwLock::new(cfg)),
             items: Arc::new(RwLock::new(ItemStore::from_vec(items))),
             policy,
+            download_policy,
             disk_pool,
             http_engine,
             hls_downloader,
@@ -637,6 +652,10 @@ impl AppKernel {
 
     pub fn policy(&self) -> &Arc<NetworkPolicyManager> {
         &self.policy
+    }
+
+    pub fn download_policy(&self) -> &Arc<NetworkPolicyManager> {
+        &self.download_policy
     }
 
     pub fn disk_pool(&self) -> &Arc<OverlappedDiskPool> {
@@ -1241,7 +1260,7 @@ impl AppKernel {
 
         rt.spawn(async move {
             let trimmed = url.trim().to_string();
-            let policy = kernel.policy.clone();
+            let policy = kernel.download_policy.clone();
             let result_event = match tokio::time::timeout(Duration::from_secs(8), async move {
                 let Ok(parsed) = validate_external_uri(&trimmed, true) else {
                     return UiEvent::ProbeUrlResult {
@@ -1847,6 +1866,7 @@ impl AppKernel {
 
             *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
             self.policy.update_config(cfg.clone());
+            self.download_policy.update_config(cfg.clone());
             #[cfg(feature = "torrent")]
             self.torrent_service.update_config(cfg.clone());
             self.http_engine.set_global_speed_limit_kb(
@@ -1993,6 +2013,7 @@ impl AppKernel {
         self.flush_config_now()?;
         self.snapshot_bus.advance_state_epoch();
         self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
+        self.snapshot_bus.trigger_wakeup();
         self.publish_snapshot_immediate();
         Ok(())
     }
@@ -2002,6 +2023,8 @@ impl AppKernel {
     pub async fn shutdown_cleanly_async(&self) -> MhsResult<()> {
         self.shutting_down.store(true, Ordering::Release);
         self.persist_debouncer.clear_pending();
+        self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
+        self.snapshot_bus.trigger_wakeup();
 
         let (cancelled_ids, handles) = {
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
@@ -2076,7 +2099,6 @@ impl AppKernel {
             self.flush_config_now()?;
         }
         self.snapshot_bus.advance_state_epoch();
-        self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
         self.publish_snapshot_immediate();
         Ok(())
     }
@@ -2139,6 +2161,7 @@ impl AppKernel {
                 self.store.save_config(&new_cfg)?;
                 *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg.clone();
                 self.policy.update_config(new_cfg.clone());
+                self.download_policy.update_config(new_cfg.clone());
                 #[cfg(feature = "torrent")]
                 self.torrent_service.update_config(new_cfg.clone());
                 self.http_engine.set_global_speed_limit_kb(

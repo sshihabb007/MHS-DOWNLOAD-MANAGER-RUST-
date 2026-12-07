@@ -257,7 +257,7 @@ impl PacEvaluator {
         let script = if lower.starts_with("http://") || lower.starts_with("https://") {
             let parsed = validate_external_uri(trimmed, false)?;
             let host = parsed.host_str().unwrap_or("");
-            resolver.validate_target_host(host)?;
+            resolver.validate_target_host_strict(host)?;
 
             if let Some(binding) = nic_manager.resolve_active_binding()?
                 && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()

@@ -25,10 +25,11 @@ use mhs_engine::{
     BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine, FtpDownloader, FtpTlsMode,
     HlsDownloader, OverlappedDiskPool, QueueScheduler, TransferProgress,
     compute_retry_backoff_secs, current_quota_window_bytes, is_quota_exceeded,
-    is_remote_sync_update_available, next_scheduled_wake_time, record_quota_bytes,
-    resolve_canonical_queue_name, validate_ftp_url, validate_post_queue_command,
+    is_remote_sync_update_available, is_safe_hls_subresource_uri, next_scheduled_wake_time,
+    record_quota_bytes, resolve_canonical_queue_name, validate_ftp_url,
+    validate_post_queue_command,
 };
-use mhs_net::{LoopbackPolicy, NetworkPolicyManager, NicBindingManager};
+use mhs_net::{LoopbackPolicy, NetworkPolicyManager, NicBindingManager, PrivateNetworkPolicy};
 use mhs_storage::SecretsVault;
 
 fn loopback_policy(cfg: AppConfig) -> Arc<NetworkPolicyManager> {
@@ -2488,5 +2489,162 @@ async fn companion_audio_parallel_ranges_telemetry_staging_and_cancel_cleanup() 
     assert!(
         !tmp.path().join("cancel_vid.mp4").exists(),
         "cancelled companion audio must never promote video-only .mp4"
+    );
+}
+
+#[test]
+fn hls_subresource_safety_enforces_private_lan_boundaries_under_allow_routable_lan() {
+    let lan_cfg = AppConfig {
+        allow_private_network_downloads: true,
+        ..Default::default()
+    };
+    let lan_policy = NetworkPolicyManager::with_components_and_private_policy(
+        lan_cfg,
+        Arc::new(NicBindingManager::new("")),
+        LoopbackPolicy::Deny,
+        PrivateNetworkPolicy::AllowRoutableLan,
+    );
+
+    let private_base = url::Url::parse("http://172.16.172.166/live/master.m3u8").unwrap();
+    let dflix_base = url::Url::parse("http://dflix.live/live/master.m3u8").unwrap();
+    let public_base = url::Url::parse("https://cdn.public.example/live/master.m3u8").unwrap();
+
+    // 1. Private base -> private segment is ALLOWED under AllowRoutableLan
+    for allowed_seg in [
+        "http://172.16.172.166/live/seg0.ts",
+        "http://10.16.100.244/seg1.ts",
+        "http://nas.local/seg2.ts",
+    ] {
+        let cand = url::Url::parse(allowed_seg).unwrap();
+        is_safe_hls_subresource_uri(&lan_policy, &private_base, &cand, true).unwrap_or_else(|e| {
+            panic!("expected private->private segment {allowed_seg} allowed, got {e:?}")
+        });
+    }
+    let dflix_seg = url::Url::parse("http://172.16.172.166/live/seg0.ts").unwrap();
+    is_safe_hls_subresource_uri(&lan_policy, &dflix_base, &dflix_seg, true)
+        .expect("resolved private-LAN domain base should allow private segment");
+
+    // 2. Public base -> private segment is BLOCKED with SsrfBlocked
+    for blocked_private in [
+        "http://172.16.172.166/seg0.ts",
+        "http://192.168.1.50/seg0.ts",
+        "http://100.64.10.5/seg0.ts",
+        "http://nas.local/seg0.ts",
+    ] {
+        let cand = url::Url::parse(blocked_private).unwrap();
+        let err = is_safe_hls_subresource_uri(&lan_policy, &public_base, &cand, false)
+            .expect_err("public HLS playlist must not pivot to private LAN segment");
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for public->{blocked_private}, got {err:?}"
+        );
+    }
+
+    // 3. Private base -> cloud metadata / loopback / Alibaba IMDS is ALWAYS BLOCKED
+    for always_blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/admin",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        let cand = url::Url::parse(always_blocked).unwrap();
+        let err = is_safe_hls_subresource_uri(&lan_policy, &private_base, &cand, true)
+            .expect_err("private HLS base must never access always-blocked hosts");
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for private->{always_blocked}, got {err:?}"
+        );
+    }
+
+    // 4. Turning off AppConfig::allow_private_network_downloads blocks private->private segments
+    lan_policy.update_config(AppConfig {
+        allow_private_network_downloads: false,
+        ..Default::default()
+    });
+    let err = is_safe_hls_subresource_uri(&lan_policy, &private_base, &dflix_seg, true)
+        .expect_err("disabled private network downloads must block private HLS segment");
+    assert!(matches!(err, MhsError::SsrfBlocked(_)));
+}
+
+#[tokio::test]
+async fn wetransfer_local_bartender_404_returns_actionable_service_worker_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let h = hits_srv.clone();
+            tokio::spawn(async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut sock, &mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = AppConfig {
+        proxy_mode: "Manual".to_string(),
+        use_http_proxy: true,
+        proxy_address: "127.0.0.1".to_string(),
+        proxy_port: i32::from(proxy_port),
+        ..Default::default()
+    };
+    let policy = NetworkPolicyManager::with_components(
+        cfg,
+        Arc::new(NicBindingManager::new("")),
+        LoopbackPolicy::Deny,
+    );
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(policy, pool, relay);
+
+    let mut item = DownloadItem {
+        url: "http://wetransfer.com/download/local-bartender/abc123/bundle.zip".into(),
+        file_name: "bundle.zip".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    let err = engine
+        .download_item(&mut item, CancellationToken::new(), None)
+        .await
+        .expect_err("WeTransfer local-bartender 404 must fail immediately");
+    match err {
+        MhsError::HttpStatus { status, message } => {
+            assert_eq!(status, 404);
+            assert!(
+                message.contains("Service Worker"),
+                "expected actionable Service Worker message, got: {message}"
+            );
+            assert!(
+                message.contains("local-bartender"),
+                "expected local-bartender context in message, got: {message}"
+            );
+        }
+        other => panic!("expected MhsError::HttpStatus(404), got {other:?}"),
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "local-bartender 404 must short-circuit without HEAD fallback or worker retries"
     );
 }

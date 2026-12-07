@@ -19,7 +19,7 @@ pub use client::{
 pub use dns::{
     DOH_CACHE_TTL, DnsLookupBackend, DnsMode, DohProvider, HickoryDnsBackend, HickorySsrfResolver,
     LoopbackPolicy, MAX_DNS_CACHE_ENTRIES, MAX_DOH_RESPONSE_BYTES, NicBoundRuntimeProvider,
-    PLAIN_DNS_CACHE_TTL,
+    PLAIN_DNS_CACHE_TTL, PrivateNetworkPolicy,
 };
 pub use geoip::{format_country_badge_text, lookup_geoip_code};
 pub use nic_watcher::{

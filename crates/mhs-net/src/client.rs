@@ -12,7 +12,10 @@ use mhs_core::checksum::{ExpectedChecksum, extract_server_digest_spec};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::{AppConfig, DEFAULT_USER_AGENT};
 use mhs_core::path_safety::sanitize_file_name;
-use mhs_core::ssrf::{is_disallowed_hostname, is_disallowed_internal_ip, validate_external_uri};
+use mhs_core::ssrf::{
+    is_always_blocked_ssrf_hostname, is_browser_service_worker_virtual_url, is_disallowed_hostname,
+    is_routable_private_lan_hostname, is_routable_private_lan_ip, validate_external_uri,
+};
 use regex::Regex;
 use reqwest::Method;
 use reqwest::header::{
@@ -22,7 +25,9 @@ use reqwest::header::{
 };
 use url::Url;
 
-use crate::dns::{HickorySsrfResolver, LoopbackPolicy};
+use crate::dns::{
+    HickorySsrfResolver, LoopbackPolicy, PrivateNetworkPolicy, is_loopback_host_name,
+};
 use crate::geoip::lookup_geoip_code;
 use crate::nic_watcher::{IpFamily, NetworkEvent, NicBindingManager, ResolvedNicBinding};
 use crate::pac::{PacEvaluator, PacRoute, parse_pac_route, sanitize_host_token};
@@ -126,16 +131,34 @@ impl NetworkPolicyManager {
         Self::with_components(config, nic, LoopbackPolicy::Deny)
     }
 
-    /// Creates a [`NetworkPolicyManager`] from an explicit [`NicBindingManager`] and [`LoopbackPolicy`].
+    /// Creates a [`NetworkPolicyManager`] from an explicit [`NicBindingManager`] and [`LoopbackPolicy`]
+    /// with strict [`PrivateNetworkPolicy::Deny`].
     pub fn with_components(
         config: AppConfig,
         nic_manager: Arc<NicBindingManager>,
         loopback_policy: LoopbackPolicy,
     ) -> Arc<Self> {
-        let resolver = Arc::new(HickorySsrfResolver::new(
+        Self::with_components_and_private_policy(
+            config,
+            nic_manager,
+            loopback_policy,
+            PrivateNetworkPolicy::Deny,
+        )
+    }
+
+    /// Creates a [`NetworkPolicyManager`] from an explicit [`NicBindingManager`], [`LoopbackPolicy`],
+    /// and [`PrivateNetworkPolicy`].
+    pub fn with_components_and_private_policy(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+        private_network_policy: PrivateNetworkPolicy,
+    ) -> Arc<Self> {
+        let resolver = Arc::new(HickorySsrfResolver::with_private_network_policy(
             config.clone(),
             nic_manager.clone(),
             loopback_policy,
+            private_network_policy,
         ));
         Self::with_resolver(config, nic_manager, resolver)
     }
@@ -381,7 +404,7 @@ impl NetworkPolicyManager {
             let p_pass = cfg.proxy_password.expose().to_string();
             let custom_proxy = reqwest::Proxy::custom(move |url| {
                 let host = url.host_str().unwrap_or("");
-                if is_loopback_literal(host) {
+                if is_loopback_host_name(host) {
                     return None;
                 }
                 let directive = pac_eval.evaluate_cached(&pac_source, url.as_str(), host);
@@ -621,7 +644,9 @@ impl NetworkPolicyManager {
         Ok(())
     }
 
-    fn uses_remote_dns_proxy_for_url(&self, url: &Url) -> bool {
+    /// Returns `true` when `url` is configured to route through an external proxy (SOCKS5, Manual HTTP, or PAC proxy)
+    /// that performs DNS resolution remotely.
+    pub fn uses_remote_dns_proxy_for_url(&self, url: &Url) -> bool {
         let cfg = self.config_snapshot();
         let mode = cfg.proxy_mode.trim();
         let socks_host = if !cfg.socks_host.trim().is_empty() {
@@ -803,20 +828,23 @@ impl MhsHttpClient {
                     || parsed.scheme().eq_ignore_ascii_case("https"))
             {
                 let pac_host = parsed.host_str().unwrap_or("");
-                self.policy.resolver.validate_target_host(pac_host)?;
-                if let Some(ref b) = binding {
-                    let clean = pac_host.trim_matches(['[', ']']);
-                    if let Ok(ip) = clean.parse::<IpAddr>() {
+                self.policy.resolver.validate_target_host_strict(pac_host)?;
+                let clean = pac_host.trim_matches(['[', ']']);
+                if let Ok(ip) = clean.parse::<IpAddr>() {
+                    if let Some(ref b) = binding
+                        && !b.supports_family(IpFamily::from_addr(ip))
+                    {
                         let fam = IpFamily::from_addr(ip);
-                        if !b.supports_family(fam) {
-                            return Err(MhsError::VpnKillSwitch(format!(
-                                "VPN kill-switch blocked PAC fetch from {ip}: bound adapter '{}' lacks {fam:?} address",
-                                b.adapter_name
-                            )));
-                        }
-                    } else if !clean.is_empty() {
-                        self.policy.resolver.resolve_ips_for_host(clean).await?;
+                        return Err(MhsError::VpnKillSwitch(format!(
+                            "VPN kill-switch blocked PAC fetch from {ip}: bound adapter '{}' lacks {fam:?} address",
+                            b.adapter_name
+                        )));
                     }
+                } else if !clean.is_empty() {
+                    self.policy
+                        .resolver
+                        .resolve_ips_for_host_strict(clean)
+                        .await?;
                 }
             }
 
@@ -872,7 +900,17 @@ impl MhsHttpClient {
         let _ = self.policy.nic_manager.resolve_active_binding()?;
         self.ensure_pac_loaded().await?;
 
-        let initial_was_local_or_private = is_disallowed_hostname(initial_host);
+        let initial_was_loopback_literal = self.policy.resolver.loopback_policy()
+            == LoopbackPolicy::AllowLoopbackLiteral
+            && is_loopback_host_name(initial_host);
+        let mut initial_resolved_is_private_lan: Option<bool> =
+            if self.policy.resolver.allows_routable_private_lan()
+                && is_routable_private_lan_hostname(initial_host)
+            {
+                Some(true)
+            } else {
+                None
+            };
         let origin_uri = spec
             .origin_url
             .as_deref()
@@ -1095,6 +1133,35 @@ impl MhsHttpClient {
                 if !follow_redirects {
                     return Ok(resp);
                 }
+                if hop == 0 && initial_resolved_is_private_lan.is_none() {
+                    initial_resolved_is_private_lan =
+                        if !self.policy.resolver.allows_routable_private_lan()
+                            || initial_was_loopback_literal
+                        {
+                            Some(false)
+                        } else if is_routable_private_lan_hostname(initial_host) {
+                            Some(true)
+                        } else if !self.policy.uses_remote_dns_proxy_for_url(&initial_uri) {
+                            // Hits warm DNS cache populated by Hop 0 resolution (~1 µs).
+                            // Fail-closed: mixed public+private DNS records are treated as public (`false`)
+                            // so they cannot pivot into private LAN hosts on redirect.
+                            let resolved_private = match self
+                                .policy
+                                .resolver
+                                .resolve_ips_for_host(initial_host)
+                                .await
+                            {
+                                Ok(ips) => {
+                                    !ips.is_empty()
+                                        && ips.iter().all(|ip| is_routable_private_lan_ip(*ip))
+                                }
+                                Err(_) => false,
+                            };
+                            Some(resolved_private)
+                        } else {
+                            Some(false)
+                        };
+                }
                 if !strip_creds && !spec.omit_cookies {
                     active_cookies = merge_cookie_headers(&active_cookies, resp.headers());
                 }
@@ -1124,11 +1191,48 @@ impl MhsHttpClient {
                     return Err(MhsError::InvalidUrl("redirect URL missing host".into()));
                 }
 
-                // Always block metadata / .internal endpoints on redirect regardless of origin.
-                if is_always_blocked_metadata_or_internal_host(&next_host) {
+                // 1. Always block loopback, link-local/IMDS, Alibaba IMDS, unspecified, multicast,
+                //    and `.internal` hosts on redirect unless Hop 0 itself was an explicit loopback
+                //    literal under `LoopbackPolicy::AllowLoopbackLiteral` redirecting to loopback.
+                let allow_loopback_redirect =
+                    initial_was_loopback_literal && is_loopback_host_name(&next_host);
+                if is_always_blocked_ssrf_hostname(&next_host) && !allow_loopback_redirect {
                     return Err(MhsError::SsrfBlocked(format!(
-                        "blocked redirect to internal or cloud metadata host: {next_host}"
+                        "blocked redirect to loopback, internal, or cloud metadata host: {next_host}"
                     )));
+                }
+
+                // 2. Enforce origin-aware private-network / SSRF redirect policy BEFORE dialing next hop,
+                //    including on same-origin / same-cluster redirects to stop DNS rebinding.
+                let origin_is_private_lan = initial_resolved_is_private_lan.unwrap_or(false);
+                if !origin_is_private_lan && !initial_was_loopback_literal {
+                    // Hop 0 was a PUBLIC internet host: NEVER allow redirecting to private LAN,
+                    // loopback, `*.local`, or a domain resolving to private/internal IPs.
+                    if is_disallowed_hostname(&next_host) {
+                        return Err(MhsError::SsrfBlocked(format!(
+                            "blocked redirect from public origin to internal/private/loopback host: {next_host}"
+                        )));
+                    }
+                    if !self.policy.uses_remote_dns_proxy_for_url(&next_uri) {
+                        self.policy
+                            .resolver
+                            .resolve_ips_for_host_strict(&next_host)
+                            .await?;
+                    } else {
+                        self.policy
+                            .resolver
+                            .validate_target_host_strict(&next_host)?;
+                    }
+                } else if origin_is_private_lan {
+                    // Hop 0 was a routable private LAN / ISP / BDIX host: permit private->private
+                    // and private->public redirects while step (1) and HickorySsrfResolver continue
+                    // blocking loopback and cloud metadata/link-local targets.
+                    self.policy.resolver.validate_target_host(&next_host)?;
+                } else if !allow_loopback_redirect {
+                    // Hop 0 was an explicit loopback literal (`AllowLoopbackLiteral`):
+                    // allow loopback->loopback, public targets, and (when AllowRoutableLan is active)
+                    // routable private LAN targets; block non-loopback internal targets otherwise.
+                    self.policy.resolver.validate_target_host(&next_host)?;
                 }
 
                 let same_cluster = is_trusted_same_cluster_cookie_redirect(&initial_uri, &next_uri);
@@ -1138,18 +1242,6 @@ impl MhsHttpClient {
                     active_cookies.clear();
                     current_post_body = None;
                     strip_userinfo(&mut next_uri);
-                    if !initial_was_local_or_private {
-                        if is_disallowed_hostname(&next_host) {
-                            return Err(MhsError::SsrfBlocked(format!(
-                                "blocked redirect from public origin to internal/loopback host: {next_host}"
-                            )));
-                        }
-                        self.policy.resolver.validate_target_host(&next_host)?;
-                    } else if is_non_loopback_internal_host(&next_host) {
-                        return Err(MhsError::SsrfBlocked(format!(
-                            "blocked redirect to non-loopback internal address: {next_host}"
-                        )));
-                    }
                 } else if !is_same_http_origin(&initial_uri, &next_uri) {
                     strip_auth_only = true;
                     current_post_body = None;
@@ -1304,6 +1396,18 @@ impl MhsHttpClient {
                 if resp.status().is_success() {
                     populate_probe_from_response(&mut meta, &resp);
                     meta.success = true;
+                    return Ok(meta);
+                }
+                if code == 404
+                    && (is_browser_service_worker_virtual_url(parsed.as_str())
+                        || is_browser_service_worker_virtual_url(resp.url().as_str()))
+                {
+                    meta.status_code = 404;
+                    meta.success = false;
+                    meta.error_message = Some(
+                        "Browser Service Worker virtual download (e.g. WeTransfer local-bartender) cannot be downloaded externally; please download it directly in your browser."
+                            .to_string(),
+                    );
                     return Ok(meta);
                 }
                 primary_non_2xx_status = Some(code);
@@ -1471,49 +1575,6 @@ fn format_host_port_url(scheme: &str, host: &str, port: u16) -> String {
 fn strip_userinfo(url: &mut Url) {
     let _ = url.set_username("");
     let _ = url.set_password(None);
-}
-
-fn is_loopback_literal(host: &str) -> bool {
-    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    clean.eq_ignore_ascii_case("localhost")
-        || clean
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() && !is_disallowed_ipv4_mapped(ip))
-}
-
-fn is_disallowed_ipv4_mapped(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
-}
-
-fn is_always_blocked_metadata_or_internal_host(host: &str) -> bool {
-    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    let lower = clean.to_ascii_lowercase();
-    if lower.is_empty() || lower == "metadata.google.internal" || lower.ends_with(".internal") {
-        return true;
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return is_non_loopback_internal_ip(ip);
-    }
-    false
-}
-
-fn is_non_loopback_internal_host(host: &str) -> bool {
-    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
-    {
-        return false;
-    }
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return is_non_loopback_internal_ip(ip);
-    }
-    is_disallowed_hostname(clean)
-}
-
-fn is_non_loopback_internal_ip(ip: IpAddr) -> bool {
-    if ip.is_loopback() && !is_disallowed_ipv4_mapped(ip) {
-        return false;
-    }
-    is_disallowed_internal_ip(ip)
 }
 
 /// Returns `true` if `url_str` targets `googlevideo.com` or `*.googlevideo.com`.

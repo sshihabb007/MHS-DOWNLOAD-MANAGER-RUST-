@@ -2917,3 +2917,161 @@ fn real_win32_standalone_popup_manager_handle_soak_and_chrome_config() {
         "Standalone popup USER handle leak detected: before={user_before}, after={user_after}"
     );
 }
+
+#[test]
+fn options_dialog_dial_up_vpn_private_lan_toggle_roundtrips_via_click_and_keyboard() {
+    let mut cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from(r"C:\Users\Test\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    assert!(
+        cfg.allow_private_network_downloads,
+        "AppConfig default must enable allow_private_network_downloads"
+    );
+
+    // 1. Direct OptionsDialog load + apply round-trip for both true and false configs.
+    let dlg_default = OptionsDialog::new(&cfg, None);
+    assert!(dlg_default.draft.allow_private_network_downloads);
+
+    let mut cfg_disabled = cfg.clone();
+    cfg_disabled.allow_private_network_downloads = false;
+    let mut dlg_disabled = OptionsDialog::new(&cfg_disabled, None);
+    assert!(!dlg_disabled.draft.allow_private_network_downloads);
+    dlg_disabled.draft.allow_private_network_downloads = true;
+    match dlg_disabled.apply().expect("apply valid options draft") {
+        EngineCommand::UpdateConfig(updated) => {
+            assert!(updated.allow_private_network_downloads);
+        }
+        other => panic!("expected EngineCommand::UpdateConfig, got {other:?}"),
+    }
+
+    // 2. Full OptionsDialog Tab 7 (Dial Up / VPN) render, non-overlapping layout, mouse click toggle, and OK commit.
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let snap = sample_snapshot(0);
+    let mut ctrl = MainWindowController::new(&cfg);
+    let client_bounds = mhs_ui::RectF::new(0.0, 0.0, 1180.0, 760.0);
+    let mods = GridKeyModifiers::default();
+    let mut clip = MemoryClipboard::default();
+    let mut dl = DrawList::new();
+
+    ctrl.router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    for _ in 0..7 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    }
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+
+    assert!(
+        dl.contains_text("Allow local LAN / ISP FTP downloads (RFC 1918 & CGNAT)"),
+        "Dial Up / VPN tab must render the LAN/ISP-FTP checkbox label"
+    );
+    assert!(
+        dl.contains_text("Allows local network, NAS & ISP media servers (e.g. BDIX/FTP). Loopback & cloud metadata stay blocked."),
+        "Dial Up / VPN tab must render the muted explanatory subtext"
+    );
+
+    let netwatch_rect = ctrl
+        .router
+        .find_hit_rect("opt_tog:netwatch")
+        .expect("opt_tog:netwatch hitbox on Dial Up / VPN tab");
+    let lan_rect = ctrl
+        .router
+        .find_hit_rect("opt_tog:allow_private_lan")
+        .expect("opt_tog:allow_private_lan hitbox on Dial Up / VPN tab");
+    let ok_rect = ctrl
+        .router
+        .find_hit_rect("opt_ok")
+        .expect("opt_ok button hitbox");
+
+    assert!(
+        lan_rect.y > netwatch_rect.bottom(),
+        "LAN checkbox (y={}) must sit cleanly below vpn_grp/netwatch (bottom={})",
+        lan_rect.y,
+        netwatch_rect.bottom()
+    );
+    assert!(
+        lan_rect.bottom() + 32.0 < ok_rect.y,
+        "LAN checkbox + 32 DIP subtext (bottom={}) must stay cleanly above footer OK button (y={})",
+        lan_rect.bottom() + 32.0,
+        ok_rect.y
+    );
+
+    // Click checkbox -> flips true -> false, then click OK -> emits UpdateConfig(false).
+    let lan_center = lan_rect.center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        lan_center.x,
+        lan_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let ok_center = ok_rect.center();
+    assert!(ctrl.handle_left_click_with_clipboard(ok_center.x, ok_center.y, mods, &cfg, &mut clip));
+    assert!(!ctrl.router.is_open());
+
+    match ctrl.pending_commands.as_slice() {
+        [EngineCommand::UpdateConfig(updated)] => {
+            assert!(
+                !updated.allow_private_network_downloads,
+                "clicking opt_tog:allow_private_lan + OK must persist false"
+            );
+            cfg = updated.as_ref().clone();
+        }
+        other => panic!("expected single EngineCommand::UpdateConfig, got {other:?}"),
+    }
+    ctrl.pending_commands.clear();
+
+    // 3. Re-open with false, navigate via VK_TAB to opt_tog:allow_private_lan, toggle via VK_SPACE, and click OK -> true.
+    ctrl.router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    for _ in 0..7 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    }
+
+    let mut reached_lan_toggle = false;
+    for _ in 0..16 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x09, mods, false, &cfg, &mut clip));
+        if ctrl.router.focused_control_id() == Some("opt_tog:allow_private_lan") {
+            reached_lan_toggle = true;
+            break;
+        }
+    }
+    assert!(
+        reached_lan_toggle,
+        "VK_TAB must focus opt_tog:allow_private_lan on Tab 7"
+    );
+    assert!(ctrl.handle_key_down_with_clipboard(0x20, mods, false, &cfg, &mut clip));
+
+    let ok_center_2 = ctrl
+        .router
+        .find_hit_rect("opt_ok")
+        .expect("opt_ok hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        ok_center_2.x,
+        ok_center_2.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(!ctrl.router.is_open());
+
+    match ctrl.pending_commands.as_slice() {
+        [EngineCommand::UpdateConfig(restored)] => {
+            assert!(
+                restored.allow_private_network_downloads,
+                "VK_SPACE on focused opt_tog:allow_private_lan + OK must persist true"
+            );
+        }
+        other => panic!("expected single EngineCommand::UpdateConfig, got {other:?}"),
+    }
+}

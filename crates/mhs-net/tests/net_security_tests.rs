@@ -18,12 +18,13 @@ use mhs_net::{
     AdapterSource, DnsLookupBackend, GOOGLEVIDEO_ANDROID_USER_AGENT, GOOGLEVIDEO_IOS_USER_AGENT,
     GOOGLEVIDEO_VISIONOS_USER_AGENT, HickorySsrfResolver, HttpRequestSpec, IpFamily,
     LoopbackPolicy, NetworkAdapterInfo, NetworkEvent, NetworkPolicyManager, NicBindingManager,
-    PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
-    append_googlevideo_query_range, bind_socket_to_nic, bind_socket_to_nic_with_port,
-    bound_socket_bind_count, evaluate_pac_find_proxy_for_url, format_country_badge_text,
-    googlevideo_client_ua_for_url, is_direct_mobile_googlevideo_url, is_real_googlevideo_domain,
-    is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
-    parse_content_disposition_name, parse_pac_route, sanitize_media_cdn_url,
+    PacEvaluator, PacRoute, PrivateNetworkPolicy, ResolvedNicBinding, SubprocessLoopbackProxy,
+    Win32AdapterSource, append_googlevideo_query_range, bind_socket_to_nic,
+    bind_socket_to_nic_with_port, bound_socket_bind_count, evaluate_pac_find_proxy_for_url,
+    format_country_badge_text, googlevideo_client_ua_for_url, is_direct_mobile_googlevideo_url,
+    is_real_googlevideo_domain, is_trusted_same_cluster_cookie_redirect,
+    is_unexpected_html_error_payload, lookup_geoip_code, parse_content_disposition_name,
+    parse_pac_route, sanitize_media_cdn_url,
 };
 use reqwest::Method;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -2522,4 +2523,301 @@ async fn sanitize_media_cdn_url_android_vr_and_probe_head_fallback() {
         "must preserve original GET 403 status when HEAD fallback returns 405"
     );
     srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn private_lan_dns_policy_allows_routable_bdix_when_enabled_and_blocks_strict_and_imds() {
+    let backend = Arc::new(MockDnsBackend::new(vec![
+        (
+            "dflix.live",
+            vec![IpAddr::V4(Ipv4Addr::new(172, 16, 172, 166))],
+        ),
+        (
+            "cgnat-cdn.example",
+            vec![IpAddr::V4(Ipv4Addr::new(100, 64, 10, 5))],
+        ),
+        (
+            "alibaba-imds.example",
+            vec![IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))],
+        ),
+        (
+            "aws-imds.example",
+            vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+        ),
+        (
+            "aws-v6-imds.example",
+            vec![IpAddr::V6("fd00:ec2::254".parse().unwrap())],
+        ),
+        (
+            "rebind-lo.example",
+            vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+        ),
+    ]));
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+
+    // 1. AllowRoutableLan + allow_private_network_downloads = true -> permits routable LAN/BDIX/CGNAT
+    let cfg_enabled = AppConfig {
+        allow_private_network_downloads: true,
+        ..Default::default()
+    };
+    let lan_resolver = HickorySsrfResolver::with_backend_and_private_policy(
+        cfg_enabled.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        PrivateNetworkPolicy::AllowRoutableLan,
+        backend.clone(),
+    );
+    assert_eq!(
+        lan_resolver.private_network_policy(),
+        PrivateNetworkPolicy::AllowRoutableLan
+    );
+    assert!(lan_resolver.allows_routable_private_lan());
+
+    assert_eq!(
+        lan_resolver
+            .resolve_ips_for_host("dflix.live")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(172, 16, 172, 166))]
+    );
+    assert_eq!(
+        lan_resolver
+            .resolve_ips_for_host("cgnat-cdn.example")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(100, 64, 10, 5))]
+    );
+    assert_eq!(
+        lan_resolver
+            .resolve_ips_for_host("172.16.172.166")
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(172, 16, 172, 166))]
+    );
+
+    // Strict resolution uses an isolated cache key (lan=0) and MUST still block dflix.live!
+    assert!(matches!(
+        lan_resolver
+            .resolve_ips_for_host_strict("dflix.live")
+            .await
+            .unwrap_err(),
+        MhsError::SsrfBlocked(_)
+    ));
+
+    // Loopback, link-local/IMDS, Alibaba IMDS, AWS IPv6 IMDS, and .internal are ALWAYS blocked!
+    for always_blocked in [
+        "alibaba-imds.example",
+        "aws-imds.example",
+        "aws-v6-imds.example",
+        "rebind-lo.example",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.100.100.200",
+        "metadata.google.internal",
+    ] {
+        let err = lan_resolver
+            .resolve_ips_for_host(always_blocked)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for always-blocked target {always_blocked}, got {err:?}"
+        );
+    }
+
+    // 2. Disabling AppConfig::allow_private_network_downloads immediately blocks private LAN targets
+    lan_resolver.update_config(AppConfig {
+        allow_private_network_downloads: false,
+        ..Default::default()
+    });
+    assert!(!lan_resolver.allows_routable_private_lan());
+    assert!(matches!(
+        lan_resolver
+            .resolve_ips_for_host("dflix.live")
+            .await
+            .unwrap_err(),
+        MhsError::SsrfBlocked(_)
+    ));
+    assert!(matches!(
+        lan_resolver
+            .resolve_ips_for_host("172.16.172.166")
+            .await
+            .unwrap_err(),
+        MhsError::SsrfBlocked(_)
+    ));
+
+    // 3. PrivateNetworkPolicy::Deny blocks private LAN even when allow_private_network_downloads = true
+    let strict_resolver = HickorySsrfResolver::with_backend_and_private_policy(
+        cfg_enabled,
+        nic,
+        LoopbackPolicy::Deny,
+        PrivateNetworkPolicy::Deny,
+        backend,
+    );
+    assert_eq!(
+        strict_resolver.private_network_policy(),
+        PrivateNetworkPolicy::Deny
+    );
+    assert!(!strict_resolver.allows_routable_private_lan());
+    assert!(matches!(
+        strict_resolver
+            .resolve_ips_for_host("dflix.live")
+            .await
+            .unwrap_err(),
+        MhsError::SsrfBlocked(_)
+    ));
+
+    // 4. GeoIP classifies CGNAT 100.64.0.0/10 and IPv6 ULA as "LO"
+    assert_eq!(lookup_geoip_code("100.64.10.5".parse().unwrap()), "LO");
+    assert_eq!(lookup_geoip_code("172.16.172.166".parse().unwrap()), "LO");
+    assert_eq!(lookup_geoip_code("fd12:3456::1".parse().unwrap()), "LO");
+}
+
+#[tokio::test]
+async fn private_lan_redirect_boundaries_block_public_to_private_and_private_to_imds_or_loopback() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (_method, target, _headers, _body) = read_http_request(&mut sock).await;
+                let resp = if target.ends_with("/redir-to-lan-ip") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://172.16.172.166/secret.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.ends_with("/redir-to-dflix") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://dflix.live/secret.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.ends_with("/redir-to-loopback") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:80/admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.ends_with("/redir-to-imds") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.ends_with("/redir-to-alibaba-imds") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://100.100.100.200/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if target.ends_with("/redir-to-lan-peer") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://10.16.100.244/final.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlan-ok"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // PAC routes public.example, 172.16.172.166, 10.16.100.244, and dflix-origin.live to the local mock
+    // proxy, while leaving dflix.live DIRECT so redirect SSRF checks execute resolve_ips_for_host_strict.
+    let tmp = tempfile::tempdir().unwrap();
+    let pac_path = tmp.path().join("redirect_policy.pac");
+    let pac_script = format!(
+        r#"function FindProxyForURL(url, host) {{
+            if (shExpMatch(host, "public.example")) {{ return "PROXY 127.0.0.1:{proxy_port}"; }}
+            if (shExpMatch(host, "172.16.172.166")) {{ return "PROXY 127.0.0.1:{proxy_port}"; }}
+            if (shExpMatch(host, "10.16.100.244")) {{ return "PROXY 127.0.0.1:{proxy_port}"; }}
+            if (shExpMatch(host, "dflix-origin.live")) {{ return "PROXY 127.0.0.1:{proxy_port}"; }}
+            return "DIRECT";
+        }}"#
+    );
+    std::fs::write(&pac_path, pac_script).unwrap();
+
+    let backend = Arc::new(MockDnsBackend::new(vec![
+        (
+            "public.example",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        ),
+        (
+            "dflix.live",
+            vec![IpAddr::V4(Ipv4Addr::new(172, 16, 172, 166))],
+        ),
+        (
+            "dflix-origin.live",
+            vec![IpAddr::V4(Ipv4Addr::new(172, 16, 172, 166))],
+        ),
+    ]));
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let cfg = AppConfig {
+        allow_private_network_downloads: true,
+        proxy_mode: "PAC".to_string(),
+        pac_script_url: pac_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let resolver = Arc::new(HickorySsrfResolver::with_backend_and_private_policy(
+        cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        PrivateNetworkPolicy::AllowRoutableLan,
+        backend,
+    ));
+    let policy = NetworkPolicyManager::with_resolver(cfg, nic.clone(), resolver);
+    let client = policy.http_client().unwrap();
+
+    // 1. Public domain redirecting 302 to 172.16.172.166 OR to dflix.live (172.16.172.166) is BLOCKED
+    for pub_url in [
+        "http://public.example/redir-to-lan-ip",
+        "http://public.example/redir-to-dflix",
+    ] {
+        let err = client
+            .send(HttpRequestSpec::new(Method::GET, pub_url))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for public->private redirect via {pub_url}, got {err:?}"
+        );
+    }
+
+    // 2. Private LAN target (both literal 172.16.172.166 and domain dflix-origin.live) redirecting
+    //    302 to 127.0.0.1, 169.254.169.254, or 100.100.100.200 is ALWAYS BLOCKED
+    for bad_priv_redir in [
+        "http://172.16.172.166/redir-to-loopback",
+        "http://172.16.172.166/redir-to-imds",
+        "http://172.16.172.166/redir-to-alibaba-imds",
+        "http://dflix-origin.live/redir-to-loopback",
+        "http://dflix-origin.live/redir-to-imds",
+        "http://dflix-origin.live/redir-to-alibaba-imds",
+    ] {
+        let err = client
+            .send(HttpRequestSpec::new(Method::GET, bad_priv_redir))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for private->always-blocked redirect via {bad_priv_redir}, got {err:?}"
+        );
+    }
+
+    // 3. Private LAN -> Private LAN redirect succeeds under AllowRoutableLan
+    let ok_resp = client
+        .send(HttpRequestSpec::new(
+            Method::GET,
+            "http://172.16.172.166/redir-to-lan-peer",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    assert_eq!(ok_resp.text().await.unwrap(), "lan-ok");
+
+    // 4. PAC script fetches stay strictly public-only even under AllowRoutableLan
+    let bad_pac_cfg = AppConfig {
+        allow_private_network_downloads: true,
+        proxy_mode: "PAC".to_string(),
+        pac_script_url: "http://172.16.172.166/proxy.pac".to_string(),
+        ..Default::default()
+    };
+    let bad_pac_policy = NetworkPolicyManager::with_components_and_private_policy(
+        bad_pac_cfg,
+        nic,
+        LoopbackPolicy::Deny,
+        PrivateNetworkPolicy::AllowRoutableLan,
+    );
+    let bad_pac_client = bad_pac_policy.http_client().unwrap();
+    assert!(matches!(
+        bad_pac_client.ensure_pac_loaded().await.unwrap_err(),
+        MhsError::SsrfBlocked(_)
+    ));
 }

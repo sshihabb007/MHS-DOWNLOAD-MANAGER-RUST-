@@ -10,9 +10,12 @@ use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::{DownloadItem, DownloadStatus};
 use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
 use mhs_core::rate_limit::GcraLimiter;
-use mhs_core::ssrf::{is_disallowed_internal_ip, validate_external_uri};
+use mhs_core::ssrf::{
+    is_always_blocked_ssrf_hostname, is_routable_private_lan_hostname, is_routable_private_lan_ip,
+    validate_external_uri,
+};
 use mhs_muxer::{ContainerKind, inspect_media_file, mux_media_auto};
-use mhs_net::{MhsHttpClient, NetworkPolicyManager, is_same_http_origin};
+use mhs_net::{LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, is_same_http_origin};
 use mhs_win32::{check_disk_preflight, has_reparse_point_in_path, write_zone_identifier};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
@@ -133,7 +136,7 @@ impl HlsDownloader {
         check_disk_preflight(&save_dir, required_hint).map_err(map_win32)?;
 
         let playlist_url = item.url.trim().to_string();
-        let (manifest_text, manifest_base_url) = self
+        let (manifest_text, manifest_base_url, master_resolved_is_private_lan) = self
             .download_playlist_text(&playlist_url, item, &cancel)
             .await?;
         if cancel.is_cancelled() {
@@ -149,13 +152,36 @@ impl HlsDownloader {
         let mut discovered_audio_playlist_url = item.audio_companion_url.trim().to_string();
 
         if contains_ascii_ci(&manifest_text, "#EXT-X-STREAM-INF") {
-            let (best_variant, matched_audio) =
-                select_highest_bandwidth_variant(&self.policy, &manifest_text, &manifest_base_url)?;
+            let (best_variant, matched_audio) = select_highest_bandwidth_variant(
+                &self.policy,
+                &manifest_text,
+                &manifest_base_url,
+                master_resolved_is_private_lan,
+            )?;
             if !best_variant.is_empty() {
                 active_video_playlist_url = best_variant;
             }
             if discovered_audio_playlist_url.is_empty() && !matched_audio.is_empty() {
                 discovered_audio_playlist_url = matched_audio;
+            }
+        }
+
+        let master_is_public = self.policy.resolver().allows_routable_private_lan()
+            && !master_resolved_is_private_lan
+            && !(self.policy.resolver().loopback_policy() == LoopbackPolicy::AllowLoopbackLiteral
+                && is_loopback_host(manifest_base_url.host_str().unwrap_or("")));
+        if master_is_public {
+            for sub_url in [&active_video_playlist_url, &discovered_audio_playlist_url] {
+                if !sub_url.is_empty()
+                    && let Ok(parsed_sub) = Url::parse(sub_url)
+                    && !self.policy.uses_remote_dns_proxy_for_url(&parsed_sub)
+                    && let Some(sub_host) = parsed_sub.host_str()
+                {
+                    self.policy
+                        .resolver()
+                        .resolve_ips_for_host_strict(sub_host)
+                        .await?;
+                }
             }
         }
 
@@ -339,7 +365,7 @@ impl HlsDownloader {
             )));
         }
 
-        let (manifest_text, base_uri) = self
+        let (manifest_text, base_uri, base_resolved_is_private_lan) = self
             .download_playlist_text(media_playlist_url, item, &cancel)
             .await?;
         if cancel.is_cancelled() {
@@ -351,7 +377,16 @@ impl HlsDownloader {
             ));
         }
 
-        let segments = parse_media_playlist(&self.policy, &manifest_text, &base_uri)?;
+        let segments = parse_media_playlist(
+            &self.policy,
+            &manifest_text,
+            &base_uri,
+            base_resolved_is_private_lan,
+        )?;
+        let enforce_strict_public_segments = self.policy.resolver().allows_routable_private_lan()
+            && !base_resolved_is_private_lan
+            && !(self.policy.resolver().loopback_policy() == LoopbackPolicy::AllowLoopbackLiteral
+                && is_loopback_host(base_uri.host_str().unwrap_or("")));
         let seg_count = segments.len();
         let concurrency = (item.max_connections.max(1) as usize)
             .min(MAX_HLS_WORKERS)
@@ -434,6 +469,7 @@ impl HlsDownloader {
                             item_lim.as_deref(),
                             &glob_lim,
                             &acc_bytes,
+                            enforce_strict_public_segments,
                             &w_cancel,
                         )
                         .await;
@@ -625,12 +661,29 @@ impl HlsDownloader {
         Ok((sha256_hex, assembled_bytes, seg_count))
     }
 
+    async fn is_url_private_lan(&self, url: &Url) -> bool {
+        if !self.policy.resolver().allows_routable_private_lan() {
+            return false;
+        }
+        let host = url.host_str().unwrap_or("");
+        if is_routable_private_lan_hostname(host) {
+            return true;
+        }
+        if self.policy.uses_remote_dns_proxy_for_url(url) {
+            return false;
+        }
+        match self.policy.resolver().resolve_ips_for_host(host).await {
+            Ok(ips) => !ips.is_empty() && ips.iter().all(|ip| is_routable_private_lan_ip(*ip)),
+            Err(_) => false,
+        }
+    }
+
     async fn download_playlist_text(
         &self,
         raw_url: &str,
         item: &DownloadItem,
         cancel: &CancellationToken,
-    ) -> MhsResult<(String, Url)> {
+    ) -> MhsResult<(String, Url, bool)> {
         let parsed = validate_external_uri(raw_url, false)?;
         if !parsed.scheme().eq_ignore_ascii_case("http")
             && !parsed.scheme().eq_ignore_ascii_case("https")
@@ -670,6 +723,7 @@ impl HlsDownloader {
         }
 
         let final_url = resp.url().clone();
+        let resolved_is_private_lan = self.is_url_private_lan(&final_url).await;
         let mut buf = Vec::new();
         loop {
             let next_chunk = tokio::select! {
@@ -692,7 +746,11 @@ impl HlsDownloader {
             }
         }
 
-        Ok((String::from_utf8_lossy(&buf).into_owned(), final_url))
+        Ok((
+            String::from_utf8_lossy(&buf).into_owned(),
+            final_url,
+            resolved_is_private_lan,
+        ))
     }
 }
 
@@ -705,8 +763,21 @@ async fn fetch_hls_segment_to_file(
     item_limiter: Option<&GcraLimiter>,
     global_limiter: &GcraLimiter,
     accumulated_bytes: &AtomicU64,
+    enforce_strict_public_segments: bool,
     cancel: &CancellationToken,
 ) -> MhsResult<()> {
+    if enforce_strict_public_segments
+        && let Ok(parsed_seg) = Url::parse(&seg.url)
+        && !client.policy().uses_remote_dns_proxy_for_url(&parsed_seg)
+        && let Some(seg_host) = parsed_seg.host_str()
+    {
+        client
+            .policy()
+            .resolver()
+            .resolve_ips_for_host_strict(seg_host)
+            .await?;
+    }
+
     let mut spec = build_item_request_spec(item, &seg.url);
     if let Some(start) = seg.range_start {
         spec.range = Some((start as i64, seg.range_end.map(|e| e as i64)));
@@ -807,10 +878,12 @@ fn assemble_segments_with_sha256(
     Ok((sha256_hex, total_bytes))
 }
 
-fn is_safe_hls_subresource_uri(
+/// Validates an HLS variant, audio, map, or media segment subresource URI against SSRF rules.
+pub fn is_safe_hls_subresource_uri(
     policy: &NetworkPolicyManager,
     base_uri: &Url,
     candidate_uri: &Url,
+    base_resolved_is_private_lan: bool,
 ) -> MhsResult<()> {
     let validated = validate_external_uri(candidate_uri.as_str(), false)?;
     if !validated.scheme().eq_ignore_ascii_case("http")
@@ -822,33 +895,45 @@ fn is_safe_hls_subresource_uri(
         )));
     }
     let host = validated.host_str().unwrap_or("");
-    let clean_host = host.trim_matches(['[', ']']).trim_end_matches('.');
-    if clean_host.is_empty()
-        || clean_host.eq_ignore_ascii_case("metadata.google.internal")
-        || clean_host.to_ascii_lowercase().ends_with(".internal")
-    {
-        return Err(MhsError::SsrfBlocked(format!(
-            "blocked internal/metadata HLS subresource host: {clean_host}"
-        )));
+    let clean_host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if clean_host.is_empty() {
+        return Err(MhsError::SsrfBlocked(
+            "blocked empty HLS subresource host".into(),
+        ));
     }
-    if let Ok(ip) = clean_host.parse::<IpAddr>()
-        && !ip.is_loopback()
-        && is_disallowed_internal_ip(ip)
+
+    let base_host = base_uri.host_str().unwrap_or("");
+    let allow_loopback_literal =
+        policy.resolver().loopback_policy() == LoopbackPolicy::AllowLoopbackLiteral;
+    let base_is_loopback = is_loopback_host(base_host);
+    let target_is_loopback = is_loopback_host(clean_host);
+
+    if is_always_blocked_ssrf_hostname(clean_host)
+        && !(allow_loopback_literal && base_is_loopback && target_is_loopback)
     {
         return Err(MhsError::SsrfBlocked(format!(
-            "blocked internal IP in HLS subresource: {ip}"
+            "blocked internal/loopback/metadata HLS subresource host: {clean_host}"
         )));
     }
 
     policy.resolver().validate_target_host(host)?;
 
-    if !is_same_http_origin(base_uri, &validated) {
-        let base_host = base_uri.host_str().unwrap_or("");
-        if !is_loopback_host(base_host) && is_loopback_host(clean_host) {
+    if is_routable_private_lan_hostname(clean_host) {
+        let base_is_private_lan =
+            base_resolved_is_private_lan || is_routable_private_lan_hostname(base_host);
+        if !policy.resolver().allows_routable_private_lan()
+            || (!base_is_private_lan && !(allow_loopback_literal && base_is_loopback))
+        {
             return Err(MhsError::SsrfBlocked(format!(
-                "blocked cross-origin HLS subresource pivot to loopback host: {clean_host}"
+                "blocked cross-boundary HLS subresource pivot to private LAN host: {clean_host}"
             )));
         }
+    }
+
+    if !is_same_http_origin(base_uri, &validated) && !base_is_loopback && target_is_loopback {
+        return Err(MhsError::SsrfBlocked(format!(
+            "blocked cross-origin HLS subresource pivot to loopback host: {clean_host}"
+        )));
     }
     Ok(())
 }
@@ -865,6 +950,7 @@ fn select_highest_bandwidth_variant(
     policy: &NetworkPolicyManager,
     master_text: &str,
     master_base_uri: &Url,
+    base_resolved_is_private_lan: bool,
 ) -> MhsResult<(String, String)> {
     let lines: Vec<&str> = master_text
         .lines()
@@ -884,7 +970,12 @@ fn select_highest_bandwidth_variant(
             && !uri_raw.is_empty()
         {
             let resolved = master_base_uri.join(uri_raw)?;
-            is_safe_hls_subresource_uri(policy, master_base_uri, &resolved)?;
+            is_safe_hls_subresource_uri(
+                policy,
+                master_base_uri,
+                &resolved,
+                base_resolved_is_private_lan,
+            )?;
             let is_default = find_hls_attr(attrs, "DEFAULT")
                 .is_some_and(|v| v.trim().trim_matches('"').eq_ignore_ascii_case("YES"));
             let key = group_id.to_ascii_lowercase();
@@ -936,7 +1027,12 @@ fn select_highest_bandwidth_variant(
             idx = next_idx + 1;
             if !uri_line.starts_with('#') {
                 let resolved = master_base_uri.join(uri_line)?;
-                is_safe_hls_subresource_uri(policy, master_base_uri, &resolved)?;
+                is_safe_hls_subresource_uri(
+                    policy,
+                    master_base_uri,
+                    &resolved,
+                    base_resolved_is_private_lan,
+                )?;
                 if best_bw.is_none_or(|cur| bw >= cur) {
                     best_bw = Some(bw);
                     best_uri = resolved.to_string();
@@ -964,6 +1060,7 @@ fn parse_media_playlist(
     policy: &NetworkPolicyManager,
     manifest_text: &str,
     base_uri: &Url,
+    base_resolved_is_private_lan: bool,
 ) -> MhsResult<Vec<HlsSegmentSpec>> {
     let mut segments = Vec::new();
     let mut next_range_start: Option<u64> = None;
@@ -981,7 +1078,12 @@ fn parse_media_playlist(
                 && !uri_raw.is_empty()
             {
                 let resolved = base_uri.join(uri_raw)?;
-                is_safe_hls_subresource_uri(policy, base_uri, &resolved)?;
+                is_safe_hls_subresource_uri(
+                    policy,
+                    base_uri,
+                    &resolved,
+                    base_resolved_is_private_lan,
+                )?;
                 let (map_start, map_end) = if let Some(br_raw) =
                     find_hls_attr(attrs, "BYTERANGE").map(|v| v.trim_matches('"'))
                 {
@@ -1016,7 +1118,7 @@ fn parse_media_playlist(
         }
 
         let resolved = base_uri.join(line)?;
-        is_safe_hls_subresource_uri(policy, base_uri, &resolved)?;
+        is_safe_hls_subresource_uri(policy, base_uri, &resolved, base_resolved_is_private_lan)?;
         segments.push(HlsSegmentSpec {
             url: resolved.to_string(),
             range_start: next_range_start.take(),

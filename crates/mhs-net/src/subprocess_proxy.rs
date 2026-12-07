@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 use crate::client::NetworkPolicyManager;
-use crate::dns::{HickorySsrfResolver, LoopbackPolicy};
+use crate::dns::{HickorySsrfResolver, LoopbackPolicy, StrictSsrfReqwestResolver};
 use crate::nic_watcher::{IpFamily, NicBindingManager, ResolvedNicBinding, dial_tcp_bound};
 use crate::pac::{PacEvaluator, PacRoute, parse_pac_route, sanitize_host_token};
 use crate::relay::{LoopbackRelay, UpstreamConnection, UpstreamDialer};
@@ -52,9 +52,15 @@ enum UpstreamRoute {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialMode {
+    Standard,
+    StrictDirectOnly,
+}
+
 struct SubprocessDialer {
     deps: ProxyDeps,
-    direct_only: bool,
+    mode: DialMode,
 }
 
 impl UpstreamDialer for SubprocessDialer {
@@ -71,7 +77,7 @@ impl UpstreamDialer for SubprocessDialer {
             full_url,
             is_connect_tunnel,
             &self.deps,
-            self.direct_only,
+            self.mode,
         ))
     }
 }
@@ -129,7 +135,12 @@ impl SubprocessLoopbackProxy {
         direct_only: bool,
         rt: &tokio::runtime::Handle,
     ) -> MhsResult<Self> {
-        let dialer = Arc::new(SubprocessDialer { deps, direct_only });
+        let mode = if direct_only {
+            DialMode::StrictDirectOnly
+        } else {
+            DialMode::Standard
+        };
+        let dialer = Arc::new(SubprocessDialer { deps, mode });
         let relay = LoopbackRelay::start_with_handle(dialer, max_connections, rt)?;
         Ok(Self { relay })
     }
@@ -189,12 +200,14 @@ pub(crate) async fn build_direct_nic_reqwest_client(
         .timeout(PAC_FETCH_TIMEOUT)
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
         .no_hickory_dns()
-        .dns_resolver(deps.resolver.clone());
+        .dns_resolver(Arc::new(StrictSsrfReqwestResolver(
+            deps.resolver.as_ref().clone(),
+        )));
 
     if binding.is_some() {
         let dialer = Arc::new(SubprocessDialer {
             deps: deps.clone(),
-            direct_only: true,
+            mode: DialMode::StrictDirectOnly,
         });
         let relay = LoopbackRelay::start(dialer, 32).await?;
         let proxy = reqwest::Proxy::all(relay.proxy_url().as_str())
@@ -378,16 +391,22 @@ async fn connect_upstream_tcp(
     full_url: &str,
     is_connect_tunnel: bool,
     deps: &ProxyDeps,
-    direct_only: bool,
+    mode: DialMode,
 ) -> MhsResult<UpstreamConnection> {
+    let strict_direct = mode == DialMode::StrictDirectOnly;
     // 1. Fail-closed VPN kill-switch validation before any DNS or socket call.
     let binding = deps.nic_manager.resolve_active_binding()?;
 
     // 2. Enforce SSRF host/IP policy on target BEFORE resolving or forwarding through any upstream proxy.
-    deps.resolver.validate_target_host(target_host)?;
+    if strict_direct {
+        deps.resolver.validate_target_host_strict(target_host)?;
+    } else {
+        deps.resolver.validate_target_host(target_host)?;
+    }
 
     let route =
-        resolve_effective_route(full_url, target_host, deps, binding.as_ref(), direct_only).await?;
+        resolve_effective_route(full_url, target_host, deps, binding.as_ref(), strict_direct)
+            .await?;
     match route {
         UpstreamRoute::Socks5 {
             host,
@@ -465,10 +484,15 @@ async fn connect_upstream_tcp(
             }
         }
         UpstreamRoute::Direct => {
-            let addrs = deps
-                .resolver
-                .resolve_socket_addrs(target_host, target_port)
-                .await?;
+            let addrs = if strict_direct {
+                deps.resolver
+                    .resolve_socket_addrs_strict(target_host, target_port)
+                    .await?
+            } else {
+                deps.resolver
+                    .resolve_socket_addrs(target_host, target_port)
+                    .await?
+            };
             let allow_loopback =
                 deps.resolver.loopback_policy() == LoopbackPolicy::AllowLoopbackLiteral;
             let stream =

@@ -3473,7 +3473,7 @@
     return btoa(mehediParts.join(""));
   }
 
-  function shihabIsPrivateOrLocalIpv4Octets(a, b, c, d) {
+  function shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d) {
     if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d)) {
       return true;
     }
@@ -3482,18 +3482,31 @@
     }
     return (
       a === 0 ||
-      a === 10 ||
-      (a === 100 && b >= 64 && b <= 127) ||
       a === 127 ||
       (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
+      (a === 100 && b === 100 && c === 100 && d === 200) ||
       (a === 192 && b === 0 && (c === 0 || c === 2)) ||
       (a === 198 && (b === 18 || b === 19)) ||
       (a === 198 && b === 51 && c === 100) ||
       (a === 203 && b === 0 && c === 113) ||
       a >= 224
     );
+  }
+
+  function shihabIsRoutablePrivateLanIpv4Octets(a, b, c, d) {
+    if (shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d)) {
+      return false;
+    }
+    return (
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+
+  function shihabIsPrivateOrLocalIpv4Octets(a, b, c, d) {
+    return shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d) || shihabIsRoutablePrivateLanIpv4Octets(a, b, c, d);
   }
 
   function shihabParseIpv4Part(shihabPart) {
@@ -3578,26 +3591,31 @@
     return groups.length === 8 ? groups : null;
   }
 
-  function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl) {
-    if (!mehediRawUrl || typeof mehediRawUrl !== "string") return true;
+  function shihabParseNormalizedHttpHost(mehediRawUrl) {
+    if (!mehediRawUrl || typeof mehediRawUrl !== "string") return null;
     let shihabU = null;
     try {
       shihabU = new URL(mehediRawUrl);
     } catch (_) {
-      return true;
+      return null;
     }
     if (shihabU.protocol !== "http:" && shihabU.protocol !== "https:") {
-      return true;
+      return null;
     }
     let shihabHost = String(shihabU.hostname || "").toLowerCase().replace(/\.+$/, "");
     if (shihabHost.startsWith("[") && shihabHost.endsWith("]")) {
       shihabHost = shihabHost.slice(1, -1);
     }
+    if (!shihabHost) return null;
+    return shihabHost;
+  }
+
+  function shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl) {
+    const shihabHost = shihabParseNormalizedHttpHost(mehediRawUrl);
     if (!shihabHost) return true;
     if (
       shihabHost === "localhost" ||
       shihabHost.endsWith(".localhost") ||
-      shihabHost.endsWith(".local") ||
       shihabHost.endsWith(".internal") ||
       shihabHost === "metadata.google.internal" ||
       shihabHost === "metadata.goog"
@@ -3606,7 +3624,7 @@
     }
     const mehediIpv4Octets = shihabParseLooseIpv4Octets(shihabHost);
     if (mehediIpv4Octets) {
-      return shihabIsPrivateOrLocalIpv4Octets(
+      return shihabIsAlwaysBlockedSsrfIpv4Octets(
         mehediIpv4Octets[0],
         mehediIpv4Octets[1],
         mehediIpv4Octets[2],
@@ -3620,19 +3638,65 @@
       const [g0, g1, g2, g3, g4, g5, g6, g7] = shihabGroups;
       const isAllZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
       if (isAllZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
-      if ((g0 & 0xfe00) === 0xfc00) return true;
       if ((g0 & 0xffc0) === 0xfe80) return true;
       if ((g0 & 0xffc0) === 0xfec0) return true;
       if ((g0 & 0xff00) === 0xff00) return true;
+      if (g0 === 0xfd00 && g1 === 0x0ec2) return true;
       if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
       if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
       if (g0 === 0x2001 && g1 === 0x0000) return true;
-      if (g0 === 0x2002 && shihabIsPrivateOrLocalIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff)) {
-        return true;
+      if (g0 === 0x2002) {
+        return shihabIsAlwaysBlockedSsrfIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff);
       }
-      if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true;
-      if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
-      if (isAllZeroPrefix6) return true;
+      const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+      const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+      if (isIpv4Mapped || isIpv4Translated || isAllZeroPrefix6) {
+        return shihabIsAlwaysBlockedSsrfIpv4Octets((g6 >>> 8) & 0xff, g6 & 0xff, (g7 >>> 8) & 0xff, g7 & 0xff);
+      }
+    }
+    return false;
+  }
+
+  function shihabIsRoutablePrivateLanUrl(mehediRawUrl) {
+    if (shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl)) return false;
+    const shihabHost = shihabParseNormalizedHttpHost(mehediRawUrl);
+    if (!shihabHost) return false;
+    if (shihabHost.endsWith(".local")) {
+      return true;
+    }
+    const mehediIpv4Octets = shihabParseLooseIpv4Octets(shihabHost);
+    if (mehediIpv4Octets) {
+      return shihabIsRoutablePrivateLanIpv4Octets(
+        mehediIpv4Octets[0],
+        mehediIpv4Octets[1],
+        mehediIpv4Octets[2],
+        mehediIpv4Octets[3]
+      );
+    }
+    if (shihabHost.includes(":")) {
+      const shihabGroups = shihabParseIpv6Groups(shihabHost);
+      if (!shihabGroups) return false;
+      const [g0, g1, g2, g3, g4, g5, g6, g7] = shihabGroups;
+      if ((g0 & 0xfe00) === 0xfc00) return true;
+      if (g0 === 0x2002) {
+        return shihabIsRoutablePrivateLanIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff);
+      }
+      const isAllZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+      const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+      const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+      if (isIpv4Mapped || isIpv4Translated || isAllZeroPrefix6) {
+        return shihabIsRoutablePrivateLanIpv4Octets((g6 >>> 8) & 0xff, g6 & 0xff, (g7 >>> 8) & 0xff, g7 & 0xff);
+      }
+    }
+    return false;
+  }
+
+  function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl, shihabAllowRoutablePrivateLan = false) {
+    if (shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl)) {
+      return true;
+    }
+    if (!shihabAllowRoutablePrivateLan && shihabIsRoutablePrivateLanUrl(mehediRawUrl)) {
+      return true;
     }
     return false;
   }
@@ -3640,12 +3704,14 @@
   async function shihabSafePageRelayFetch(mehediStartUrl, shihabOptions, mehediMaxRedirects = 5) {
     const shihabLimit = Math.max(0, Math.min(10, Number.isFinite(Number(mehediMaxRedirects)) ? Number(mehediMaxRedirects) : 5));
     let shihabCurrentUrl = String(mehediStartUrl || "").trim();
+    const shihabAllowRoutablePrivateLan = Boolean(shihabOptions && shihabOptions.allowRoutablePrivateLan);
     const shihabBaseOpts = Object.assign({}, shihabOptions || {});
+    delete shihabBaseOpts.allowRoutablePrivateLan;
     let shihabCreds = shihabBaseOpts.credentials || "omit";
     let shihabHeaders = shihabBaseOpts.headers ? Object.assign({}, shihabBaseOpts.headers) : undefined;
 
     for (let shihabHop = 0; shihabHop <= shihabLimit; shihabHop++) {
-      if (shihabIsDisallowedPrivateOrLocalUrl(shihabCurrentUrl)) {
+      if (shihabIsDisallowedPrivateOrLocalUrl(shihabCurrentUrl, shihabAllowRoutablePrivateLan)) {
         throw new Error("Blocked disallowed private/local relay target");
       }
       const shihabHopOpts = Object.assign({}, shihabBaseOpts, {
@@ -3685,7 +3751,7 @@
         throw new Error("Blocked malformed relay redirect URL");
       }
       const shihabNextUrl = shihabNextParsed.toString();
-      if (shihabIsDisallowedPrivateOrLocalUrl(shihabNextUrl)) {
+      if (shihabIsDisallowedPrivateOrLocalUrl(shihabNextUrl, shihabAllowRoutablePrivateLan)) {
         throw new Error("Blocked relay redirect to disallowed private/local address");
       }
       const shihabCrossOrigin = shihabPrevParsed.origin !== shihabNextParsed.origin;
@@ -3711,7 +3777,8 @@
   async function mehediExecuteTabRelayJobInPageContext(shihabJob) {
     const mehediJobId = String((shihabJob && shihabJob.jobId) || "").trim();
     const shihabTargetUrl = String((shihabJob && shihabJob.url) || "").trim();
-    if (!mehediJobId || !/^https?:\/\//i.test(shihabTargetUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabTargetUrl)) {
+    const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(window.location.href);
+    if (!mehediJobId || !/^https?:\/\//i.test(shihabTargetUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabTargetUrl, shihabAllowRoutablePrivateLan)) {
       throw new Error("Blocked invalid relay job target");
     }
     const mehediOmitCookies = Boolean(shihabJob.omitCookies);
@@ -3742,7 +3809,8 @@
       const mehediResp = await shihabSafePageRelayFetch(mehediSliceUrl, {
         method: "GET",
         headers: shihabHeaders,
-        credentials: mehediOmitCookies ? "omit" : "include"
+        credentials: mehediOmitCookies ? "omit" : "include",
+        allowRoutablePrivateLan: shihabAllowRoutablePrivateLan
       }, 5);
 
       if (!mehediResp.ok && mehediResp.status !== 206) {

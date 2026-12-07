@@ -14,9 +14,12 @@ use mhs_core::format::wildcard_matches;
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
 use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
 use mhs_core::rate_limit::GcraLimiter;
-use mhs_core::ssrf::validate_external_uri;
+use mhs_core::ssrf::{
+    is_always_blocked_ssrf_ip, is_routable_private_lan_ip, validate_external_uri,
+};
 use mhs_net::{
-    IpFamily, NetworkPolicyManager, ResolvedNicBinding, dial_tcp_bound, lookup_geoip_code,
+    IpFamily, LoopbackPolicy, NetworkPolicyManager, ResolvedNicBinding, dial_tcp_bound,
+    lookup_geoip_code,
 };
 use mhs_win32::{
     check_disk_preflight, disable_handle_inheritance, has_reparse_point_in_path,
@@ -1301,13 +1304,27 @@ impl FtpControlSession {
         }
 
         let ip_addr = IpAddr::V4(pasv_ip);
-        if !self.peer_ip.is_loopback() && ip_addr.is_loopback() {
+        let allow_loopback_pasv = self.policy.resolver().loopback_policy()
+            == LoopbackPolicy::AllowLoopbackLiteral
+            && self.peer_ip.is_loopback()
+            && ip_addr.is_loopback();
+        if is_always_blocked_ssrf_ip(ip_addr) && !allow_loopback_pasv {
             return Err(MhsError::SsrfBlocked(format!(
-                "blocked FTP PASV loopback bounce {pasv_ip} from remote control peer {}",
+                "blocked FTP PASV bounce to always-blocked IP {pasv_ip} from control peer {}",
                 self.peer_ip
             )));
         }
-        // Validate PASV IP through HickorySsrfResolver (SSRF policy + LoopbackPolicy + VPN NIC family check)
+        if !is_routable_private_lan_ip(self.peer_ip)
+            && !self.peer_ip.is_loopback()
+            && is_routable_private_lan_ip(ip_addr)
+        {
+            return Err(MhsError::SsrfBlocked(format!(
+                "blocked FTP PASV private-LAN bounce {pasv_ip} from public control peer {}",
+                self.peer_ip
+            )));
+        }
+        // Validate PASV IP through HickorySsrfResolver (SSRF policy + PrivateNetworkPolicy +
+        // LoopbackPolicy + VPN NIC family check).
         self.policy
             .resolver()
             .resolve_ips_for_host(&pasv_ip.to_string())

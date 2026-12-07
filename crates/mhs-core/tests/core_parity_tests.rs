@@ -25,8 +25,10 @@ use mhs_core::rate_limit::GcraLimiter;
 use mhs_core::secret::{PlainSecret, SealedSecret, SecretString};
 use mhs_core::serde_compat::{deserialize_null_default, strip_utf8_bom};
 use mhs_core::ssrf::{
-    is_disallowed_hostname, is_disallowed_internal_ip, is_official_github_https_url,
-    is_official_mhs_release_https_url, validate_external_uri,
+    is_always_blocked_ssrf_hostname, is_always_blocked_ssrf_ip,
+    is_browser_service_worker_virtual_url, is_disallowed_hostname, is_disallowed_internal_ip,
+    is_official_github_https_url, is_official_mhs_release_https_url,
+    is_routable_private_lan_hostname, is_routable_private_lan_ip, validate_external_uri,
 };
 use serde::Deserialize;
 
@@ -1411,4 +1413,193 @@ fn resolve_part_file_strictly_under_dir_enforces_containment_and_fallback() {
     let reserved_err =
         resolve_part_file_strictly_under_dir(&save_dir, "CON.shihabpart", "clip.mp4").unwrap_err();
     assert!(matches!(reserved_err, MhsError::ReservedDeviceName(_)));
+}
+
+#[test]
+fn ssrf_routable_private_lan_vs_always_blocked_and_sw_virtual_urls() {
+    // Routable private LAN / ISP / BDIX / CGNAT / ULA IPs
+    for lan_ip_str in [
+        "10.16.100.244",
+        "172.16.172.166",
+        "192.168.1.50",
+        "100.64.1.2",
+        "fd12:3456::1",
+        "::ffff:172.16.172.166",
+        "::ffff:0:10.16.100.244",
+        "::192.168.1.50",
+    ] {
+        let ip: IpAddr = lan_ip_str.parse().unwrap();
+        assert!(
+            is_routable_private_lan_ip(ip),
+            "expected routable private LAN IP: {lan_ip_str}"
+        );
+        assert!(
+            !is_always_blocked_ssrf_ip(ip),
+            "expected NOT always-blocked SSRF IP: {lan_ip_str}"
+        );
+        assert!(
+            is_disallowed_internal_ip(ip),
+            "expected disallowed internal IP: {lan_ip_str}"
+        );
+    }
+
+    // Always-blocked SSRF targets (loopback, unspecified, IMDS, link-local, multicast, etc.)
+    for always_blocked_str in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.100.100.200",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::",
+        "::1",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+        "fd00:ec2::254",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:100.100.100.200",
+        "::ffff:0:169.254.169.254",
+        "::127.0.0.1",
+    ] {
+        let ip: IpAddr = always_blocked_str.parse().unwrap();
+        assert!(
+            is_always_blocked_ssrf_ip(ip),
+            "expected always-blocked SSRF IP: {always_blocked_str}"
+        );
+        assert!(
+            !is_routable_private_lan_ip(ip),
+            "expected NOT routable private LAN IP: {always_blocked_str}"
+        );
+    }
+
+    // Public IPs are neither routable private LAN nor always-blocked
+    for public_str in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+    ] {
+        let ip: IpAddr = public_str.parse().unwrap();
+        assert!(!is_routable_private_lan_ip(ip), "public IP {public_str}");
+        assert!(!is_always_blocked_ssrf_ip(ip), "public IP {public_str}");
+    }
+
+    // Hostname classification
+    for always_blocked_host in [
+        "",
+        "   ",
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "db.internal",
+        "metadata.google.internal",
+        "metadata.goog",
+        "METADATA.GOOG.",
+        "127.0.0.1",
+        "169.254.169.254",
+        "100.100.100.200",
+        "[::1]",
+        "[fd00:ec2::254]",
+        "fe80::1%eth0",
+    ] {
+        assert!(
+            is_always_blocked_ssrf_hostname(always_blocked_host),
+            "expected always-blocked hostname: {always_blocked_host:?}"
+        );
+        assert!(
+            !is_routable_private_lan_hostname(always_blocked_host),
+            "expected NOT routable private LAN hostname: {always_blocked_host:?}"
+        );
+        assert!(
+            is_disallowed_hostname(always_blocked_host),
+            "expected disallowed hostname: {always_blocked_host:?}"
+        );
+    }
+
+    for lan_host in [
+        "172.16.172.166",
+        "10.16.100.244",
+        "192.168.1.50",
+        "nas.local",
+        "[fd12:3456::1]",
+    ] {
+        assert!(
+            !is_always_blocked_ssrf_hostname(lan_host),
+            "expected NOT always-blocked hostname: {lan_host:?}"
+        );
+        assert!(
+            is_routable_private_lan_hostname(lan_host),
+            "expected routable private LAN hostname: {lan_host:?}"
+        );
+        assert!(
+            is_disallowed_hostname(lan_host),
+            "expected disallowed hostname: {lan_host:?}"
+        );
+    }
+
+    for public_host in ["dflix.live", "cdn.example.com", "8.8.8.8"] {
+        assert!(!is_always_blocked_ssrf_hostname(public_host));
+        assert!(!is_routable_private_lan_hostname(public_host));
+        assert!(!is_disallowed_hostname(public_host));
+    }
+
+    // Browser Service Worker virtual streaming URLs
+    assert!(is_browser_service_worker_virtual_url(
+        "https://wetransfer.com/download/local-bartender?id=eyJhcGlCYXNIIjoiL2FwaS92NCIsInRyYW5zZmVySWQiOiJhYmMifQ=="
+    ));
+    assert!(is_browser_service_worker_virtual_url(
+        "https://www.wetransfer.com/download/local-bartender/chunk/file.zip"
+    ));
+    assert!(is_browser_service_worker_virtual_url(
+        "https://local-bartender-eu.wetransfer.net/download/local-bartender?id=123"
+    ));
+    assert!(is_browser_service_worker_virtual_url(
+        "https://example.com/streamsaver/12345/archive.zip"
+    ));
+    assert!(is_browser_service_worker_virtual_url(
+        "https://jimmywarting.github.io/StreamSaver.js/mitm.html?version=2.0.0"
+    ));
+    assert!(is_browser_service_worker_virtual_url(
+        "https://drive.proton.me/sw/download/abc123"
+    ));
+
+    // Direct presigned WeTransfer CDN & ordinary URLs MUST NOT be flagged as SW virtual
+    assert!(!is_browser_service_worker_virtual_url(
+        "https://download.wetransfer.com/eugv/abcdef123456/file.zip?token=xyz"
+    ));
+    assert!(!is_browser_service_worker_virtual_url(
+        "https://dflix.live/api/stream/133964"
+    ));
+    assert!(!is_browser_service_worker_virtual_url(
+        "https://wetransfer.com/downloads/abc123/def456"
+    ));
+    assert!(!is_browser_service_worker_virtual_url(
+        "ftp://wetransfer.com/download/local-bartender"
+    ));
+}
+
+#[test]
+fn app_config_allow_private_network_downloads_defaults_and_roundtrip() {
+    let default_cfg = AppConfig::default();
+    assert!(default_cfg.allow_private_network_downloads);
+    let dbg = format!("{default_cfg:?}");
+    assert!(dbg.contains("allow_private_network_downloads: true"));
+
+    let empty_cfg: AppConfig = serde_json::from_str("{}").unwrap();
+    assert!(empty_cfg.allow_private_network_downloads);
+
+    let null_cfg: AppConfig =
+        serde_json::from_str(r#"{"ShihabAllowPrivateNetworkDownloads": null}"#).unwrap();
+    assert!(null_cfg.allow_private_network_downloads);
+
+    let false_cfg: AppConfig =
+        serde_json::from_str(r#"{"ShihabAllowPrivateNetworkDownloads": false}"#).unwrap();
+    assert!(!false_cfg.allow_private_network_downloads);
+
+    let serialized = serde_json::to_string(&false_cfg).unwrap();
+    assert!(serialized.contains(r#""ShihabAllowPrivateNetworkDownloads":false"#));
+    let roundtripped: AppConfig = serde_json::from_str(&serialized).unwrap();
+    assert!(!roundtripped.allow_private_network_downloads);
 }

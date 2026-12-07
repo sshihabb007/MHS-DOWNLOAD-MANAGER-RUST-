@@ -18,6 +18,18 @@ const SHIHAB_MAX_EXPANDED_HLS_PER_TAB = 60;
 const SHIHAB_MAX_OBSERVED_URLS_PER_TAB = 250;
 const SHIHAB_PROBE_MAX_CONCURRENCY = 2;
 const SHIHAB_PROBE_MAX_QUEUED_PER_TAB = 12;
+const SHIHAB_EXTENSION_BOOT_MS = Date.now();
+const SHIHAB_OBSERVED_NETWORK_RESPONSE_MAX = 500;
+const SHIHAB_OBSERVED_NETWORK_RESPONSE_TTL_MS = 120000;
+const shihabObservedNetworkResponseUrls = new Map();
+let shihabWebRequestHeadersListenerActive = false;
+const SHIHAB_DIRECT_DOWNLOAD_FILE_EXTS = new Set([
+  "zip", "rar", "7z", "tar", "gz", "gzip", "bz2", "xz", "z", "cab", "arj", "lzh", "ace",
+  "iso", "img", "bin", "exe", "msi", "msu", "apk", "dmg", "deb", "rpm",
+  "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "3gp", "mpg", "mpeg", "ogv", "qt", "rm", "rmvb", "asf",
+  "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aif",
+  "pdf", "torrent"
+]);
 
 const SHIHAB_KNOWN_VIDEO_CDN_SUFFIXES = [
   "googlevideo.com",
@@ -239,7 +251,7 @@ const shihabRuntimeState = {
   shihabLastNotifiedTabUpdateVer: ""
 };
 
-function shihabIsPrivateOrLocalIpv4Octets(a, b, c, d) {
+function shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d) {
   if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d)) {
     return true;
   }
@@ -248,18 +260,31 @@ function shihabIsPrivateOrLocalIpv4Octets(a, b, c, d) {
   }
   return (
     a === 0 ||
-    a === 10 ||
-    (a === 100 && b >= 64 && b <= 127) ||
     a === 127 ||
     (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
+    (a === 100 && b === 100 && c === 100 && d === 200) ||
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
     (a === 198 && (b === 18 || b === 19)) ||
     (a === 198 && b === 51 && c === 100) ||
     (a === 203 && b === 0 && c === 113) ||
     a >= 224
   );
+}
+
+function shihabIsRoutablePrivateLanIpv4Octets(a, b, c, d) {
+  if (shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d)) {
+    return false;
+  }
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function shihabIsPrivateOrLocalIpv4Octets(a, b, c, d) {
+  return shihabIsAlwaysBlockedSsrfIpv4Octets(a, b, c, d) || shihabIsRoutablePrivateLanIpv4Octets(a, b, c, d);
 }
 
 function shihabParseIpv4Part(shihabPart) {
@@ -344,27 +369,32 @@ function shihabParseIpv6Groups(shihabRawV6) {
   return groups.length === 8 ? groups : null;
 }
 
-function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl) {
-  if (!mehediRawUrl || typeof mehediRawUrl !== "string") return true;
+function shihabParseNormalizedHttpHost(mehediRawUrl) {
+  if (!mehediRawUrl || typeof mehediRawUrl !== "string") return null;
   let shihabU = null;
   try {
     shihabU = new URL(mehediRawUrl);
   } catch (_) {
-    return true;
+    return null;
   }
   if (shihabU.protocol !== "http:" && shihabU.protocol !== "https:") {
-    return true;
+    return null;
   }
   let shihabHost = String(shihabU.hostname || "").toLowerCase().replace(/\.+$/, "");
   if (shihabHost.startsWith("[") && shihabHost.endsWith("]")) {
     shihabHost = shihabHost.slice(1, -1);
   }
+  if (!shihabHost) return null;
+  return shihabHost;
+}
+
+function shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl) {
+  const shihabHost = shihabParseNormalizedHttpHost(mehediRawUrl);
   if (!shihabHost) return true;
 
   if (
     shihabHost === "localhost" ||
     shihabHost.endsWith(".localhost") ||
-    shihabHost.endsWith(".local") ||
     shihabHost.endsWith(".internal") ||
     shihabHost === "metadata.google.internal" ||
     shihabHost === "metadata.goog"
@@ -375,7 +405,7 @@ function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl) {
   // IPv4 literal (including dotted quad and loose decimal/octal/hex forms)
   const mehediIpv4Octets = shihabParseLooseIpv4Octets(shihabHost);
   if (mehediIpv4Octets) {
-    return shihabIsPrivateOrLocalIpv4Octets(
+    return shihabIsAlwaysBlockedSsrfIpv4Octets(
       mehediIpv4Octets[0],
       mehediIpv4Octets[1],
       mehediIpv4Octets[2],
@@ -385,31 +415,224 @@ function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl) {
 
   // IPv6 literal
   if (shihabHost.includes(":")) {
-    if (shihabHost.includes("%")) return true; // Scoped IPv6 link-local is always internal
+    if (shihabHost.includes("%")) return true; // Scoped IPv6 link-local is always blocked
     const shihabGroups = shihabParseIpv6Groups(shihabHost);
     if (!shihabGroups) return true; // Fail closed on malformed IPv6
     const [g0, g1, g2, g3, g4, g5, g6, g7] = shihabGroups;
     const isAllZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
     if (isAllZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: and ::1
-    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
     if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
     if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 Site-Local
     if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
+    if (g0 === 0xfd00 && g1 === 0x0ec2) return true; // AWS IPv6 IMDS fd00:ec2::/32
     if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true; // NAT64 64:ff9b::/96
     if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true; // Local NAT64 64:ff9b:1::/48
     if (g0 === 0x2001 && g1 === 0x0000) return true; // Teredo 2001::/32
     if (g0 === 0x2002) {
       // 6to4 2002::/16 embedding IPv4
-      if (shihabIsPrivateOrLocalIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff)) {
-        return true;
-      }
+      return shihabIsAlwaysBlockedSsrfIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff);
     }
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true; // IPv4-mapped ::ffff:0:0/96
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true; // IPv4-translated ::ffff:0:0:0/96
-    if (isAllZeroPrefix6) return true; // IPv4-compatible ::/96
+    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    if (isIpv4Mapped || isIpv4Translated || isAllZeroPrefix6) {
+      return shihabIsAlwaysBlockedSsrfIpv4Octets((g6 >>> 8) & 0xff, g6 & 0xff, (g7 >>> 8) & 0xff, g7 & 0xff);
+    }
   }
 
   return false;
+}
+
+function shihabIsRoutablePrivateLanUrl(mehediRawUrl) {
+  if (shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl)) return false;
+  const shihabHost = shihabParseNormalizedHttpHost(mehediRawUrl);
+  if (!shihabHost) return false;
+
+  if (shihabHost.endsWith(".local")) {
+    return true;
+  }
+
+  const mehediIpv4Octets = shihabParseLooseIpv4Octets(shihabHost);
+  if (mehediIpv4Octets) {
+    return shihabIsRoutablePrivateLanIpv4Octets(
+      mehediIpv4Octets[0],
+      mehediIpv4Octets[1],
+      mehediIpv4Octets[2],
+      mehediIpv4Octets[3]
+    );
+  }
+
+  if (shihabHost.includes(":")) {
+    const shihabGroups = shihabParseIpv6Groups(shihabHost);
+    if (!shihabGroups) return false;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = shihabGroups;
+    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local (fd00:ec2::/32 already blocked above)
+    if (g0 === 0x2002) {
+      return shihabIsRoutablePrivateLanIpv4Octets((g1 >>> 8) & 0xff, g1 & 0xff, (g2 >>> 8) & 0xff, g2 & 0xff);
+    }
+    const isAllZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    const isIpv4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    if (isIpv4Mapped || isIpv4Translated || isAllZeroPrefix6) {
+      return shihabIsRoutablePrivateLanIpv4Octets((g6 >>> 8) & 0xff, g6 & 0xff, (g7 >>> 8) & 0xff, g7 & 0xff);
+    }
+  }
+
+  return false;
+}
+
+function shihabIsDisallowedPrivateOrLocalUrl(mehediRawUrl, shihabAllowRoutablePrivateLan = false) {
+  if (shihabIsAlwaysBlockedSsrfUrl(mehediRawUrl)) {
+    return true;
+  }
+  if (!shihabAllowRoutablePrivateLan && shihabIsRoutablePrivateLanUrl(mehediRawUrl)) {
+    return true;
+  }
+  return false;
+}
+
+function shihabIsServiceWorkerVirtualDownloadUrl(mehediRawUrl) {
+  if (!mehediRawUrl || typeof mehediRawUrl !== "string") return false;
+  let shihabU = null;
+  try {
+    shihabU = new URL(mehediRawUrl.trim());
+  } catch (_) {
+    return false;
+  }
+  if (shihabU.protocol !== "http:" && shihabU.protocol !== "https:") {
+    return false;
+  }
+  const shihabHost = String(shihabU.hostname || "").toLowerCase().replace(/\.+$/, "");
+  const shihabPath = String(shihabU.pathname || "");
+
+  // WeTransfer browser-local Service Worker streaming endpoint (never blocks direct presigned WeTransfer CDN URLs!)
+  if (
+    ((/(^|\.)wetransfer\.com$/i.test(shihabHost) || /^local-bartender[^/]*\.wetransfer\.net$/i.test(shihabHost)) &&
+      /^\/download\/local-bartender(?:\/|$)/i.test(shihabPath))
+  ) {
+    return true;
+  }
+
+  // StreamSaver.js virtual SW streaming endpoints
+  if (/\/streamsaver\//i.test(shihabPath)) {
+    return true;
+  }
+  if (/\/mitm\.html$/i.test(shihabPath)) {
+    for (const [shihabK, shihabV] of shihabU.searchParams.entries()) {
+      const kLow = String(shihabK || "").toLowerCase();
+      const vLow = String(shihabV || "").toLowerCase();
+      if (
+        kLow === "stream" ||
+        kLow === "streamsaver" ||
+        kLow === "version" ||
+        kLow === "filename" ||
+        kLow === "download" ||
+        kLow === "id" ||
+        kLow.includes("stream") ||
+        vLow.includes("stream")
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Proton Drive SW streaming endpoints
+  if ((shihabHost === "drive.proton.me" || shihabHost === "drive.protonmail.com") && /^\/sw\//i.test(shihabPath)) {
+    return true;
+  }
+
+  return false;
+}
+
+function shihabNormalizeObservedNetworkUrl(mehediRawUrl) {
+  if (!mehediRawUrl || typeof mehediRawUrl !== "string") return "";
+  const shihabTrimmed = mehediRawUrl.trim();
+  if (!/^https?:\/\//i.test(shihabTrimmed)) return "";
+  const shihabHashIdx = shihabTrimmed.indexOf("#");
+  return shihabHashIdx >= 0 ? shihabTrimmed.slice(0, shihabHashIdx) : shihabTrimmed;
+}
+
+function shihabRecordObservedNetworkResponseUrl(mehediRawUrl) {
+  const shihabKey = shihabNormalizeObservedNetworkUrl(mehediRawUrl);
+  if (!shihabKey) return;
+  const shihabNow = Date.now();
+  if (shihabObservedNetworkResponseUrls.has(shihabKey)) {
+    shihabObservedNetworkResponseUrls.delete(shihabKey);
+  }
+  shihabObservedNetworkResponseUrls.set(shihabKey, shihabNow);
+  if (shihabObservedNetworkResponseUrls.size > SHIHAB_OBSERVED_NETWORK_RESPONSE_MAX) {
+    for (const [mehediOldUrl, shihabSeenAt] of shihabObservedNetworkResponseUrls.entries()) {
+      if ((shihabNow - shihabSeenAt) > SHIHAB_OBSERVED_NETWORK_RESPONSE_TTL_MS) {
+        shihabObservedNetworkResponseUrls.delete(mehediOldUrl);
+      }
+    }
+    while (shihabObservedNetworkResponseUrls.size > SHIHAB_OBSERVED_NETWORK_RESPONSE_MAX) {
+      shihabObservedNetworkResponseUrls.delete(shihabObservedNetworkResponseUrls.keys().next().value);
+    }
+  }
+}
+
+function shihabWasNetworkResponseUrlObserved(mehediRawUrl) {
+  const shihabKey = shihabNormalizeObservedNetworkUrl(mehediRawUrl);
+  if (!shihabKey) return false;
+  const shihabSeenAt = shihabObservedNetworkResponseUrls.get(shihabKey);
+  if (typeof shihabSeenAt !== "number") return false;
+  if ((Date.now() - shihabSeenAt) > SHIHAB_OBSERVED_NETWORK_RESPONSE_TTL_MS) {
+    shihabObservedNetworkResponseUrls.delete(shihabKey);
+    return false;
+  }
+  return true;
+}
+
+function shihabIsLikelyUnobservedSwVirtualDownload(mehediDownloadItem, shihabFinalUrl) {
+  if (!shihabFinalUrl || typeof shihabFinalUrl !== "string" || !/^https?:\/\//i.test(shihabFinalUrl)) {
+    return false;
+  }
+  if (!shihabWebRequestHeadersListenerActive) {
+    return false;
+  }
+  if ((Date.now() - SHIHAB_EXTENSION_BOOT_MS) <= 5000) {
+    return false;
+  }
+  if (
+    shihabWasNetworkResponseUrlObserved(shihabFinalUrl) ||
+    (mehediDownloadItem && mehediDownloadItem.url && shihabWasNetworkResponseUrlObserved(mehediDownloadItem.url))
+  ) {
+    return false;
+  }
+
+  let shihabParsedFinal = null;
+  try {
+    shihabParsedFinal = new URL(shihabFinalUrl);
+  } catch (_) {
+    return false;
+  }
+
+  let shihabSameOriginReferrer = false;
+  if (mehediDownloadItem && typeof mehediDownloadItem.referrer === "string" && mehediDownloadItem.referrer) {
+    try {
+      shihabSameOriginReferrer = new URL(mehediDownloadItem.referrer).origin === shihabParsedFinal.origin;
+    } catch (_) {}
+  }
+  const shihabHasByExtensionId = Boolean(mehediDownloadItem && mehediDownloadItem.byExtensionId);
+  if (!shihabSameOriginReferrer && !shihabHasByExtensionId) {
+    return false;
+  }
+
+  const shihabPathExtMatch = String(shihabParsedFinal.pathname || "").match(/\.([a-z0-9]{2,6})$/i);
+  const shihabPathExt = shihabPathExtMatch ? shihabPathExtMatch[1].toLowerCase() : "";
+  const shihabLeafName = mehediDownloadItem && mehediDownloadItem.filename
+    ? String(mehediDownloadItem.filename).split(/[\\/]/).pop()
+    : "";
+  const shihabFileExt = shihabExtractExtensionFromUrlOrName("", shihabLeafName);
+  if (
+    shihabPathExt &&
+    SHIHAB_DIRECT_DOWNLOAD_FILE_EXTS.has(shihabPathExt) &&
+    (!shihabFileExt || shihabPathExt === shihabFileExt)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 function shihabIsYouTubePageUrl(mehediRawUrl) {
@@ -509,7 +732,6 @@ async function shihabResolveAuthoritativeTabUrl(shihabTabId) {
 function shihabCanIncludeCredentialsForBgFetch(mehediTargetUrl, shihabTabId, shihabOmitFlag, shihabAuthoritativeTabUrl) {
   if (shihabOmitFlag) return false;
   if (!mehediTargetUrl || typeof shihabTabId !== "number" || shihabTabId < 0) return false;
-  if (shihabIsDisallowedPrivateOrLocalUrl(mehediTargetUrl)) return false;
 
   // Bind credential eligibility strictly to the authoritative tab URL — never trust postMessage referers.
   const shihabTabUrl =
@@ -519,6 +741,9 @@ function shihabCanIncludeCredentialsForBgFetch(mehediTargetUrl, shihabTabId, shi
     shihabRuntimeState.shihabLastMainUrlByTab.get(shihabTabId) ||
     "";
   if (!shihabTabUrl) return false;
+
+  const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabTabUrl);
+  if (shihabIsDisallowedPrivateOrLocalUrl(mehediTargetUrl, shihabAllowRoutablePrivateLan)) return false;
 
   try {
     const shihabTargetParsed = new URL(mehediTargetUrl);
@@ -544,14 +769,16 @@ function shihabCanIncludeCredentialsForBgFetch(mehediTargetUrl, shihabTabId, shi
 async function shihabSafeBgFetch(mehediStartUrl, shihabOptions, mehediMaxRedirects = 5) {
   const shihabLimit = Math.max(0, Math.min(10, Number.isFinite(Number(mehediMaxRedirects)) ? Number(mehediMaxRedirects) : 5));
   let shihabCurrentUrl = String(mehediStartUrl || "").trim();
+  const shihabAllowRoutablePrivateLan = Boolean(shihabOptions && shihabOptions.allowRoutablePrivateLan);
   const shihabBaseOpts = Object.assign({}, shihabOptions || {});
+  delete shihabBaseOpts.allowRoutablePrivateLan;
   let shihabMethod = String(shihabBaseOpts.method || "GET").toUpperCase();
   let shihabCreds = shihabBaseOpts.credentials || "omit";
   let shihabHeaders = shihabBaseOpts.headers ? Object.assign({}, shihabBaseOpts.headers) : undefined;
   let shihabBody = shihabBaseOpts.body;
 
   for (let shihabHop = 0; shihabHop <= shihabLimit; shihabHop++) {
-    if (shihabIsDisallowedPrivateOrLocalUrl(shihabCurrentUrl)) {
+    if (shihabIsDisallowedPrivateOrLocalUrl(shihabCurrentUrl, shihabAllowRoutablePrivateLan)) {
       throw new Error("Blocked disallowed private/local fetch target");
     }
     const shihabHopOpts = Object.assign({}, shihabBaseOpts, {
@@ -599,7 +826,7 @@ async function shihabSafeBgFetch(mehediStartUrl, shihabOptions, mehediMaxRedirec
       throw new Error("Blocked malformed redirect URL");
     }
     const shihabNextUrl = shihabNextParsed.toString();
-    if (shihabIsDisallowedPrivateOrLocalUrl(shihabNextUrl)) {
+    if (shihabIsDisallowedPrivateOrLocalUrl(shihabNextUrl, shihabAllowRoutablePrivateLan)) {
       throw new Error("Blocked redirect to disallowed private/local address");
     }
     const shihabCrossOrigin = shihabPrevParsed.origin !== shihabNextParsed.origin;
@@ -1573,7 +1800,14 @@ function shihabDrainBinaryProbeQueue() {
 function shihabEnqueueBinaryHeaderProbe(shihabStreamRecord, mehediTabId) {
   if (!shihabStreamRecord || !shihabStreamRecord.shihabStreamUrl) return;
   const shihabUrl = shihabStreamRecord.shihabStreamUrl;
-  if (shihabStreamRecord.shihabExt === "m3u8" || shihabIsDisallowedPrivateOrLocalUrl(shihabUrl)) return;
+  if (shihabStreamRecord.shihabExt === "m3u8" || shihabIsAlwaysBlockedSsrfUrl(shihabUrl)) return;
+  const shihabKnownTabUrl =
+    typeof mehediTabId === "number" && mehediTabId >= 0
+      ? (shihabRuntimeState.shihabLastMainUrlByTab.get(mehediTabId) || "")
+      : "";
+  if (shihabKnownTabUrl && shihabIsDisallowedPrivateOrLocalUrl(shihabUrl, shihabIsRoutablePrivateLanUrl(shihabKnownTabUrl))) {
+    return;
+  }
   if (shihabRuntimeState.mehediContainerProbeCache.has(shihabUrl)) {
     const mehediCached = shihabRuntimeState.mehediContainerProbeCache.get(shihabUrl);
     if (mehediCached && !mehediCached.shihabProbeStatus) {
@@ -1598,7 +1832,11 @@ function shihabEnqueueBinaryHeaderProbe(shihabStreamRecord, mehediTabId) {
 // Probe first 32 KB of a media stream to resolve exact Content-Range total size, resolution, and audio/video tracks
 async function mehediProbeStreamBinaryHeaderOnce(shihabStreamRecord, mehediTabId) {
   const shihabUrl = shihabStreamRecord.shihabStreamUrl;
-  if (!shihabUrl || shihabStreamRecord.shihabExt === "m3u8" || shihabIsDisallowedPrivateOrLocalUrl(shihabUrl)) return;
+  if (!shihabUrl || shihabStreamRecord.shihabExt === "m3u8" || shihabIsAlwaysBlockedSsrfUrl(shihabUrl)) return;
+
+  const shihabAuthTabUrl = await shihabResolveAuthoritativeTabUrl(mehediTabId);
+  const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabAuthTabUrl);
+  if (shihabIsDisallowedPrivateOrLocalUrl(shihabUrl, shihabAllowRoutablePrivateLan)) return;
 
   if (shihabRuntimeState.mehediContainerProbeCache.has(shihabUrl)) {
     const mehediCached = shihabRuntimeState.mehediContainerProbeCache.get(shihabUrl);
@@ -1629,7 +1867,6 @@ async function mehediProbeStreamBinaryHeaderOnce(shihabStreamRecord, mehediTabId
     const mehediController = new AbortController();
     const shihabTimeout = setTimeout(() => mehediController.abort(), 5000);
     const mehediFetchHeaders = mehediIsGv ? {} : { Range: "bytes=0-32767" };
-    const shihabAuthTabUrl = await shihabResolveAuthoritativeTabUrl(mehediTabId);
     const shihabAllowCreds = shihabCanIncludeCredentialsForBgFetch(
       shihabUrl,
       mehediTabId,
@@ -1641,7 +1878,8 @@ async function mehediProbeStreamBinaryHeaderOnce(shihabStreamRecord, mehediTabId
       method: "GET",
       headers: mehediFetchHeaders,
       credentials: shihabAllowCreds ? "include" : "omit",
-      signal: mehediController.signal
+      signal: mehediController.signal,
+      allowRoutablePrivateLan: shihabAllowRoutablePrivateLan
     }, 5);
 
     if (!shihabResp.ok && shihabResp.status !== 206) {
@@ -1733,7 +1971,7 @@ function shihabApplyProbeResultToStream(mehediRecord, shihabProbe) {
 // Only marks master expanded AFTER successful variant extraction (scoped per-tab so failures never poison future attempts!)
 async function shihabExpandHlsMasterPlaylistOnce(mehediMasterUrl, shihabTabId, shihabMasterRecord) {
   if (!mehediMasterUrl || typeof shihabTabId !== "number" || shihabTabId < 0) return;
-  if (shihabIsDisallowedPrivateOrLocalUrl(mehediMasterUrl)) return;
+  if (shihabIsAlwaysBlockedSsrfUrl(mehediMasterUrl)) return;
   const shihabTabExpandedSet = shihabGetExpandedHlsSetForTab(shihabTabId);
   const mehediInFlightKey = `${shihabTabId}|${mehediMasterUrl}`;
   if (shihabTabExpandedSet.has(mehediMasterUrl) || shihabRuntimeState.shihabHlsExpandingInFlight.has(mehediInFlightKey)) {
@@ -1742,9 +1980,11 @@ async function shihabExpandHlsMasterPlaylistOnce(mehediMasterUrl, shihabTabId, s
   shihabRuntimeState.shihabHlsExpandingInFlight.add(mehediInFlightKey);
 
   try {
+    const shihabAuthTabUrl = await shihabResolveAuthoritativeTabUrl(shihabTabId);
+    const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabAuthTabUrl);
+    if (shihabIsDisallowedPrivateOrLocalUrl(mehediMasterUrl, shihabAllowRoutablePrivateLan)) return;
     const mehediController = new AbortController();
     const shihabTimer = setTimeout(() => mehediController.abort(), 6000);
-    const shihabAuthTabUrl = await shihabResolveAuthoritativeTabUrl(shihabTabId);
     const shihabAllowCreds = shihabCanIncludeCredentialsForBgFetch(
       mehediMasterUrl,
       shihabTabId,
@@ -1755,7 +1995,8 @@ async function shihabExpandHlsMasterPlaylistOnce(mehediMasterUrl, shihabTabId, s
     try {
       mehediResp = await shihabSafeBgFetch(mehediMasterUrl, {
         credentials: shihabAllowCreds ? "include" : "omit",
-        signal: mehediController.signal
+        signal: mehediController.signal,
+        allowRoutablePrivateLan: shihabAllowRoutablePrivateLan
       }, 5);
     } finally {
       clearTimeout(shihabTimer);
@@ -1808,7 +2049,7 @@ async function shihabExpandHlsMasterPlaylistOnce(mehediMasterUrl, shihabTabId, s
         if (shihabGrp && mehediUri) {
           try {
             const shihabAbsAud = new URL(mehediUri, mehediMasterUrl).toString();
-            if (!shihabIsDisallowedPrivateOrLocalUrl(shihabAbsAud) && (!shihabAudioGroups.has(shihabGrp) || /DEFAULT=YES/i.test(mehediLine))) {
+            if (!shihabIsDisallowedPrivateOrLocalUrl(shihabAbsAud, shihabAllowRoutablePrivateLan) && (!shihabAudioGroups.has(shihabGrp) || /DEFAULT=YES/i.test(mehediLine))) {
               shihabAudioGroups.set(shihabGrp, shihabAbsAud);
             }
           } catch (_) {}
@@ -1849,7 +2090,7 @@ async function shihabExpandHlsMasterPlaylistOnce(mehediMasterUrl, shihabTabId, s
       } catch (_) {
         continue;
       }
-      if (shihabIsDisallowedPrivateOrLocalUrl(mehediVariantUrl)) {
+      if (shihabIsDisallowedPrivateOrLocalUrl(mehediVariantUrl, shihabAllowRoutablePrivateLan)) {
         continue;
       }
 
@@ -3371,7 +3612,10 @@ function shihabIsSafeHttpOrHttpsUrl(mehediUrl) {
 async function mehediExecuteRelayJobInServiceWorker(shihabJob) {
   const mehediJobId = String((shihabJob && shihabJob.jobId) || "").trim();
   const shihabRawUrl = String((shihabJob && shihabJob.url) || "").trim();
-  if (!mehediJobId || !shihabIsSafeHttpOrHttpsUrl(shihabRawUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabRawUrl)) {
+  const shihabJobTabId = (shihabJob && typeof shihabJob.tabId === "number" && shihabJob.tabId >= 0) ? shihabJob.tabId : -1;
+  const shihabAuthTabUrl = shihabJobTabId >= 0 ? await shihabResolveAuthoritativeTabUrl(shihabJobTabId) : "";
+  const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabAuthTabUrl);
+  if (!mehediJobId || !shihabIsSafeHttpOrHttpsUrl(shihabRawUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabRawUrl, shihabAllowRoutablePrivateLan)) {
     throw new Error("Blocked invalid relay job target");
   }
   const mehediOmit = Boolean(shihabJob.omitCookies);
@@ -3401,7 +3645,8 @@ async function mehediExecuteRelayJobInServiceWorker(shihabJob) {
     const mehediResp = await shihabSafeBgFetch(mehediSliceUrl, {
       method: "GET",
       headers: shihabHeaders,
-      credentials: mehediOmit ? "omit" : "include"
+      credentials: mehediOmit ? "omit" : "include",
+      allowRoutablePrivateLan: shihabAllowRoutablePrivateLan
     }, 5);
 
     if (!mehediResp.ok && mehediResp.status !== 206) {
@@ -3472,6 +3717,12 @@ async function shihabHandleSingleRelayJob(mehediJob) {
   try {
     let shihabHandledInTab = false;
     if (typeof mehediJob.tabId === "number" && mehediJob.tabId >= 0) {
+      const shihabAuthTabUrl = await shihabResolveAuthoritativeTabUrl(mehediJob.tabId);
+      const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabAuthTabUrl);
+      const shihabJobUrl = String((mehediJob && mehediJob.url) || "").trim();
+      if (!shihabIsSafeHttpOrHttpsUrl(shihabJobUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabJobUrl, shihabAllowRoutablePrivateLan)) {
+        throw new Error("Blocked invalid relay job target");
+      }
       shihabRuntimeState.activeRelayJobOwnerTabById.set(mehediJob.jobId, mehediJob.tabId);
       const shihabTabRecs = shihabRuntimeState.mehediDetectedStreamsByTab.get(mehediJob.tabId) || [];
       const mehediMatchRec = shihabTabRecs.find((r) => r && r.shihabStreamUrl === mehediJob.url);
@@ -4246,6 +4497,53 @@ function shihabGetActiveModifierOverrides() {
   return { shihabAltBypass: false, mehediForceActive: false };
 }
 
+async function shihabResolveSourceTabId(shihabFinalUrl, shihabReferrer, mehediInitialUrl = "") {
+  const shihabNow = Date.now();
+  const shihabCandidates = [mehediInitialUrl, shihabFinalUrl];
+  for (let i = 0; i < shihabCandidates.length; i++) {
+    const rawU = shihabCandidates[i];
+    if (!rawU || typeof rawU !== "string") continue;
+    const normU = shihabNormalizeObservedNetworkUrl(rawU);
+    const rec =
+      shihabRuntimeState.mehediRequestSourceTabByUrl.get(rawU) ||
+      (normU && normU !== rawU ? shihabRuntimeState.mehediRequestSourceTabByUrl.get(normU) : null) ||
+      null;
+    if (rec && (shihabNow - rec.mehediSeenAtMs) < 60000 && typeof rec.shihabTabId === "number" && rec.shihabTabId >= 0) {
+      return rec.shihabTabId;
+    }
+  }
+
+  const shihabTargetOrigins = new Set();
+  for (const cand of [shihabReferrer, shihabFinalUrl, mehediInitialUrl]) {
+    if (!cand || typeof cand !== "string") continue;
+    try {
+      const parsed = new URL(cand);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        shihabTargetOrigins.add(parsed.origin);
+      }
+    } catch (_) {}
+  }
+
+  if (shihabTargetOrigins.size > 0 && chrome.tabs && typeof chrome.tabs.query === "function") {
+    try {
+      const mehediActiveTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const shihabActiveTab = mehediActiveTabs && mehediActiveTabs[0] ? mehediActiveTabs[0] : null;
+      if (shihabActiveTab && typeof shihabActiveTab.id === "number" && shihabActiveTab.id >= 0) {
+        const shihabTabUrl = shihabActiveTab.url || shihabActiveTab.pendingUrl || "";
+        if (shihabTabUrl) {
+          try {
+            if (shihabTargetOrigins.has(new URL(shihabTabUrl).origin)) {
+              return shihabActiveTab.id;
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  return -1;
+}
+
 function shihabEvaluateDownloadCandidate(mehediCandidate) {
   const shihabFinalUrl = mehediCandidate.shihabFinalUrl || "";
   const mehediIsMagnetDl = /^magnet:\?/i.test(shihabFinalUrl);
@@ -4255,6 +4553,9 @@ function shihabEvaluateDownloadCandidate(mehediCandidate) {
       shihabHostname = new URL(shihabFinalUrl).hostname;
     } catch (_) {
       return { shihabOk: false, shihabTerminal: true };
+    }
+    if (shihabIsServiceWorkerVirtualDownloadUrl(shihabFinalUrl)) {
+      return { shihabOk: false, shihabTerminal: true, shihabExt: "", shihabHostname };
     }
   }
 
@@ -4375,6 +4676,14 @@ async function shihabTryInterceptBrowserDownload(mehediDownloadItem) {
   }
 
   const shihabInitialFinalUrl = mehediDownloadItem.finalUrl || mehediDownloadItem.url || "";
+  // Never intercept or cancel browser-local Service Worker streaming endpoints (e.g. WeTransfer local-bartender, StreamSaver, Proton Drive)
+  if (
+    shihabIsServiceWorkerVirtualDownloadUrl(shihabInitialFinalUrl) ||
+    shihabIsServiceWorkerVirtualDownloadUrl(mehediDownloadItem.url || "")
+  ) {
+    shihabMarkDownloadIdHandled(shihabDlId);
+    return false;
+  }
   if (shihabWasUrlRecentlyIntercepted(shihabInitialFinalUrl) || shihabWasUrlRecentlyIntercepted(mehediDownloadItem.url || "")) {
     shihabMarkDownloadIdHandled(shihabDlId);
     try { await chrome.downloads.cancel(shihabDlId); } catch (_) {}
@@ -4423,8 +4732,24 @@ async function shihabTryInterceptBrowserDownload(mehediDownloadItem) {
       return false;
     }
 
+    // ALWAYS leave browser-local Service Worker virtual streams untouched (even if Ins is held — external fetch is impossible)
+    if (
+      shihabIsServiceWorkerVirtualDownloadUrl(mehediSnap1.shihabFinalUrl) ||
+      shihabIsServiceWorkerVirtualDownloadUrl(mehediSnap1.shihabCur.url || "")
+    ) {
+      shihabMarkDownloadIdHandled(shihabDlId);
+      return false;
+    }
+
     const shihabMods1 = shihabGetActiveModifierOverrides();
     if (shihabMods1.shihabAltBypass) {
+      shihabMarkDownloadIdHandled(shihabDlId);
+      return false;
+    }
+    if (
+      !shihabMods1.mehediForceActive &&
+      shihabIsLikelyUnobservedSwVirtualDownload(mehediSnap1.shihabCur, mehediSnap1.shihabFinalUrl)
+    ) {
       shihabMarkDownloadIdHandled(shihabDlId);
       return false;
     }
@@ -4463,8 +4788,22 @@ async function shihabTryInterceptBrowserDownload(mehediDownloadItem) {
 
     // Re-read merged metadata after async waits in case onDeterminingFilename supplied populated filename/MIME
     const mehediSnap2 = shihabReadFreshestMeta();
+    if (
+      shihabIsServiceWorkerVirtualDownloadUrl(mehediSnap2.shihabFinalUrl) ||
+      shihabIsServiceWorkerVirtualDownloadUrl(mehediSnap2.shihabCur.url || "")
+    ) {
+      shihabMarkDownloadIdHandled(shihabDlId);
+      return false;
+    }
     const shihabMods2 = shihabGetActiveModifierOverrides();
     if (shihabMods2.shihabAltBypass) {
+      shihabMarkDownloadIdHandled(shihabDlId);
+      return false;
+    }
+    if (
+      !shihabMods2.mehediForceActive &&
+      shihabIsLikelyUnobservedSwVirtualDownload(mehediSnap2.shihabCur, mehediSnap2.shihabFinalUrl)
+    ) {
       shihabMarkDownloadIdHandled(shihabDlId);
       return false;
     }
@@ -4486,14 +4825,21 @@ async function shihabTryInterceptBrowserDownload(mehediDownloadItem) {
     shihabMarkDownloadIdHandled(shihabDlId);
     shihabRecordInterceptedUrl(mehediSnap2.shihabFinalUrl);
 
-    const mehediTransferred = await shihabDispatchSingleUrlToDesktop({
+    const shihabResolvedTabId = await shihabResolveSourceTabId(
+      mehediSnap2.shihabFinalUrl,
+      mehediSnap2.shihabCur.referrer || "",
+      mehediSnap2.shihabCur.url || ""
+    );
+    const mehediTransferRes = await shihabDispatchSingleUrlToDesktopDetailed({
       shihabUrl: mehediSnap2.shihabFinalUrl,
       mehediReferrer: mehediSnap2.shihabCur.referrer || "",
       shihabFileName: shihabFinalEval.mehediResolvedFile,
       mehediMimeType: shihabFinalEval.mehediEffectiveMime,
       shihabFileSize: shihabFinalEval.shihabEffectiveTotalBytes,
+      shihabTabId: shihabResolvedTabId,
       shihabIncognito: Boolean(mehediSnap2.shihabCur.incognito)
     });
+    const mehediTransferred = Boolean(mehediTransferRes && mehediTransferRes.ok);
 
     if (mehediTransferred) {
       shihabMarkDownloadIdCaptured(shihabDlId);
@@ -4503,7 +4849,7 @@ async function shihabTryInterceptBrowserDownload(mehediDownloadItem) {
       try {
         await chrome.downloads.erase({ id: shihabDlId });
       } catch (_) {}
-      await shihabMarkBlankDownloadTabCaptured(mehediSnap2.shihabFinalUrl, shihabFinalEval.shihabHostname, -1);
+      await shihabMarkBlankDownloadTabCaptured(mehediSnap2.shihabFinalUrl, shihabFinalEval.shihabHostname, shihabResolvedTabId);
       return true;
     }
 
@@ -4671,16 +5017,28 @@ try {
 } catch (_) {}
 
 function shihabAddWebRequestListenerSafely(shihabEvent, shihabListener, shihabFilter, shihabSpecs) {
-  if (!shihabEvent || typeof shihabEvent.addListener !== "function") return;
+  if (!shihabEvent || typeof shihabEvent.addListener !== "function") return false;
   try {
-    shihabEvent.addListener(shihabListener, shihabFilter, shihabSpecs);
+    if (Array.isArray(shihabSpecs) && shihabSpecs.length > 0) {
+      shihabEvent.addListener(shihabListener, shihabFilter, shihabSpecs);
+    } else {
+      shihabEvent.addListener(shihabListener, shihabFilter);
+    }
+    return true;
   } catch (_) {
     try {
       const shihabFallbackSpecs = Array.isArray(shihabSpecs)
         ? shihabSpecs.filter((mehediSpec) => mehediSpec !== "extraHeaders")
-        : shihabSpecs;
-      shihabEvent.addListener(shihabListener, shihabFilter, shihabFallbackSpecs);
-    } catch (_) {}
+        : [];
+      if (shihabFallbackSpecs.length > 0) {
+        shihabEvent.addListener(shihabListener, shihabFilter, shihabFallbackSpecs);
+      } else {
+        shihabEvent.addListener(shihabListener, shihabFilter);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }
 
@@ -4735,12 +5093,13 @@ shihabAddWebRequestListenerSafely(
 );
 
 // Sniff unencrypted HTTP/HTTPS media streams per tab (filtered types, no extraHeaders, fast MIME reject, single-pass URL parse!)
-shihabAddWebRequestListenerSafely(
+if (shihabAddWebRequestListenerSafely(
   chrome.webRequest.onHeadersReceived,
   (shihabDetails) => {
     if (!shihabDetails || !shihabDetails.url || !shihabDetails.url.startsWith("http")) {
       return;
     }
+    shihabRecordObservedNetworkResponseUrl(shihabDetails.url);
 
     const mehediHdrMeta = shihabParseResponseHeadersMeta(shihabDetails.responseHeaders);
     const mehediContentType = mehediHdrMeta.mehediContentType;
@@ -4894,7 +5253,24 @@ shihabAddWebRequestListenerSafely(
   },
   { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "media", "xmlhttprequest", "object", "other"] },
   ["responseHeaders"]
-);
+)) {
+  shihabWebRequestHeadersListenerActive = true;
+}
+
+if (chrome.webRequest && chrome.webRequest.onResponseStarted) {
+  if (shihabAddWebRequestListenerSafely(
+    chrome.webRequest.onResponseStarted,
+    (shihabDetails) => {
+      if (!shihabDetails || !shihabDetails.url || !shihabDetails.url.startsWith("http")) {
+        return;
+      }
+      shihabRecordObservedNetworkResponseUrl(shihabDetails.url);
+    },
+    { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "other"] }
+  )) {
+    shihabWebRequestHeadersListenerActive = true;
+  }
+}
 
 // Firefox / Gecko browsers lack `downloads.onDeterminingFilename`: intercept download responses cleanly in
 // `webRequest.onHeadersReceived` BEFORE the browser shows its "Save As" / "What should Firefox do?" prompt!
@@ -4919,6 +5295,9 @@ if (!(chrome.downloads && chrome.downloads.onDeterminingFilename) && chrome.webR
         return {};
       }
       if (typeof shihabDetails.statusCode === "number" && (shihabDetails.statusCode < 200 || shihabDetails.statusCode >= 300)) {
+        return {};
+      }
+      if (shihabIsServiceWorkerVirtualDownloadUrl(shihabDetails.url)) {
         return {};
       }
       if (shihabWasUrlRecentlyIntercepted(shihabDetails.url)) {
@@ -5011,14 +5390,17 @@ if (!(chrome.downloads && chrome.downloads.onDeterminingFilename) && chrome.webR
           }
 
           shihabRecordInterceptedUrl(shihabDetails.url);
-          const mehediTransferred = await shihabDispatchSingleUrlToDesktop({
+          const shihabFxTabId = typeof shihabDetails.tabId === "number" ? shihabDetails.tabId : -1;
+          const mehediTransferRes = await shihabDispatchSingleUrlToDesktopDetailed({
             shihabUrl: shihabDetails.url,
             mehediReferrer: shihabSyntheticItem.referrer,
             shihabFileName: shihabRefreshedEval.mehediResolvedFile,
             mehediMimeType: shihabMimeBase,
             shihabFileSize: shihabKnownBytes,
+            shihabTabId: shihabFxTabId,
             shihabIncognito: Boolean(shihabDetails.incognito)
           });
+          const mehediTransferred = Boolean(mehediTransferRes && mehediTransferRes.ok);
 
           if (mehediTransferred) {
             if (shihabDetails.type === "main_frame") {
@@ -5568,6 +5950,11 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
     const shihabAuthSenderRef =
       (typeof mehediSender.url === "string" && /^https?:\/\//i.test(mehediSender.url) ? mehediSender.url : "") ||
       (mehediSender.tab && typeof mehediSender.tab.url === "string" && /^https?:\/\//i.test(mehediSender.tab.url) ? mehediSender.tab.url : "");
+    const shihabSenderTabUrl =
+      (mehediSender.tab && typeof mehediSender.tab.url === "string" && /^https?:\/\//i.test(mehediSender.tab.url) ? mehediSender.tab.url : "") ||
+      shihabRuntimeState.shihabLastMainUrlByTab.get(mehediTabId) ||
+      "";
+    const shihabAllowRoutablePrivateLan = shihabIsRoutablePrivateLanUrl(shihabSenderTabUrl);
     let shihabAuthSenderOrigin = "";
     try {
       if (shihabAuthSenderRef) shihabAuthSenderOrigin = new URL(shihabAuthSenderRef).origin;
@@ -5576,7 +5963,7 @@ chrome.runtime.onMessage.addListener((shihabMsg, mehediSender, shihabSendRespons
     for (const mehediItem of shihabList) {
       if (!mehediItem || typeof mehediItem.shihabUrl !== "string") continue;
       const shihabNormManifestUrl = shihabNormalizeMediaStreamUrl(mehediItem.shihabUrl).shihabCleanUrl;
-      if (!shihabNormManifestUrl || !/^https?:\/\//i.test(shihabNormManifestUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabNormManifestUrl)) continue;
+      if (!shihabNormManifestUrl || !/^https?:\/\//i.test(shihabNormManifestUrl) || shihabIsDisallowedPrivateOrLocalUrl(shihabNormManifestUrl, shihabAllowRoutablePrivateLan)) continue;
       shihabUpsertTabStreamRecord(mehediTabId, {
         shihabStreamUrl: shihabNormManifestUrl,
         mehediMimeType: mehediItem.mehediMimeType || "",

@@ -14,6 +14,7 @@ use mhs_core::path_safety::{
     resolve_part_file_strictly_under_dir, resolve_path_strictly_under_root, sanitize_file_name,
 };
 use mhs_core::rate_limit::GcraLimiter;
+use mhs_core::ssrf::is_browser_service_worker_virtual_url;
 use mhs_net::is_any_adapter_spec;
 pub use mhs_net::{
     HttpRequestSpec, MhsHttpClient, NetworkPolicyManager, is_direct_mobile_googlevideo_url,
@@ -46,6 +47,7 @@ const RESUME_OVERLAP_BYTES: usize = 64;
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const GLOBAL_LIMITER_MIN_FLOOR_BPS: u64 = 8_192;
 const ITEM_LIMITER_MIN_FLOOR_BPS: u64 = 4_096;
+const BROWSER_SW_VIRTUAL_DOWNLOAD_404_MSG: &str = "Browser Service Worker virtual download (e.g. WeTransfer local-bartender) cannot be downloaded externally; please download it directly in your browser.";
 
 /// Progress snapshot emitted during HTTP segmented transfers.
 #[derive(Debug, Clone)]
@@ -645,6 +647,15 @@ impl DynamicSegmentEngine {
                 if !item.segments.is_empty() {
                     item.segments.clear();
                 }
+            }
+            if probe.status_code == 404
+                && (is_browser_service_worker_virtual_url(&item.url)
+                    || is_browser_service_worker_virtual_url(&effective_url))
+            {
+                return Err(MhsError::HttpStatus {
+                    status: 404,
+                    message: BROWSER_SW_VIRTUAL_DOWNLOAD_404_MSG.to_string(),
+                });
             }
             let is_gv = is_real_googlevideo_domain(&effective_url);
             if matches!(probe.status_code, 401 | 403) && is_gv && !allow_googlevideo_relay {
@@ -1832,6 +1843,16 @@ async fn run_segment_worker(
 
         if status == 416 && ctx.resume_supported && ctx.table.total_downloaded() == 0 {
             return WorkerExitReason::Http200Fallback(None, None);
+        }
+
+        if status == 404
+            && (is_browser_service_worker_virtual_url(&ctx.effective_url)
+                || is_browser_service_worker_virtual_url(&ctx.origin_url))
+        {
+            return WorkerExitReason::Failed(MhsError::HttpStatus {
+                status: 404,
+                message: BROWSER_SW_VIRTUAL_DOWNLOAD_404_MSG.to_string(),
+            });
         }
 
         if !(200..300).contains(&status) {

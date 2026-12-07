@@ -9,7 +9,9 @@ use uuid::Uuid;
 
 use crate::format::wildcard_matches;
 use crate::secret::SecretString;
-use crate::serde_compat::{deserialize_null_default, deserialize_vec_skip_null_elements};
+use crate::serde_compat::{
+    deserialize_null_default, deserialize_null_default_true, deserialize_vec_skip_null_elements,
+};
 
 pub const DEFAULT_AUTO_CAPTURE_EXTENSIONS: &str = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TORRENT WAV WEBM WMA WMV XZ Z ZIP";
 pub const DEFAULT_EXCLUDED_SITES: &str = "*.update.microsoft.com download.windowsupdate.com *.download.windowsupdate.com siteseal.thawte.com ecom.cimetz.com *.voice2page.com localhost 127.0.0.1 *.local";
@@ -1603,6 +1605,12 @@ pub struct AppConfig {
     #[serde(rename = "ShihabKeepPrivateDownloads", default)]
     pub keep_private_downloads: bool,
     #[serde(
+        rename = "ShihabAllowPrivateNetworkDownloads",
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
+    pub allow_private_network_downloads: bool,
+    #[serde(
         rename = "ShihabGlobalHotkeySpec",
         default,
         deserialize_with = "deserialize_null_default"
@@ -1773,6 +1781,7 @@ impl Default for AppConfig {
             enable_click_n_load: false,
             click_n_load_port: 9666,
             keep_private_downloads: false,
+            allow_private_network_downloads: true,
             global_hotkey_spec: String::new(),
             complete_dialog_snooze_until_utc: String::new(),
             categories: Vec::new(),
@@ -1956,6 +1965,10 @@ impl fmt::Debug for AppConfig {
             .field("enable_click_n_load", &self.enable_click_n_load)
             .field("click_n_load_port", &self.click_n_load_port)
             .field("keep_private_downloads", &self.keep_private_downloads)
+            .field(
+                "allow_private_network_downloads",
+                &self.allow_private_network_downloads,
+            )
             .field("global_hotkey_spec", &self.global_hotkey_spec)
             .field(
                 "complete_dialog_snooze_until_utc",

@@ -3157,6 +3157,11 @@ impl OptionsDialog {
                     !self.draft.auto_resume_on_network_restore;
                 true
             }
+            "opt_tog:allow_private_lan" => {
+                self.draft.allow_private_network_downloads =
+                    !self.draft.allow_private_network_downloads;
+                true
+            }
             "opt_tog:sound_done" => {
                 self.draft.play_sound_complete = !self.draft.play_sound_complete;
                 true
@@ -5193,6 +5198,27 @@ impl OptionsDialog {
             draw_list,
             hits,
         );
+
+        let lan_y = vpn_grp.bottom() + 10.0;
+        render_draft_toggle(
+            "opt_tog:allow_private_lan",
+            "Allow local LAN / ISP FTP downloads (RFC 1918 & CGNAT)",
+            self.draft.allow_private_network_downloads,
+            RectF::new(x, lan_y, w, 22.0),
+            palette,
+            draw_list,
+            hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + 22.0, lan_y + 22.0, (w - 22.0).max(160.0), 32.0),
+            "Allows local network, NAS & ISP media servers (e.g. BDIX/FTP). Loopback & cloud metadata stay blocked.",
+            TextDrawStyle::default()
+                .with_size(11.0)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextSecondary,
+        );
+
         render_dropdown(
             &self.bind_adapter_dropdown,
             "opt_dial_adapter",
