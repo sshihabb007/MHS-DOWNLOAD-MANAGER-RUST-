@@ -2003,6 +2003,8 @@ async fn med02_remote_ui_pair_concurrent_burst_enforces_limit_without_toctou() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn med07_mcp_remove_downloads_delete_file_requires_exact_full_id() {
     let tmp = TempDir::new().expect("tempdir");
+    let tmp_root = mhs_win32::get_long_path_no_verbatim(tmp.path())
+        .unwrap_or_else(|_| tmp.path().to_path_buf());
     let (store, kernel) = make_test_kernel(&tmp);
 
     let dl_dir = tmp.path().join("downloads");
@@ -2028,7 +2030,7 @@ async fn med07_mcp_remove_downloads_delete_file_requires_exact_full_id() {
     let live_id = seeded_live.id.clone();
     let live_file = PathBuf::from(&seeded_live.save_directory).join(&seeded_live.file_name);
     assert!(
-        live_file.starts_with(tmp.path()),
+        live_file.starts_with(&tmp_root),
         "test file must stay isolated inside tempdir: {}",
         live_file.display()
     );
@@ -2111,7 +2113,7 @@ async fn med07_mcp_remove_downloads_delete_file_requires_exact_full_id() {
     let off_id = seeded_off.id.clone();
     let offline_file = PathBuf::from(&seeded_off.save_directory).join(&seeded_off.file_name);
     assert!(
-        offline_file.starts_with(tmp.path()),
+        offline_file.starts_with(&tmp_root),
         "offline test file must stay isolated inside tempdir: {}",
         offline_file.display()
     );
