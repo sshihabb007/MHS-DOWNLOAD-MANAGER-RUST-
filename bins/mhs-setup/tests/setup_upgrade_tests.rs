@@ -223,7 +223,9 @@ fn native_messaging_manifests_preserve_allowed_origins_and_merge_unpacked_id() {
     write_native_host_manifests(&manifest_dir, Some(&legacy_dir), &exe_path, &ext_dir)
         .expect("write_native_host_manifests");
 
-    let expected_ext_id = compute_chromium_unpacked_ext_id(&ext_dir);
+    let ext_dir_long =
+        mhs_win32::get_long_path_no_verbatim(&ext_dir).unwrap_or_else(|_| ext_dir.clone());
+    let expected_ext_id = compute_chromium_unpacked_ext_id(&ext_dir_long);
     let expected_new_origin = format!("chrome-extension://{expected_ext_id}/");
 
     let updated_chrome =

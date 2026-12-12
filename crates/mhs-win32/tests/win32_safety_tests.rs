@@ -1273,11 +1273,13 @@ fn shell_link_creates_reads_and_refreshes_shortcut() {
     let resolved = try_get_shortcut_target_path(&lnk)
         .expect("try_get_shortcut_target_path")
         .expect("target must exist");
+    let expected_fake_exe =
+        get_long_path_no_verbatim(&fake_exe).unwrap_or_else(|_| fake_exe.clone());
     assert!(
         resolved
             .to_string_lossy()
-            .eq_ignore_ascii_case(&fake_exe.to_string_lossy()),
-        "resolved={resolved:?}, expected={fake_exe:?}"
+            .eq_ignore_ascii_case(&expected_fake_exe.to_string_lossy()),
+        "resolved={resolved:?}, expected={expected_fake_exe:?}"
     );
 
     let refreshed = refresh_shortcut_icon_location(&lnk, &fake_exe, 1).expect("refresh icon");
