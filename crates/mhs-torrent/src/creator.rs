@@ -20,7 +20,7 @@ pub const MIN_PIECE_LENGTH_BYTES: u32 = 16 * 1024;
 /// Maximum BitTorrent v1 piece length (`16 MiB`).
 pub const MAX_PIECE_LENGTH_BYTES: u32 = 16 * 1024 * 1024;
 /// Default `created by` string written into created `.torrent` files.
-pub const CREATED_BY_LABEL: &str = "MHS Download Manager 2.0.0";
+pub const CREATED_BY_LABEL: &str = concat!("MHS Download Manager ", env!("CARGO_PKG_VERSION"));
 
 const FILE_ATTRIBUTE_REPARSE_POINT_U32: u32 = 0x0000_0400;
 

@@ -3558,7 +3558,7 @@ fn build_extended_handshake_packet(
     root.insert(b"reqq".to_vec(), BencodeNode::int(250));
     root.insert(
         b"v".to_vec(),
-        BencodeNode::str("MHS Download Manager 2.0.0"),
+        BencodeNode::str(concat!("MHS Download Manager ", env!("CARGO_PKG_VERSION"))),
     );
 
     let encoded = encode_bencode(&BencodeNode::dict(root));

@@ -465,7 +465,12 @@ pub struct ChromeWindowConfig {
 impl Default for ChromeWindowConfig {
     fn default() -> Self {
         Self {
-            title: "MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)".to_string(),
+            title: concat!(
+                "MHS Download Manager ",
+                env!("CARGO_PKG_VERSION"),
+                " (Mehedi Hasan Shihab)"
+            )
+            .to_string(),
             width_dip: 1180.0,
             height_dip: 690.0,
             min_width_dip: 930.0,

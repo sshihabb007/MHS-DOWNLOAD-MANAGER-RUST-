@@ -248,7 +248,10 @@ async fn d4_sec06_cnl2_vectors_ssrf_caps_and_429_body_drain() {
     );
     assert_eq!(
         jd.text().await.unwrap(),
-        "jdownloader=true;\nvar version='2.0.0';\n"
+        format!(
+            "jdownloader=true;\nvar version='{}';\n",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 
     // POST /flash/addcrypted2 with SSRF source stripped, archive password captured, and start=false
@@ -913,7 +916,10 @@ async fn d5_mcp_16_tools_json_rpc_boundaries_and_live_offline_execution() {
         init_val["result"]["serverInfo"]["name"],
         json!(MCP_SERVER_NAME)
     );
-    assert_eq!(init_val["result"]["serverInfo"]["version"], json!("2.0.0"));
+    assert_eq!(
+        init_val["result"]["serverInfo"]["version"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
 
     // 2. notifications produce NO output
     assert!(

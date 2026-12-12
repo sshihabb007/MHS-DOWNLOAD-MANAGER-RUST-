@@ -161,6 +161,12 @@
   let shihabLastMeasuredBarH = 28;
   let shihabBarDimensionsMeasured = false;
   let shihabLastTransformCss = "";
+  let shihabLastPositionedVideoRef = null;
+  let shihabLastPosX = NaN;
+  let shihabLastPosY = NaN;
+  let shihabLastPlacementMode = 0;
+  let shihabLastCompactState = false;
+  let shihabLastAnchorLeft = false;
   let mehediSubframeHoveredUntilMs = 0;
   let shihabTopFrameActiveUntilMs = 0;
   let shihabTopFrameVideoArea = 0;
@@ -2112,22 +2118,236 @@
     return shihabUniqueQualities;
   }
 
+  function mehediResetOverlayAnchorCache() {
+    shihabLastPositionedVideoRef = null;
+    shihabLastPosX = NaN;
+    shihabLastPosY = NaN;
+    shihabLastPlacementMode = 0;
+    shihabLastCompactState = false;
+    shihabLastAnchorLeft = false;
+  }
+
+  function mehediGetOpaqueColorAlpha(shihabCssColor) {
+    if (!shihabCssColor || shihabCssColor === "transparent") return 0;
+    const shihabRgba = /^rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)$/i.exec(shihabCssColor);
+    if (shihabRgba) {
+      const mehediA = parseFloat(shihabRgba[1]);
+      return Number.isFinite(mehediA) ? mehediA : 0;
+    }
+    if (/^rgb\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*\)$/i.test(shihabCssColor)) {
+      return 1;
+    }
+    const shihabSlash = /\/\s*([\d.]+)(%?)\s*\)$/.exec(shihabCssColor);
+    if (shihabSlash) {
+      const mehediVal = parseFloat(shihabSlash[1]);
+      if (!Number.isFinite(mehediVal)) return 0;
+      return shihabSlash[2] === "%" ? mehediVal / 100 : mehediVal;
+    }
+    if (/^rgb\(/i.test(shihabCssColor)) {
+      return 1;
+    }
+    return 0;
+  }
+
+  function mehediGetLightDomAnchorNode(shihabNode) {
+    let shihabCur = shihabNode;
+    let shihabGuards = 0;
+    while (shihabCur && typeof shihabCur.getRootNode === "function" && shihabGuards < 8) {
+      const mehediRoot = shihabCur.getRootNode();
+      if (!mehediRoot || mehediRoot === document) break;
+      if (mehediRoot.host) {
+        shihabCur = mehediRoot.host;
+      } else {
+        break;
+      }
+      shihabGuards++;
+    }
+    return shihabCur || shihabNode;
+  }
+
+  function mehediIsLikelyPreviewOrScrubberVideo(shihabVid) {
+    if (!shihabVid || !shihabVid.isConnected) return true;
+    try {
+      if (typeof shihabVid.closest === "function" && shihabVid.closest(
+        '[role="slider"], [role="tooltip"], [aria-label*="seek" i], [aria-label*="timeline" i], [aria-label*="progress" i], [data-testid*="scrub" i], [data-testid*="preview" i]'
+      )) {
+        return true;
+      }
+      const shihabRect = shihabVid.getBoundingClientRect();
+      const mehediMinDim = Math.min(shihabRect.width, shihabRect.height);
+      const shihabMaxDim = Math.max(shihabRect.width, shihabRect.height);
+      if (shihabVid.paused && mehediMinDim <= 180 && shihabMaxDim <= 300) {
+        const mehediVidStyle = window.getComputedStyle(shihabVid);
+        if (mehediVidStyle && mehediVidStyle.pointerEvents === "none") {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function mehediIsVideoPointOccluded(shihabVid, shihabLightAnchor, shihabVisRect, mehediPx, shihabPy) {
+    const shihabStack = document.elementsFromPoint(mehediPx, shihabPy);
+    if (!Array.isArray(shihabStack) || shihabStack.length === 0) return false;
+    for (let i = 0; i < shihabStack.length; i++) {
+      const shihabEl = shihabStack[i];
+      if (!shihabEl) continue;
+      if (
+        (mehediShadowHost && (shihabEl === mehediShadowHost || mehediShadowHost.contains(shihabEl))) ||
+        (mehediUpdateToastHost && (shihabEl === mehediUpdateToastHost || mehediUpdateToastHost.contains(shihabEl)))
+      ) {
+        continue;
+      }
+      if (shihabEl === shihabVid || shihabEl === shihabLightAnchor) {
+        return false;
+      }
+      if (typeof shihabEl.contains === "function" && shihabEl.contains(shihabLightAnchor)) {
+        return false;
+      }
+      const mehediTag = shihabEl.tagName ? shihabEl.tagName.toUpperCase() : "";
+      if (mehediTag === "VIDEO") {
+        if (!mehediIsLikelyPreviewOrScrubberVideo(shihabEl)) {
+          return true;
+        }
+        continue;
+      }
+      if (mehediTag === "IMG" || mehediTag === "PICTURE" || mehediTag === "CANVAS" || mehediTag === "SVG") {
+        continue;
+      }
+      const shihabElRect = shihabEl.getBoundingClientRect();
+      const mehediCoversW =
+        shihabElRect.left <= shihabVisRect.left + shihabVisRect.width * 0.12 &&
+        shihabElRect.right >= shihabVisRect.right - shihabVisRect.width * 0.12;
+      const mehediCoversH =
+        shihabElRect.top <= shihabVisRect.top + shihabVisRect.height * 0.12 &&
+        shihabElRect.bottom >= shihabVisRect.bottom - shihabVisRect.height * 0.12;
+      if (!mehediCoversW || !mehediCoversH) {
+        continue;
+      }
+      const shihabElStyle = window.getComputedStyle(shihabEl);
+      if (!shihabElStyle || shihabElStyle.visibility === "hidden" || shihabElStyle.visibility === "collapse") {
+        continue;
+      }
+      const shihabOpacity = parseFloat(shihabElStyle.opacity || "1");
+      if (!Number.isFinite(shihabOpacity) || shihabOpacity < 0.05) {
+        continue;
+      }
+      const shihabAlpha = mehediGetOpaqueColorAlpha(shihabElStyle.backgroundColor) * shihabOpacity;
+      const shihabIsDialog =
+        (typeof shihabEl.getAttribute === "function") &&
+        (shihabEl.getAttribute("role") === "dialog" || shihabEl.getAttribute("aria-modal") === "true");
+      if (shihabIsDialog) {
+        if (shihabAlpha >= 0.5 || (typeof shihabEl.querySelector === "function" && shihabEl.querySelector("video"))) {
+          return true;
+        }
+        continue;
+      }
+      const shihabBgImg = shihabElStyle.backgroundImage || "none";
+      if (shihabAlpha >= 0.85 && shihabBgImg === "none") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Detect videos occluded behind opaque Reels/Lightbox modals or stacked full-card overlays (Facebook/Instagram)
+  function mehediIsVideoOccludedByOverlay(shihabVid, shihabVisRect, shihabVw, shihabVh) {
+    if (typeof document.elementsFromPoint !== "function") return false;
+    try {
+      const shihabVisL = Math.max(0, shihabVisRect.left);
+      const shihabVisR = Math.min(shihabVw, shihabVisRect.right);
+      const shihabVisT = Math.max(0, shihabVisRect.top);
+      const shihabVisB = Math.min(shihabVh, shihabVisRect.bottom);
+      if (shihabVisR - shihabVisL < 20 || shihabVisB - shihabVisT < 20) return false;
+
+      const shihabCx = Math.min(shihabVw - 2, Math.max(1, shihabVisL + (shihabVisR - shihabVisL) * 0.5));
+      const shihabCy = Math.min(shihabVh - 2, Math.max(1, shihabVisT + (shihabVisB - shihabVisT) * 0.5));
+      const shihabLightAnchor = mehediGetLightDomAnchorNode(shihabVid);
+      if (!mehediIsVideoPointOccluded(shihabVid, shihabLightAnchor, shihabVisRect, shihabCx, shihabCy)) {
+        return false;
+      }
+      const shihabUpperY = Math.min(shihabVh - 2, Math.max(1, shihabVisT + (shihabVisB - shihabVisT) * 0.25));
+      return mehediIsVideoPointOccluded(shihabVid, shihabLightAnchor, shihabVisRect, shihabCx, shihabUpperY);
+    } catch (_) {
+      return false;
+    }
+  }
+
   // Single getBoundingClientRect() read FIRST before getComputedStyle() — avoids style recalculations on off-screen/tiny videos!
+  // Also walks clipping/hidden ancestors so Facebook/Instagram stacked Reels, opacity:0 wrappers, and overflow-clipped videos never hijack or misplace the pill.
   function mehediGetVisibleVideoRect(shihabVid) {
     if (!shihabVid || !shihabVid.isConnected) return null;
     const shihabRect = shihabVid.getBoundingClientRect();
     if (shihabRect.width < 120 || shihabRect.height < 70) {
       return null;
     }
-    if (shihabRect.bottom < 30 || shihabRect.top > window.innerHeight - 30 ||
-        shihabRect.right < 30 || shihabRect.left > window.innerWidth - 30) {
+    const shihabVw = document.documentElement.clientWidth || window.innerWidth;
+    const shihabVh = document.documentElement.clientHeight || window.innerHeight;
+    if (shihabRect.bottom < 30 || shihabRect.top > shihabVh - 30 ||
+        shihabRect.right < 30 || shihabRect.left > shihabVw - 30) {
       return null;
     }
     const mehediStyle = window.getComputedStyle(shihabVid);
-    if (mehediStyle.display === "none" || mehediStyle.visibility === "hidden" || parseFloat(mehediStyle.opacity || "1") < 0.05) {
+    if (mehediStyle.display === "none" || mehediStyle.visibility === "hidden" || mehediStyle.visibility === "collapse" || parseFloat(mehediStyle.opacity || "1") < 0.05) {
       return null;
     }
-    return shihabRect;
+
+    let mehediVisLeft = shihabRect.left;
+    let mehediVisTop = shihabRect.top;
+    let mehediVisRight = shihabRect.right;
+    let mehediVisBottom = shihabRect.bottom;
+
+    let shihabAnc = shihabVid.parentElement;
+    let shihabDepth = 0;
+    while (shihabAnc && shihabAnc !== document.body && shihabAnc !== document.documentElement && shihabDepth < 14) {
+      const shihabAncStyle = window.getComputedStyle(shihabAnc);
+      if (shihabAncStyle.display === "none" || shihabAncStyle.visibility === "hidden" || shihabAncStyle.visibility === "collapse" || parseFloat(shihabAncStyle.opacity || "1") < 0.05) {
+        return null;
+      }
+      const shihabOvX = shihabAncStyle.overflowX || shihabAncStyle.overflow || "";
+      const shihabOvY = shihabAncStyle.overflowY || shihabAncStyle.overflow || "";
+      const mehediClipsX = shihabOvX === "hidden" || shihabOvX === "clip" || shihabOvX === "scroll" || shihabOvX === "auto";
+      const mehediClipsY = shihabOvY === "hidden" || shihabOvY === "clip" || shihabOvY === "scroll" || shihabOvY === "auto";
+      if (mehediClipsX || mehediClipsY) {
+        const shihabAncRect = shihabAnc.getBoundingClientRect();
+        if (mehediClipsX) {
+          mehediVisLeft = Math.max(mehediVisLeft, shihabAncRect.left);
+          mehediVisRight = Math.min(mehediVisRight, shihabAncRect.right);
+        }
+        if (mehediClipsY) {
+          mehediVisTop = Math.max(mehediVisTop, shihabAncRect.top);
+          mehediVisBottom = Math.min(mehediVisBottom, shihabAncRect.bottom);
+        }
+        if (mehediVisRight - mehediVisLeft < 120 || mehediVisBottom - mehediVisTop < 70) {
+          return null;
+        }
+      }
+      shihabAnc = shihabAnc.parentElement;
+      shihabDepth++;
+    }
+
+    if (mehediVisBottom < 30 || mehediVisTop > shihabVh - 30 ||
+        mehediVisRight < 30 || mehediVisLeft > shihabVw - 30) {
+      return null;
+    }
+
+    const mehediVisW = mehediVisRight - mehediVisLeft;
+    const mehediVisH = mehediVisBottom - mehediVisTop;
+    if (mehediVisW < 120 || mehediVisH < 70) {
+      return null;
+    }
+    const shihabClippedRect = {
+      left: mehediVisLeft,
+      top: mehediVisTop,
+      right: mehediVisRight,
+      bottom: mehediVisBottom,
+      width: mehediVisW,
+      height: mehediVisH
+    };
+    if (mehediIsVideoOccludedByOverlay(shihabVid, shihabClippedRect, shihabVw, shihabVh)) {
+      return null;
+    }
+    return shihabClippedRect;
   }
 
   function mehediIsVideoVisibleInViewport(shihabVid) {
@@ -2152,14 +2372,6 @@
       }
     }
 
-    if (shihabHoveredVid && Date.now() < shihabHoveredUntilMs) {
-      const shihabHovRect = mehediGetVisibleVideoRect(shihabHoveredVid);
-      if (shihabHovRect) {
-        mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabHoveredVid);
-        return { video: shihabHoveredVid, rect: shihabHovRect };
-      }
-    }
-
     const shihabVideos = shihabCollectAllVideosDeep(document, []);
     if (shihabLastSelVid && shihabLastSelVid.isConnected && !shihabVideos.includes(shihabLastSelVid)) {
       shihabVideos.push(shihabLastSelVid);
@@ -2176,6 +2388,9 @@
       const shihabRect = mehediGetVisibleVideoRect(mehediVid);
       if (!shihabRect) {
         if (mehediVid && mehediVid.isConnected) mehediSawHidden = true;
+        continue;
+      }
+      if (mehediIsLikelyPreviewOrScrubberVideo(mehediVid)) {
         continue;
       }
       const mehediVisibleTop = Math.max(0, shihabRect.top);
@@ -2197,6 +2412,25 @@
       }
     }
     shihabHasHiddenVideoInDom = mehediSawHidden;
+
+    if (shihabHoveredVid && Date.now() < shihabHoveredUntilMs && !mehediIsLikelyPreviewOrScrubberVideo(shihabHoveredVid)) {
+      const shihabHovRect = mehediGetVisibleVideoRect(shihabHoveredVid);
+      if (shihabHovRect) {
+        const shihabHovVisTop = Math.max(0, shihabHovRect.top);
+        const shihabHovVisBottom = Math.min(window.innerHeight, shihabHovRect.bottom);
+        const shihabHovArea = shihabHovRect.width * Math.max(0, shihabHovVisBottom - shihabHovVisTop);
+        const shihabHovPlaying = !shihabHoveredVid.paused && !shihabHoveredVid.ended;
+        const shihabPlayingDominates =
+          mehediPlayingCandidate &&
+          mehediPlayingCandidate !== shihabHoveredVid &&
+          !shihabHovPlaying &&
+          shihabPlayingArea >= shihabHovArea * 1.8;
+        if (!shihabPlayingDominates) {
+          mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabHoveredVid);
+          return { video: shihabHoveredVid, rect: shihabHovRect };
+        }
+      }
+    }
 
     const shihabChosen = mehediPlayingCandidate || mehediLargestCandidate;
     const shihabChosenRect = mehediPlayingCandidate ? mehediPlayingRect : mehediLargestRect;
@@ -2421,7 +2655,7 @@
   function shihabEnsureShadowHostMounted() {
     if (!shihabVerifyActiveSingletonOwnership()) return null;
 
-    const mehediDesiredParent = document.fullscreenElement || document.webkitFullscreenElement || document.body || document.documentElement;
+    const mehediDesiredParent = document.fullscreenElement || document.webkitFullscreenElement || document.documentElement || document.body;
     if (!mehediDesiredParent) return null;
 
     if (!mehediShadowHost) {
@@ -2881,6 +3115,7 @@
         shihabPanelDismissedUrl = location.href;
         shihabSetDropdownOpen(false);
         mehediLockedDropdownVideoRef = null;
+        mehediResetOverlayAnchorCache();
         mehediShadowHost.style.display = "none";
       });
     }
@@ -3059,6 +3294,7 @@
       shihabSetDropdownOpen(false);
       mehediLockedDropdownVideoRef = null;
       shihabClearMenuPointerLockNow();
+      mehediResetOverlayAnchorCache();
       shihabPageHasDrmProtectedMedia = false;
       mehediDetectedDrmKeySystem = "";
       shihabStreamCacheVersion++;
@@ -3095,6 +3331,7 @@
     const mehediRect = shihabFoundTarget.rect;
     if (!shihabTargetVideo || !mehediRect) {
       if (mehediShadowHost) mehediShadowHost.style.display = "none";
+      mehediResetOverlayAnchorCache();
       if (window === window.top) {
         shihabLastNotifiedTopActiveKey = "";
       }
@@ -3195,8 +3432,21 @@
     let shihabAnchorLeft = false;
     let shihabUseCompact = Boolean(mehediPanelMiniMode);
 
-    if (mehediSpaceAbove >= mehediBarH + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD) {
+    const shihabSamePositionedVid = shihabReadWeakRef(shihabLastPositionedVideoRef) === shihabTargetVideo;
+    const shihabAboveNeeded = mehediBarH + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD;
+    const shihabRightFullNeeded = (shihabUseCompact ? 58 : shihabFullBarW) + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD;
+    // Small 10px hysteresis prevents 1-2px hover/control bar layout shifts from flipping placement modes
+    const shihabAboveThreshold = shihabSamePositionedVid && shihabLastPlacementMode === 1
+      ? shihabAboveNeeded - 10
+      : shihabAboveNeeded;
+    const shihabRightThreshold = shihabSamePositionedVid && shihabLastPlacementMode === 2
+      ? shihabRightFullNeeded - 10
+      : shihabRightFullNeeded;
+    let shihabPlacementMode = 4;
+
+    if (mehediSpaceAbove >= shihabAboveThreshold) {
       // 1) Outside ABOVE the top-right corner of the video (0% overlap with video)
+      shihabPlacementMode = 1;
       shihabTopPx = Math.max(MEHEDI_VIEWPORT_PAD, Math.round(mehediRect.top - mehediBarH - SHIHAB_OUTSIDE_GAP));
       let mehediDesiredRightX = Math.round(mehediRect.right);
       // Avoid covering YouTube's top-right account/notification buttons in Theater Mode
@@ -3206,8 +3456,9 @@
       const shihabMinRightX = Math.min(shihabViewportW - MEHEDI_VIEWPORT_PAD, (shihabUseCompact ? 56 : shihabFullBarW) + MEHEDI_VIEWPORT_PAD);
       shihabTranslateX = Math.min(shihabViewportW - MEHEDI_VIEWPORT_PAD, Math.max(shihabMinRightX, mehediDesiredRightX));
       shihabAnchorLeft = false;
-    } else if (shihabSpaceRight >= (shihabUseCompact ? 58 : shihabFullBarW) + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD) {
+    } else if (shihabSpaceRight >= shihabRightThreshold) {
       // 2) Outside TO THE RIGHT of the video's top-right corner (e.g. Instagram Reels, Facebook Reels, YouTube Shorts, TikTok)
+      shihabPlacementMode = 2;
       shihabTopPx = Math.round(
         Math.min(
           Math.max(MEHEDI_VIEWPORT_PAD, mehediRect.top),
@@ -3216,8 +3467,9 @@
       );
       shihabTranslateX = Math.round(mehediRect.right + SHIHAB_OUTSIDE_GAP);
       shihabAnchorLeft = true;
-    } else if (shihabSpaceRight >= 58) {
+    } else if (shihabSpaceRight >= (shihabSamePositionedVid && shihabLastPlacementMode === 3 ? 48 : 58)) {
       // 3) Narrow right margin: auto-compact pill sits 100% outside to the right of the video and expands leftward on hover
+      shihabPlacementMode = 3;
       shihabUseCompact = true;
       shihabTopPx = Math.round(
         Math.min(
@@ -3233,12 +3485,34 @@
       shihabAnchorLeft = false;
     } else {
       // 4) True 100vw x 100vh fullscreen or zero-margin edge-to-edge player: compact pill tucked at extreme top-right corner
+      shihabPlacementMode = 4;
       shihabUseCompact = true;
       shihabTopPx = mehediSpaceAbove >= 14
         ? 2
         : Math.max(MEHEDI_VIEWPORT_PAD, Math.round(mehediRect.top + MEHEDI_VIEWPORT_PAD));
       shihabTranslateX = shihabViewportW - MEHEDI_VIEWPORT_PAD;
       shihabAnchorLeft = false;
+    }
+
+    // 3px deadband on the same video eliminates subpixel/hover-control micro-jitter
+    if (
+      shihabSamePositionedVid &&
+      shihabPlacementMode === shihabLastPlacementMode &&
+      shihabUseCompact === shihabLastCompactState &&
+      Number.isFinite(shihabLastPosX) &&
+      Number.isFinite(shihabLastPosY) &&
+      Math.abs(shihabTranslateX - shihabLastPosX) <= 3 &&
+      Math.abs(shihabTopPx - shihabLastPosY) <= 3
+    ) {
+      shihabTranslateX = shihabLastPosX;
+      shihabTopPx = shihabLastPosY;
+    } else {
+      shihabLastPositionedVideoRef = shihabMakeWeakRef(shihabTargetVideo);
+      shihabLastPosX = shihabTranslateX;
+      shihabLastPosY = shihabTopPx;
+      shihabLastPlacementMode = shihabPlacementMode;
+      shihabLastCompactState = shihabUseCompact;
+      shihabLastAnchorLeft = shihabAnchorLeft;
     }
 
     shihabRefs.shihabWrap.classList.toggle("shihab-anchor-left", shihabAnchorLeft);
@@ -4255,8 +4529,24 @@
     }
     if (!shihabVideoResizeObserver && typeof ResizeObserver === "function") {
       try {
-        shihabVideoResizeObserver = new ResizeObserver(() => {
-          if (!mehediInstanceDisposed) shihabScheduleFloatingPanelRender(true);
+        shihabVideoResizeObserver = new ResizeObserver((shihabEntries) => {
+          if (mehediInstanceDisposed) return;
+          const shihabActiveTracked =
+            shihabReadWeakRef(mehediLockedDropdownVideoRef) ||
+            shihabReadWeakRef(shihabLastPositionedVideoRef) ||
+            shihabReadWeakRef(mehediHoveredVideoRef) ||
+            shihabReadWeakRef(mehediLastSelectedVideoRef);
+          if (shihabActiveTracked && Array.isArray(shihabEntries) && shihabEntries.length > 0) {
+            let shihabMatchesActive = false;
+            for (let i = 0; i < shihabEntries.length; i++) {
+              if (shihabEntries[i] && shihabEntries[i].target === shihabActiveTracked) {
+                shihabMatchesActive = true;
+                break;
+              }
+            }
+            if (!shihabMatchesActive) return;
+          }
+          shihabScheduleFloatingPanelRender(true);
         });
       } catch (_) {}
     }
@@ -4367,6 +4657,7 @@
       shihabSetDropdownOpen(false);
       mehediLockedDropdownVideoRef = null;
       shihabClearMenuPointerLockNow();
+      mehediResetOverlayAnchorCache();
       shihabPageHasDrmProtectedMedia = false;
       mehediDetectedDrmKeySystem = "";
       shihabStreamCacheVersion++;
@@ -4401,59 +4692,134 @@
       return;
     }
 
-    const mehediNowMs = Date.now();
-    const shihabCurHovered = shihabReadWeakRef(mehediHoveredVideoRef);
-    for (const shihabNode of mehediPath) {
-      if (shihabNode && shihabNode.tagName === "VIDEO") {
-        const mehediChanged = shihabCurHovered !== shihabNode;
-        if (!mehediChanged && (mehediNowMs - mehediLastPointerDeepCheckMs) < 120) {
-          return;
-        }
-        mehediLastPointerDeepCheckMs = mehediNowMs;
-        mehediHoveredVideoRef = shihabMakeWeakRef(shihabNode);
-        mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabNode);
-        shihabHoveredUntilMs = mehediNowMs + 6000;
-        shihabArmHoverExpiryTimer(shihabHoveredUntilMs);
-        mehediNotifyTopIfSubframeHovered();
-        mehediEnsureVideoUidAndInspect(shihabNode, false);
-        if (mehediChanged && !shihabReadWeakRef(mehediLockedDropdownVideoRef)) {
-          shihabSetDropdownOpen(false);
-        }
-        shihabRefreshBackgroundStreamsThrottled(false);
-        shihabScheduleFloatingPanelRender(!mehediChanged);
-        return;
-      }
+    // Never steal or move the pill while dropdown is open or pointer is parked on the pill itself
+    if (shihabDropdownOpen || mehediPointerInsideBar) {
+      return;
     }
 
-    // Shared 120ms throttle for BOTH pointerover and pointermove bounding-box hit-testing
-    if ((mehediNowMs - mehediLastPointerDeepCheckMs) < 120) {
+    const mehediNowMs = Date.now();
+    // Shared 140ms throttle for pointerover/pointermove hit-testing
+    if ((mehediNowMs - mehediLastPointerDeepCheckMs) < 140) {
       return;
     }
     mehediLastPointerDeepCheckMs = mehediNowMs;
+
     const mehediX = shihabPointerEv.clientX;
     const shihabY = shihabPointerEv.clientY;
-    if (typeof mehediX === "number" && typeof shihabY === "number") {
-      const mehediVideos = shihabCollectAllVideosDeep(document, []);
-      for (const shihabVid of mehediVideos) {
-        const mehediRect = mehediGetVisibleVideoRect(shihabVid);
-        if (!mehediRect) continue;
-        if (mehediX >= mehediRect.left && mehediX <= mehediRect.right &&
-            shihabY >= mehediRect.top && shihabY <= mehediRect.bottom) {
-          const mehediSwitched = shihabCurHovered !== shihabVid;
-          mehediHoveredVideoRef = shihabMakeWeakRef(shihabVid);
-          mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabVid);
+    const shihabCurAnchored =
+      shihabReadWeakRef(mehediHoveredVideoRef) ||
+      shihabReadWeakRef(shihabLastPositionedVideoRef) ||
+      shihabReadWeakRef(mehediLastSelectedVideoRef);
+
+    // Stability lock: if pointer is still inside the currently anchored visible video OR inside the
+    // 20px bridge corridor around its pill, keep the pill anchored stably — never dodge the cursor or jump to overlapping previews!
+    if (shihabCurAnchored && !mehediIsLikelyPreviewOrScrubberVideo(shihabCurAnchored)) {
+      const shihabCurRect = mehediGetVisibleVideoRect(shihabCurAnchored);
+      if (shihabCurRect && typeof mehediX === "number" && typeof shihabY === "number") {
+        const shihabInCurVideo =
+          mehediX >= shihabCurRect.left &&
+          mehediX <= shihabCurRect.right &&
+          shihabY >= shihabCurRect.top &&
+          shihabY <= shihabCurRect.bottom;
+        let shihabInPillBridge = false;
+        if (
+          !shihabInCurVideo &&
+          mehediShadowHost &&
+          mehediShadowHost.style.display !== "none" &&
+          shihabReadWeakRef(shihabLastPositionedVideoRef) === shihabCurAnchored &&
+          Number.isFinite(shihabLastPosX) &&
+          Number.isFinite(shihabLastPosY)
+        ) {
+          const shihabEstW = shihabLastCompactState ? 62 : shihabLastMeasuredFullBarW;
+          const shihabEstH = shihabLastMeasuredBarH;
+          const shihabPillL = shihabLastAnchorLeft ? shihabLastPosX : (shihabLastPosX - shihabEstW);
+          const shihabPillR = shihabLastAnchorLeft ? (shihabLastPosX + shihabEstW) : shihabLastPosX;
+          const shihabPad = 20;
+          if (
+            mehediX >= shihabPillL - shihabPad &&
+            mehediX <= shihabPillR + shihabPad &&
+            shihabY >= shihabLastPosY - shihabPad &&
+            shihabY <= shihabLastPosY + shihabEstH + shihabPad
+          ) {
+            shihabInPillBridge = true;
+          }
+        }
+        if (shihabInCurVideo || shihabInPillBridge) {
+          // Keep current video active silently; do NOT trigger reposition on mouse movement inside the same video or pill bridge!
+          mehediHoveredVideoRef = shihabMakeWeakRef(shihabCurAnchored);
+          mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabCurAnchored);
           shihabHoveredUntilMs = mehediNowMs + 6000;
           shihabArmHoverExpiryTimer(shihabHoveredUntilMs);
           mehediNotifyTopIfSubframeHovered();
-          mehediEnsureVideoUidAndInspect(shihabVid, false);
-          if (mehediSwitched && !shihabReadWeakRef(mehediLockedDropdownVideoRef)) {
-            shihabSetDropdownOpen(false);
-          }
-          shihabRefreshBackgroundStreamsThrottled(false);
-          shihabScheduleFloatingPanelRender(!mehediSwitched);
           return;
         }
       }
+    }
+
+    if (typeof mehediX !== "number" || typeof shihabY !== "number") {
+      return;
+    }
+
+    // Evaluate ALL visible non-preview videos containing the pointer instead of blindly grabbing DOM index 0!
+    const mehediVideos = shihabCollectAllVideosDeep(document, []);
+    let shihabBestHitVid = null;
+    let shihabBestHitPlaying = false;
+    let shihabBestHitArea = 0;
+    let shihabLargestPlayingAreaOnPage = 0;
+    let shihabLargestPlayingVidOnPage = null;
+
+    for (const shihabVid of mehediVideos) {
+      const mehediRect = mehediGetVisibleVideoRect(shihabVid);
+      if (!mehediRect) continue;
+      if (mehediIsLikelyPreviewOrScrubberVideo(shihabVid)) continue;
+      const shihabArea = mehediRect.width * mehediRect.height;
+      const shihabPlaying = !shihabVid.paused && !shihabVid.ended;
+      if (shihabPlaying && shihabArea > shihabLargestPlayingAreaOnPage) {
+        shihabLargestPlayingAreaOnPage = shihabArea;
+        shihabLargestPlayingVidOnPage = shihabVid;
+      }
+      if (mehediX >= mehediRect.left && mehediX <= mehediRect.right &&
+          shihabY >= mehediRect.top && shihabY <= mehediRect.bottom) {
+        const shihabIsBetter =
+          !shihabBestHitVid ||
+          (shihabPlaying && !shihabBestHitPlaying) ||
+          (shihabPlaying === shihabBestHitPlaying && shihabArea > shihabBestHitArea);
+        if (shihabIsBetter) {
+          shihabBestHitVid = shihabVid;
+          shihabBestHitPlaying = shihabPlaying;
+          shihabBestHitArea = shihabArea;
+        }
+      }
+    }
+
+    if (!shihabBestHitVid) {
+      return;
+    }
+
+    // Do NOT let a tiny paused preview/thumbnail video steal the pill away from a large actively playing video
+    if (
+      shihabLargestPlayingVidOnPage &&
+      shihabLargestPlayingVidOnPage !== shihabBestHitVid &&
+      !shihabBestHitPlaying &&
+      shihabLargestPlayingAreaOnPage >= shihabBestHitArea * 2.2
+    ) {
+      return;
+    }
+
+    const shihabCurHovered = shihabReadWeakRef(mehediHoveredVideoRef);
+    const mehediSwitched = shihabCurHovered !== shihabBestHitVid;
+    mehediHoveredVideoRef = shihabMakeWeakRef(shihabBestHitVid);
+    mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabBestHitVid);
+    shihabHoveredUntilMs = mehediNowMs + 6000;
+    shihabArmHoverExpiryTimer(shihabHoveredUntilMs);
+    mehediNotifyTopIfSubframeHovered();
+    if (mehediSwitched) {
+      mehediEnsureVideoUidAndInspect(shihabBestHitVid, false);
+      if (!shihabReadWeakRef(mehediLockedDropdownVideoRef)) {
+        shihabSetDropdownOpen(false);
+      }
+      shihabRefreshBackgroundStreamsThrottled(false);
+      shihabScheduleFloatingPanelRender(false);
     }
   }
 
@@ -4536,6 +4902,7 @@
     mehediPointerInsideBar = false;
     shihabSetDropdownOpen(false);
     shihabClearMenuPointerLockNow();
+    mehediResetOverlayAnchorCache();
     shihabHasHiddenVideoInDom = false;
     shihabLastRenderedMenuSig = "";
     shihabRenderedMenuRows = [];

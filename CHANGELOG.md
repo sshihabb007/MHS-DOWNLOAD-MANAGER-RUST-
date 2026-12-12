@@ -2,7 +2,21 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v2.0.0` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+> **Live GitHub Releases:** [All Releases (`v2.0.1` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+
+---
+
+## [v2.0.1] — 2026-12-12
+
+### Browser Extension Stability Fix (Facebook & Instagram)
+- **Rock-Solid Floating `"Download Video"` Button Anchoring (`extension/mehedi_content.js`)**:
+  - Added paint-order occlusion detection (`document.elementsFromPoint` with Shadow DOM host awareness) and ancestor `opacity`/`visibility`/`overflow` clipping so hidden/stacked Reels and occluded background Explore/Profile/Feed grid `<video>` tiles behind Instagram/Facebook modals can no longer hijack the pill or make it jump across the screen as the cursor moves.
+  - Filtered out moving seekbar/timeline/scrubber thumbnail preview `<video>` elements (both landscape and 9:16 portrait `pointer-events: none` previews) and added playing-video dominance so hovering controls never causes the pill to chase the mouse pointer.
+  - Locked `pointermove`/`pointerover` hit-testing inside the currently anchored video and added a `20px` bridge corridor across the gap between the video and the pill so approaching the button never triggers repositions or causes it to dodge away to an adjacent feed card.
+  - Mounted the non-fullscreen closed Shadow DOM host on `document.documentElement` (`<html>`) instead of `document.body`, added `10px` placement-mode hysteresis + a `3px` same-video deadband, restricted `ResizeObserver` callbacks to the active tracked video, and reset anchor caches cleanly on SPA navigation, close, and dispose.
+- **Version Sync & CI Test Reliability (`Cargo.toml`, `extension/*`, `mhs-servers`)**:
+  - Synchronized workspace binaries, Win32 manifests, UI titles, torrent labels, and Chromium/Firefox MV3 extension manifests to **`v2.0.1`**.
+  - Resolved Windows 8.3 short-path (`RUNNER~1`) canonicalization in `sec04_host_origin_pinning_options_pna_and_payload_limits` so GitHub Actions `windows-latest` CI builds, `SEC-11` audits, and SLSA Build Provenance attestations run cleanly end-to-end.
 
 ---
 

@@ -32,7 +32,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const shihabPairStatusMsg = document.getElementById("shihabPairStatusMsg");
   const shihabHideFullscreenChk = document.getElementById("shihabHideFullscreenChk");
   let mehediLatestReleaseUrl = "";
-  const mehediExtVersion = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.0.0";
+  const mehediExtVersion = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.0.1";
 
   function shihabHandleSendDownloadAck(shihabAck) {
     if (shihabAck && shihabAck.ok === true) {

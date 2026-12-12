@@ -335,10 +335,11 @@ jobs:
           }
           [System.IO.File]::WriteAllText((Join-Path $PWD "release-dist\SHA256SUMS.txt"), ($ShaLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
+          $RepoSlug = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) { $env:GITHUB_REPOSITORY.Trim() } else { "sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-" }
           $NotesLines = @(
             "## MHS Download Manager $TagVer — Official Windows x64 Release (Mehedi Hasan Shihab)",
             "",
-            "> **All Releases (Reverse Chronological — Newest First):** View all installers, changelogs, and bug fixes on the [**GitHub Releases page**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases) or in [**CHANGELOG.md**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/blob/main/CHANGELOG.md).",
+            "> **All Releases (Reverse Chronological — Newest First):** View all installers, changelogs, and bug fixes on the [**GitHub Releases page**](https://github.com/$RepoSlug/releases) or in [**CHANGELOG.md**](https://github.com/$RepoSlug/blob/main/CHANGELOG.md).",
             "",
             "### Release Downloads",
             "- **``$SetupExeName``** *(Recommended)* — Official Windows x64 Setup Installer. Installs ``mdm.exe``, dedicated ``Uninstall.exe``, shortcuts, Native Messaging host, and keeps the ready-to-load **``extension\``** folder directly inside your installation directory (``<InstallDir>\extension``).",
@@ -396,7 +397,7 @@ jobs:
               if ($SecVer -ne $TagVer) {
                 $NotesLines += ""
                 $NotesLines += "<details>"
-                $NotesLines += "<summary><strong>$SecHeaderLine</strong> — View full features & bug fixes (<a href=`"https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/$SecVer`">$SecVer downloads</a>)</summary>"
+                $NotesLines += "<summary><strong>$SecHeaderLine</strong> — View full features & bug fixes (<a href=`"https://github.com/$RepoSlug/releases/tag/$SecVer`">$SecVer downloads</a>)</summary>"
                 $NotesLines += ""
                 $NotesLines += $SecBody
                 $NotesLines += ""

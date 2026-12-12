@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use mhs_app::{AppKernel, UiEvent};
 use mhs_core::compute_chromium_unpacked_ext_id;
+use mhs_core::path_safety::strip_verbatim_prefix;
 use mhs_net::LoopbackPolicy;
 use mhs_servers::bridge_http::{
     BridgeHooks, BridgeServerHandle, BridgeServerOptions, MAX_CONCURRENT_BRIDGE_CONNECTIONS,
@@ -19,7 +20,7 @@ use mhs_servers::native_host::{
     run_native_messaging_loop_with_io,
 };
 use mhs_storage::{SecretsVault, StateStore};
-use mhs_win32::{acquire_installer_mutex, is_handle_inheritable};
+use mhs_win32::{acquire_installer_mutex, get_long_path_no_verbatim, is_handle_inheritable};
 use reqwest::Method;
 use serde_json::{Value, json};
 use socket2::SockRef;
@@ -414,7 +415,10 @@ async fn sec04_host_origin_pinning_options_pna_and_payload_limits() {
 
     let ext_dir = tmp.path().join("extension");
     std::fs::create_dir_all(&ext_dir).expect("create extension dir");
-    let computed_dir_id = compute_chromium_unpacked_ext_id(&ext_dir.to_string_lossy());
+    let resolved_ext_dir = get_long_path_no_verbatim(&ext_dir).unwrap_or_else(|_| ext_dir.clone());
+    let computed_dir_id = compute_chromium_unpacked_ext_id(strip_verbatim_prefix(
+        &resolved_ext_dir.to_string_lossy(),
+    ));
 
     // Write com.shihab.mehedi.idm.json in store.base_dir() pinning `pinned_manifest_id`.
     let manifest_path = store.base_dir().join("com.shihab.mehedi.idm.json");

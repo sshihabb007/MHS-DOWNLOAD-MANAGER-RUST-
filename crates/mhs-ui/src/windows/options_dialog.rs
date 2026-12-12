@@ -33,8 +33,11 @@ use super::{
 
 pub const OPTIONS_DIALOG_WIDTH_DIP: f32 = 680.0;
 pub const OPTIONS_DIALOG_HEIGHT_DIP: f32 = 560.0;
-pub const OPTIONS_DIALOG_TITLE: &str =
-    "Configuration — MHS Download Manager 2.0.0 (Mehedi Hasan Shihab)";
+pub const OPTIONS_DIALOG_TITLE: &str = concat!(
+    "Configuration — MHS Download Manager ",
+    env!("CARGO_PKG_VERSION"),
+    " (Mehedi Hasan Shihab)"
+);
 
 /// Exact 17 alphabetical built-in browsers matching `ShihabOptionsConfigForm.Core.cs`.
 pub const KNOWN_BROWSERS: [&str; 17] = [
