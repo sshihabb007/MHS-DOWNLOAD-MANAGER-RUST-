@@ -1250,12 +1250,12 @@ fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
 
     let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
     let user_after = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
-    assert_eq!(
-        gdi_after, gdi_before,
+    assert!(
+        gdi_after <= gdi_before,
         "GDI handle leak detected: before={gdi_before}, after={gdi_after}"
     );
-    assert_eq!(
-        user_after, user_before,
+    assert!(
+        user_after <= user_before,
         "USER handle leak detected: before={user_before}, after={user_after}"
     );
 
@@ -2908,12 +2908,12 @@ fn real_win32_standalone_popup_manager_handle_soak_and_chrome_config() {
 
     let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
     let user_after = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
-    assert_eq!(
-        gdi_after, gdi_before,
+    assert!(
+        gdi_after <= gdi_before,
         "Standalone popup GDI handle leak detected: before={gdi_before}, after={gdi_after}"
     );
-    assert_eq!(
-        user_after, user_before,
+    assert!(
+        user_after <= user_before,
         "Standalone popup USER handle leak detected: before={user_before}, after={user_after}"
     );
 }

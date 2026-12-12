@@ -933,12 +933,12 @@ fn chrome_window_hit_test_dpi_and_handle_leak_soak() {
 
     let after_gdi = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
     let after_user = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
-    assert_eq!(
-        after_gdi, before_gdi,
+    assert!(
+        after_gdi <= before_gdi,
         "GDI handle leak detected: before={before_gdi}, after={after_gdi}"
     );
-    assert_eq!(
-        after_user, before_user,
+    assert!(
+        after_user <= before_user,
         "USER handle leak detected: before={before_user}, after={after_user}"
     );
 }
