@@ -1284,19 +1284,21 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mhs-app"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "arc-swap",
  "chrono",
  "mhs-core",
  "mhs-engine",
  "mhs-media",
+ "mhs-muxer",
  "mhs-net",
  "mhs-storage",
  "mhs-torrent",
  "mhs-win32",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1307,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-core"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "bitflags",
  "chrono",
@@ -1327,10 +1329,11 @@ dependencies = [
 
 [[package]]
 name = "mhs-desktop"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "mhs-app",
  "mhs-core",
+ "mhs-media",
  "mhs-servers",
  "mhs-storage",
  "mhs-ui",
@@ -1340,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-engine"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1370,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-media"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1397,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-muxer"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1413,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-net"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1439,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-servers"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aes",
  "axum",
@@ -1474,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-setup"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "mhs-win32",
  "tempfile",
@@ -1484,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-storage"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1506,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-torrent"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1529,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-ui"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -1548,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-uninstall"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "mhs-win32",
  "tempfile",
@@ -1557,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "mhs-win32"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "tempfile",
  "thiserror",

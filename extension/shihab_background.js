@@ -3296,11 +3296,34 @@ async function shihabSyncDesktopConfiguration(mehediAllowRecentCache) {
   }
 }
 
+async function shihabInjectScriptWithFrame0Fallback(shihabTabId, shihabFiles, shihabWorld) {
+  const shihabBuildOpts = (shihabAllFrames) => {
+    const shihabOpts = {
+      target: { tabId: shihabTabId, allFrames: shihabAllFrames },
+      files: shihabFiles
+    };
+    if (shihabWorld) {
+      shihabOpts.world = shihabWorld;
+    }
+    return shihabOpts;
+  };
+  try {
+    await chrome.scripting.executeScript(shihabBuildOpts(true));
+  } catch (_) {
+    try {
+      await chrome.scripting.executeScript(shihabBuildOpts(false));
+    } catch (_) {}
+  }
+}
+
 async function shihabInjectContentScriptIntoExistingTabs() {
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+    return;
+  }
   try {
     const mehediTabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
     const shihabCandidates = mehediTabs.filter(
-      (t) => t && typeof t.id === "number" && t.id >= 0 && !t.discarded
+      (t) => t && typeof t.id === "number" && t.id >= 0 && !t.discarded && typeof t.url === "string" && /^https?:\/\//i.test(t.url)
     );
     const SHIHAB_INJECT_CONCURRENCY = 8;
     let shihabCursor = 0;
@@ -3320,15 +3343,10 @@ async function shihabInjectContentScriptIntoExistingTabs() {
         if (mehediAlreadyAlive) {
           continue;
         }
-        chrome.scripting.executeScript({
-          target: { tabId: shihabTab.id, allFrames: true },
-          world: "MAIN",
-          files: ["mehedi_page_hook.js"]
-        }).catch(() => {});
-        chrome.scripting.executeScript({
-          target: { tabId: shihabTab.id, allFrames: true },
-          files: ["mehedi_content.js"]
-        }).catch(() => {});
+        await Promise.allSettled([
+          shihabInjectScriptWithFrame0Fallback(shihabTab.id, ["mehedi_page_hook.js"], "MAIN"),
+          shihabInjectScriptWithFrame0Fallback(shihabTab.id, ["mehedi_content.js"], null)
+        ]);
       }
     };
     const shihabWorkers = [];
@@ -4152,6 +4170,7 @@ chrome.runtime.onStartup.addListener(() => {
   mehediInstallContextMenus();
   shihabSyncDesktopConfiguration(true);
   shihabCheckLatestReleaseFromGitHubWeb(false).catch(() => {});
+  shihabInjectContentScriptIntoExistingTabs();
 });
 
 chrome.tabs.onCreated.addListener((shihabNewTab) => {
@@ -5524,7 +5543,7 @@ function shihabPersistStoredUpdateState() {
 }
 
 function shihabComputeEffectiveUpdateNotice(desktopPing) {
-  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.0.1";
+  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.1.0";
   const st = shihabRuntimeState.shihabUpdateState || {};
   let bestVer = shihabNormalizeVersion(st.latestVersion || "");
   let bestUrl = (st.latestHtmlUrl && SHIHAB_PINNED_RELEASE_URL_RX.test(st.latestHtmlUrl))

@@ -150,6 +150,10 @@
   let shihabPointerReleaseTimerId = null;
   let shihabDeferredMenuRender = false;
   let shihabHasHiddenVideoInDom = false;
+  let shihabHiddenVideoRetryTimerId = null;
+  let shihabHiddenVideoRetryCount = 0;
+  const SHIHAB_HIDDEN_VIDEO_RETRY_MS = 400;
+  const SHIHAB_MAX_HIDDEN_VIDEO_RETRIES = 30;
   let mehediHoveredVideoRef = null;
   let mehediLastSelectedVideoRef = null;
   let shihabHoveredUntilMs = 0;
@@ -563,7 +567,7 @@
       if (shihabEvent.source && shihabEvent.source !== window) {
         mehediSubframeHoveredUntilMs = Date.now() + 4500;
         if (!mehediPointerInsideBar && !shihabDropdownOpen && mehediShadowHost && mehediShadowHost.style.display !== "none") {
-          mehediShadowHost.style.display = "none";
+          shihabSetHostDisplay(false);
         }
         if (shihabSubframeExpireTimerId) clearTimeout(shihabSubframeExpireTimerId);
         shihabSubframeExpireTimerId = setTimeout(() => {
@@ -2168,12 +2172,18 @@
   function mehediIsLikelyPreviewOrScrubberVideo(shihabVid) {
     if (!shihabVid || !shihabVid.isConnected) return true;
     try {
-      if (typeof shihabVid.closest === "function" && shihabVid.closest(
-        '[role="slider"], [role="tooltip"], [aria-label*="seek" i], [aria-label*="timeline" i], [aria-label*="progress" i], [data-testid*="scrub" i], [data-testid*="preview" i]'
-      )) {
+      if (typeof shihabVid.closest === "function" && shihabVid.closest('[role="slider"], [role="tooltip"]')) {
         return true;
       }
       const shihabRect = shihabVid.getBoundingClientRect();
+      if (shihabRect.width >= 300 && shihabRect.height >= 200) {
+        return false;
+      }
+      if (typeof shihabVid.closest === "function" && shihabVid.closest(
+        '[aria-label*="seek" i], [aria-label*="timeline" i], [aria-label*="progress" i], [data-testid*="scrub" i], [data-testid*="preview" i]'
+      )) {
+        return true;
+      }
       const mehediMinDim = Math.min(shihabRect.width, shihabRect.height);
       const shihabMaxDim = Math.max(shihabRect.width, shihabRect.height);
       if (shihabVid.paused && mehediMinDim <= 180 && shihabMaxDim <= 300) {
@@ -2183,6 +2193,63 @@
         }
       }
     } catch (_) {}
+    return false;
+  }
+
+  function mehediIsElementStyleVisible(shihabStyle) {
+    if (!shihabStyle) return false;
+    if (
+      shihabStyle.display === "none" ||
+      shihabStyle.visibility === "hidden" ||
+      shihabStyle.visibility === "collapse"
+    ) {
+      return false;
+    }
+    const shihabOp = parseFloat(shihabStyle.opacity || "1");
+    return Number.isFinite(shihabOp) && shihabOp >= 0.05;
+  }
+
+  function mehediIsElementChainVisible(shihabEl, shihabMaxDepth = 14) {
+    if (!shihabEl || !shihabEl.isConnected) return false;
+    let shihabCur = shihabEl;
+    let shihabDepth = 0;
+    while (shihabCur && shihabCur !== document.documentElement && shihabDepth < shihabMaxDepth) {
+      const shihabStyle = window.getComputedStyle(shihabCur);
+      if (!mehediIsElementStyleVisible(shihabStyle)) {
+        return false;
+      }
+      shihabCur = shihabCur.parentElement;
+      shihabDepth++;
+    }
+    return true;
+  }
+
+  function mehediHasVisibleVideoAtPoint(shihabContainer, shihabExcludeVid, mehediPx, shihabPy) {
+    if (!shihabContainer || typeof shihabContainer.querySelectorAll !== "function") {
+      return false;
+    }
+    const shihabVids = shihabContainer.querySelectorAll("video");
+    for (let i = 0; i < shihabVids.length; i++) {
+      const shihabCandidate = shihabVids[i];
+      if (!shihabCandidate || shihabCandidate === shihabExcludeVid || !shihabCandidate.isConnected) {
+        continue;
+      }
+      const shihabRect = shihabCandidate.getBoundingClientRect();
+      if (shihabRect.width < 120 || shihabRect.height < 70) {
+        continue;
+      }
+      if (
+        mehediPx < shihabRect.left ||
+        mehediPx > shihabRect.right ||
+        shihabPy < shihabRect.top ||
+        shihabPy > shihabRect.bottom
+      ) {
+        continue;
+      }
+      if (mehediIsElementChainVisible(shihabCandidate, 14) && !mehediIsLikelyPreviewOrScrubberVideo(shihabCandidate)) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -2206,7 +2273,7 @@
       }
       const mehediTag = shihabEl.tagName ? shihabEl.tagName.toUpperCase() : "";
       if (mehediTag === "VIDEO") {
-        if (!mehediIsLikelyPreviewOrScrubberVideo(shihabEl)) {
+        if (!mehediIsLikelyPreviewOrScrubberVideo(shihabEl) && mehediIsElementChainVisible(shihabEl, 14)) {
           return true;
         }
         continue;
@@ -2225,26 +2292,31 @@
         continue;
       }
       const shihabElStyle = window.getComputedStyle(shihabEl);
-      if (!shihabElStyle || shihabElStyle.visibility === "hidden" || shihabElStyle.visibility === "collapse") {
+      if (!mehediIsElementStyleVisible(shihabElStyle)) {
         continue;
       }
       const shihabOpacity = parseFloat(shihabElStyle.opacity || "1");
-      if (!Number.isFinite(shihabOpacity) || shihabOpacity < 0.05) {
-        continue;
-      }
       const shihabAlpha = mehediGetOpaqueColorAlpha(shihabElStyle.backgroundColor) * shihabOpacity;
       const shihabIsDialog =
         (typeof shihabEl.getAttribute === "function") &&
         (shihabEl.getAttribute("role") === "dialog" || shihabEl.getAttribute("aria-modal") === "true");
       if (shihabIsDialog) {
-        if (shihabAlpha >= 0.5 || (typeof shihabEl.querySelector === "function" && shihabEl.querySelector("video"))) {
+        if (shihabAlpha >= 0.5 || mehediHasVisibleVideoAtPoint(shihabEl, shihabVid, mehediPx, shihabPy)) {
           return true;
         }
         continue;
       }
       const shihabBgImg = shihabElStyle.backgroundImage || "none";
       if (shihabAlpha >= 0.85 && shihabBgImg === "none") {
-        return true;
+        const shihabActivelyPlayingMain =
+          !shihabVid.paused &&
+          !shihabVid.ended &&
+          Number(shihabVid.readyState || 0) >= 2 &&
+          shihabVisRect.width >= 200 &&
+          shihabVisRect.height >= 120;
+        if (!shihabActivelyPlayingMain) {
+          return true;
+        }
       }
     }
     return false;
@@ -2288,7 +2360,7 @@
       return null;
     }
     const mehediStyle = window.getComputedStyle(shihabVid);
-    if (mehediStyle.display === "none" || mehediStyle.visibility === "hidden" || mehediStyle.visibility === "collapse" || parseFloat(mehediStyle.opacity || "1") < 0.05) {
+    if (!mehediIsElementStyleVisible(mehediStyle)) {
       return null;
     }
 
@@ -2301,25 +2373,27 @@
     let shihabDepth = 0;
     while (shihabAnc && shihabAnc !== document.body && shihabAnc !== document.documentElement && shihabDepth < 14) {
       const shihabAncStyle = window.getComputedStyle(shihabAnc);
-      if (shihabAncStyle.display === "none" || shihabAncStyle.visibility === "hidden" || shihabAncStyle.visibility === "collapse" || parseFloat(shihabAncStyle.opacity || "1") < 0.05) {
+      if (!mehediIsElementStyleVisible(shihabAncStyle)) {
         return null;
       }
-      const shihabOvX = shihabAncStyle.overflowX || shihabAncStyle.overflow || "";
-      const shihabOvY = shihabAncStyle.overflowY || shihabAncStyle.overflow || "";
-      const mehediClipsX = shihabOvX === "hidden" || shihabOvX === "clip" || shihabOvX === "scroll" || shihabOvX === "auto";
-      const mehediClipsY = shihabOvY === "hidden" || shihabOvY === "clip" || shihabOvY === "scroll" || shihabOvY === "auto";
-      if (mehediClipsX || mehediClipsY) {
-        const shihabAncRect = shihabAnc.getBoundingClientRect();
-        if (mehediClipsX) {
-          mehediVisLeft = Math.max(mehediVisLeft, shihabAncRect.left);
-          mehediVisRight = Math.min(mehediVisRight, shihabAncRect.right);
-        }
-        if (mehediClipsY) {
-          mehediVisTop = Math.max(mehediVisTop, shihabAncRect.top);
-          mehediVisBottom = Math.min(mehediVisBottom, shihabAncRect.bottom);
-        }
-        if (mehediVisRight - mehediVisLeft < 120 || mehediVisBottom - mehediVisTop < 70) {
-          return null;
+      if (shihabAncStyle.display !== "contents") {
+        const shihabOvX = shihabAncStyle.overflowX || shihabAncStyle.overflow || "";
+        const shihabOvY = shihabAncStyle.overflowY || shihabAncStyle.overflow || "";
+        const mehediClipsX = shihabOvX === "hidden" || shihabOvX === "clip" || shihabOvX === "scroll" || shihabOvX === "auto";
+        const mehediClipsY = shihabOvY === "hidden" || shihabOvY === "clip" || shihabOvY === "scroll" || shihabOvY === "auto";
+        if (mehediClipsX || mehediClipsY) {
+          const shihabAncRect = shihabAnc.getBoundingClientRect();
+          if (mehediClipsX) {
+            mehediVisLeft = Math.max(mehediVisLeft, shihabAncRect.left);
+            mehediVisRight = Math.min(mehediVisRight, shihabAncRect.right);
+          }
+          if (mehediClipsY) {
+            mehediVisTop = Math.max(mehediVisTop, shihabAncRect.top);
+            mehediVisBottom = Math.min(mehediVisBottom, shihabAncRect.bottom);
+          }
+          if (mehediVisRight - mehediVisLeft < 120 || mehediVisBottom - mehediVisTop < 70) {
+            return null;
+          }
         }
       }
       shihabAnc = shihabAnc.parentElement;
@@ -2621,6 +2695,31 @@
     }
   }
 
+  function shihabSetHostDisplay(shihabVisible) {
+    if (!mehediShadowHost) return;
+    const shihabVal = shihabVisible ? "block" : "none";
+    if (
+      mehediShadowHost.style.display !== shihabVal ||
+      mehediShadowHost.style.getPropertyPriority("display") !== "important"
+    ) {
+      mehediShadowHost.style.setProperty("display", shihabVal, "important");
+    }
+    if (shihabVisible) {
+      if (
+        mehediShadowHost.style.visibility !== "visible" ||
+        mehediShadowHost.style.getPropertyPriority("visibility") !== "important"
+      ) {
+        mehediShadowHost.style.setProperty("visibility", "visible", "important");
+      }
+      if (
+        mehediShadowHost.style.opacity !== "1" ||
+        mehediShadowHost.style.getPropertyPriority("opacity") !== "important"
+      ) {
+        mehediShadowHost.style.setProperty("opacity", "1", "important");
+      }
+    }
+  }
+
   function shihabVerifyActiveSingletonOwnership() {
     if (mehediInstanceDisposed || !shihabIsExtensionContextAlive()) {
       mehediDisposeCurrentInstance();
@@ -2661,11 +2760,11 @@
     if (!mehediShadowHost) {
       shihabSweepForeignHostElements(null);
 
-      mehediShadowHost = document.createElement("div");
+      mehediShadowHost = document.createElement("mhs-video-panel");
       mehediShadowHost.id = SHIHAB_HOST_ID;
       mehediShadowHost.setAttribute(SHIHAB_HOST_ATTR, shihabInstanceToken);
       mehediShadowHost.style.cssText =
-        "position:fixed !important;top:0 !important;left:0 !important;width:0 !important;height:0 !important;overflow:visible !important;z-index:2147483647 !important;pointer-events:auto !important;margin:0 !important;padding:0 !important;border:0 !important;display:none;will-change:transform;";
+        "position:fixed !important;top:0 !important;left:0 !important;width:0 !important;height:0 !important;overflow:visible !important;z-index:2147483647 !important;pointer-events:auto !important;margin:0 !important;padding:0 !important;border:0 !important;display:none !important;visibility:visible !important;opacity:1 !important;will-change:transform;";
 
       const shihabShadow = mehediShadowHost.attachShadow({ mode: "closed" });
 
@@ -3116,7 +3215,7 @@
         shihabSetDropdownOpen(false);
         mehediLockedDropdownVideoRef = null;
         mehediResetOverlayAnchorCache();
-        mehediShadowHost.style.display = "none";
+        shihabSetHostDisplay(false);
       });
     }
 
@@ -3285,12 +3384,63 @@
     shihabScheduleFloatingPanelRender(true);
   }
 
+  function shihabClearHiddenVideoRetryTimer() {
+    if (shihabHiddenVideoRetryTimerId) {
+      clearTimeout(shihabHiddenVideoRetryTimerId);
+      shihabHiddenVideoRetryTimerId = null;
+    }
+  }
+
+  function shihabEnsureHiddenVideoRetryScheduled() {
+    if (
+      mehediInstanceDisposed ||
+      !mehediShowFloatingBar ||
+      (shihabPanelDismissedUrl && shihabPanelDismissedUrl === location.href) ||
+      !shihabHasHiddenVideoInDom ||
+      document.hidden ||
+      (mehediShadowHost && mehediShadowHost.style.display !== "none") ||
+      shihabHiddenVideoRetryCount >= SHIHAB_MAX_HIDDEN_VIDEO_RETRIES ||
+      shihabHiddenVideoRetryTimerId
+    ) {
+      return;
+    }
+    shihabHiddenVideoRetryTimerId = setTimeout(() => {
+      shihabHiddenVideoRetryTimerId = null;
+      if (
+        mehediInstanceDisposed ||
+        !shihabHasHiddenVideoInDom ||
+        document.hidden ||
+        (mehediShadowHost && mehediShadowHost.style.display !== "none")
+      ) {
+        return;
+      }
+      shihabHiddenVideoRetryCount++;
+      shihabScheduleFloatingPanelRender(false);
+    }, SHIHAB_HIDDEN_VIDEO_RETRY_MS);
+  }
+
+  function shihabOnVisibilityOrMotionRecovery() {
+    if (
+      mehediInstanceDisposed ||
+      document.hidden ||
+      (!shihabHasHiddenVideoInDom && mehediShadowHost && mehediShadowHost.style.display !== "none") ||
+      !shihabHasAnyVideoInFrame()
+    ) {
+      return;
+    }
+    shihabHiddenVideoRetryCount = 0;
+    shihabScheduleFloatingPanelRender(false);
+  }
+
   function shihabRenderFloatingIdmVideoPanel(shihabPositionOnly) {
     shihabLastRenderAtMs = Date.now();
     if (!shihabVerifyActiveSingletonOwnership()) return;
 
     if (location.href !== mehediLastObservedPageHref) {
       mehediLastObservedPageHref = location.href;
+      shihabPanelDismissedUrl = "";
+      shihabHiddenVideoRetryCount = 0;
+      shihabClearHiddenVideoRetryTimer();
       shihabSetDropdownOpen(false);
       mehediLockedDropdownVideoRef = null;
       shihabClearMenuPointerLockNow();
@@ -3308,21 +3458,21 @@
     // Prevent tiny ad/tracker iframes from spawning duplicate icons; NEVER hide a real movie/embed player iframe when top frame only has a smaller banner video!
     if (window !== window.top) {
       if (window.innerWidth < 220 || window.innerHeight < 130) {
-        if (mehediShadowHost) mehediShadowHost.style.display = "none";
+        shihabSetHostDisplay(false);
         return;
       }
     } else if (Date.now() < mehediSubframeHoveredUntilMs && !mehediPointerInsideBar && !shihabDropdownOpen) {
-      if (mehediShadowHost) mehediShadowHost.style.display = "none";
+      shihabSetHostDisplay(false);
       return;
     }
 
     if (!mehediShowFloatingBar || (shihabPanelDismissedUrl && shihabPanelDismissedUrl === location.href)) {
-      if (mehediShadowHost) mehediShadowHost.style.display = "none";
+      shihabSetHostDisplay(false);
       return;
     }
 
     if (shihabHideVideoInFullscreen && (document.fullscreenElement || document.webkitFullscreenElement)) {
-      if (mehediShadowHost) mehediShadowHost.style.display = "none";
+      shihabSetHostDisplay(false);
       return;
     }
 
@@ -3330,11 +3480,12 @@
     const shihabTargetVideo = shihabFoundTarget.video;
     const mehediRect = shihabFoundTarget.rect;
     if (!shihabTargetVideo || !mehediRect) {
-      if (mehediShadowHost) mehediShadowHost.style.display = "none";
+      shihabSetHostDisplay(false);
       mehediResetOverlayAnchorCache();
       if (window === window.top) {
         shihabLastNotifiedTopActiveKey = "";
       }
+      shihabEnsureHiddenVideoRetryScheduled();
       return;
     }
 
@@ -3348,7 +3499,7 @@
         Date.now() >= shihabHoveredUntilMs &&
         !shihabDropdownOpen
       ) {
-        if (mehediShadowHost) mehediShadowHost.style.display = "none";
+        shihabSetHostDisplay(false);
         return;
       }
     }
@@ -3383,10 +3534,18 @@
       shihabStreamCacheVersion !== shihabLastDataStreamVersion;
 
     if (shihabNeedsDataUpdate) {
-      const shihabStreams = shihabCollectMediaFromDomAndSniffer(shihabTargetVideo);
-      mehediAppendGoogleDriveSharedVideoStreamIfApplicable(shihabStreams, shihabTargetVideo);
-      shihabCachedTargetStreams = shihabStreams;
-      shihabCachedSnifferRows = shihabBuildStreamSnifferEntries(shihabStreams);
+      try {
+        const shihabNextStreams = shihabCollectMediaFromDomAndSniffer(shihabTargetVideo);
+        mehediAppendGoogleDriveSharedVideoStreamIfApplicable(shihabNextStreams, shihabTargetVideo);
+        const shihabNextRows = shihabBuildStreamSnifferEntries(shihabNextStreams);
+        shihabCachedTargetStreams = shihabNextStreams;
+        shihabCachedSnifferRows = shihabNextRows;
+      } catch (_) {
+        if (shihabTargetVideo !== shihabPrevDataVid) {
+          shihabCachedTargetStreams = [];
+          shihabCachedSnifferRows = [];
+        }
+      }
       shihabLastDataTargetVideoRef = shihabMakeWeakRef(shihabTargetVideo);
       shihabLastDataStreamVersion = shihabStreamCacheVersion;
 
@@ -3406,9 +3565,9 @@
     const SHIHAB_OUTSIDE_GAP = 5;
     const MEHEDI_VIEWPORT_PAD = 4;
 
-    if (mehediHost.style.display !== "block") {
-      mehediHost.style.display = "block";
-    }
+    shihabHiddenVideoRetryCount = 0;
+    shihabClearHiddenVideoRetryTimer();
+    shihabSetHostDisplay(true);
 
     // Measure pill dimensions ONCE after initial mount instead of calling getBoundingClientRect() on every scroll frame!
     if (!shihabBarDimensionsMeasured) {
@@ -3427,13 +3586,28 @@
     const mehediSpaceAbove = mehediRect.top;
     const shihabSpaceRight = shihabViewportW - mehediRect.right;
 
-    let shihabTopPx = MEHEDI_VIEWPORT_PAD;
+    const shihabIsYtHost = (location.hostname || "").toLowerCase().includes("youtube.com");
+    let shihabTopSafePad = MEHEDI_VIEWPORT_PAD;
+    if (shihabIsYtHost && !document.fullscreenElement && !document.webkitFullscreenElement) {
+      const shihabMasthead = document.getElementById("masthead-container");
+      if (shihabMasthead) {
+        const shihabMastheadRect = shihabMasthead.getBoundingClientRect();
+        if (shihabMastheadRect.height > 20 && shihabMastheadRect.bottom > 0 && shihabMastheadRect.top <= 4) {
+          shihabTopSafePad = Math.min(
+            Math.max(MEHEDI_VIEWPORT_PAD, mehediViewportH - mehediBarH - MEHEDI_VIEWPORT_PAD),
+            Math.min(96, Math.max(MEHEDI_VIEWPORT_PAD, Math.ceil(shihabMastheadRect.bottom) + MEHEDI_VIEWPORT_PAD))
+          );
+        }
+      }
+    }
+    const shihabMaxTopPx = Math.max(MEHEDI_VIEWPORT_PAD, mehediViewportH - mehediBarH - MEHEDI_VIEWPORT_PAD);
+    let shihabTopPx = Math.min(shihabMaxTopPx, shihabTopSafePad);
     let shihabTranslateX = shihabViewportW - MEHEDI_VIEWPORT_PAD;
     let shihabAnchorLeft = false;
     let shihabUseCompact = Boolean(mehediPanelMiniMode);
 
     const shihabSamePositionedVid = shihabReadWeakRef(shihabLastPositionedVideoRef) === shihabTargetVideo;
-    const shihabAboveNeeded = mehediBarH + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD;
+    const shihabAboveNeeded = mehediBarH + SHIHAB_OUTSIDE_GAP + shihabTopSafePad;
     const shihabRightFullNeeded = (shihabUseCompact ? 58 : shihabFullBarW) + SHIHAB_OUTSIDE_GAP + MEHEDI_VIEWPORT_PAD;
     // Small 10px hysteresis prevents 1-2px hover/control bar layout shifts from flipping placement modes
     const shihabAboveThreshold = shihabSamePositionedVid && shihabLastPlacementMode === 1
@@ -3447,10 +3621,10 @@
     if (mehediSpaceAbove >= shihabAboveThreshold) {
       // 1) Outside ABOVE the top-right corner of the video (0% overlap with video)
       shihabPlacementMode = 1;
-      shihabTopPx = Math.max(MEHEDI_VIEWPORT_PAD, Math.round(mehediRect.top - mehediBarH - SHIHAB_OUTSIDE_GAP));
+      shihabTopPx = Math.min(shihabMaxTopPx, Math.max(shihabTopSafePad, Math.round(mehediRect.top - mehediBarH - SHIHAB_OUTSIDE_GAP)));
       let mehediDesiredRightX = Math.round(mehediRect.right);
       // Avoid covering YouTube's top-right account/notification buttons in Theater Mode
-      if ((location.hostname || "").toLowerCase().includes("youtube.com") && shihabTopPx < 56 && shihabSpaceRight < 40) {
+      if (shihabIsYtHost && shihabTopPx < 56 && shihabSpaceRight < 40) {
         mehediDesiredRightX = Math.min(mehediDesiredRightX, shihabViewportW - 168);
       }
       const shihabMinRightX = Math.min(shihabViewportW - MEHEDI_VIEWPORT_PAD, (shihabUseCompact ? 56 : shihabFullBarW) + MEHEDI_VIEWPORT_PAD);
@@ -3459,10 +3633,13 @@
     } else if (shihabSpaceRight >= shihabRightThreshold) {
       // 2) Outside TO THE RIGHT of the video's top-right corner (e.g. Instagram Reels, Facebook Reels, YouTube Shorts, TikTok)
       shihabPlacementMode = 2;
-      shihabTopPx = Math.round(
-        Math.min(
-          Math.max(MEHEDI_VIEWPORT_PAD, mehediRect.top),
-          Math.max(MEHEDI_VIEWPORT_PAD, mehediRect.bottom - mehediBarH - MEHEDI_VIEWPORT_PAD)
+      shihabTopPx = Math.min(
+        shihabMaxTopPx,
+        Math.round(
+          Math.min(
+            Math.max(shihabTopSafePad, mehediRect.top),
+            Math.max(shihabTopSafePad, mehediRect.bottom - mehediBarH - MEHEDI_VIEWPORT_PAD)
+          )
         )
       );
       shihabTranslateX = Math.round(mehediRect.right + SHIHAB_OUTSIDE_GAP);
@@ -3471,10 +3648,13 @@
       // 3) Narrow right margin: auto-compact pill sits 100% outside to the right of the video and expands leftward on hover
       shihabPlacementMode = 3;
       shihabUseCompact = true;
-      shihabTopPx = Math.round(
-        Math.min(
-          Math.max(MEHEDI_VIEWPORT_PAD, mehediRect.top),
-          Math.max(MEHEDI_VIEWPORT_PAD, mehediRect.bottom - mehediBarH - MEHEDI_VIEWPORT_PAD)
+      shihabTopPx = Math.min(
+        shihabMaxTopPx,
+        Math.round(
+          Math.min(
+            Math.max(shihabTopSafePad, mehediRect.top),
+            Math.max(shihabTopSafePad, mehediRect.bottom - mehediBarH - MEHEDI_VIEWPORT_PAD)
+          )
         )
       );
       const mehediCompactW = 54;
@@ -3487,9 +3667,12 @@
       // 4) True 100vw x 100vh fullscreen or zero-margin edge-to-edge player: compact pill tucked at extreme top-right corner
       shihabPlacementMode = 4;
       shihabUseCompact = true;
-      shihabTopPx = mehediSpaceAbove >= 14
-        ? 2
-        : Math.max(MEHEDI_VIEWPORT_PAD, Math.round(mehediRect.top + MEHEDI_VIEWPORT_PAD));
+      shihabTopPx = Math.min(
+        shihabMaxTopPx,
+        mehediSpaceAbove >= 14 && shihabTopSafePad === MEHEDI_VIEWPORT_PAD
+          ? 2
+          : Math.max(shihabTopSafePad, Math.round(mehediRect.top + MEHEDI_VIEWPORT_PAD))
+      );
       shihabTranslateX = shihabViewportW - MEHEDI_VIEWPORT_PAD;
       shihabAnchorLeft = false;
     }
@@ -4217,9 +4400,9 @@
     if (!document.documentElement) return;
     if (mehediUpdateToastHost && mehediUpdateToastHost.isConnected) return;
 
-    const host = document.createElement("div");
+    const host = document.createElement("mhs-update-toast");
     host.id = "__shihab_mehedi_update_toast_host";
-    host.style.cssText = "position:fixed;right:18px;bottom:18px;z-index:2147483645;pointer-events:auto;";
+    host.style.cssText = "position:fixed !important;right:18px !important;bottom:18px !important;z-index:2147483645 !important;pointer-events:auto !important;display:block !important;visibility:visible !important;opacity:1 !important;";
     const shadow = host.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
@@ -4507,6 +4690,9 @@
     window.addEventListener("scroll", shihabSchedulePositionOnlyRender, { capture: true, passive: true });
     window.addEventListener("resize", shihabSchedulePositionOnlyRender, { passive: true });
     document.addEventListener("fullscreenchange", shihabSchedulePositionOnlyRender, { passive: true });
+    document.addEventListener("transitionend", shihabOnVisibilityOrMotionRecovery, { capture: true, passive: true });
+    document.addEventListener("animationend", shihabOnVisibilityOrMotionRecovery, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", shihabOnVisibilityOrMotionRecovery, { passive: true });
   }
 
   function shihabDetachVideoModeListeners() {
@@ -4517,6 +4703,9 @@
     window.removeEventListener("scroll", shihabSchedulePositionOnlyRender, { capture: true });
     window.removeEventListener("resize", shihabSchedulePositionOnlyRender);
     document.removeEventListener("fullscreenchange", shihabSchedulePositionOnlyRender);
+    document.removeEventListener("transitionend", shihabOnVisibilityOrMotionRecovery, { capture: true });
+    document.removeEventListener("animationend", shihabOnVisibilityOrMotionRecovery, { capture: true });
+    document.removeEventListener("visibilitychange", shihabOnVisibilityOrMotionRecovery);
   }
 
   function shihabEnsurePerVideoObserversCreated() {
@@ -4606,7 +4795,7 @@
       return true;
     }
     if (mehediShadowHost && mehediShadowHost.style.display !== "none" && !shihabDropdownOpen) {
-      mehediShadowHost.style.display = "none";
+      shihabSetHostDisplay(false);
     }
     shihabDetachVideoModeListeners();
     return false;
@@ -4654,6 +4843,9 @@
     if (mehediInstanceDisposed) return;
     if (location.href !== mehediLastObservedPageHref) {
       mehediLastObservedPageHref = location.href;
+      shihabPanelDismissedUrl = "";
+      shihabHiddenVideoRetryCount = 0;
+      shihabClearHiddenVideoRetryTimer();
       shihabSetDropdownOpen(false);
       mehediLockedDropdownVideoRef = null;
       shihabClearMenuPointerLockNow();
@@ -4834,6 +5026,7 @@
       if (shihabEv.type === "play" || shihabEv.type === "playing") {
         mehediLastSelectedVideoRef = shihabMakeWeakRef(shihabTarget);
       }
+      shihabHiddenVideoRetryCount = 0;
       shihabRefreshBackgroundStreamsThrottled(false);
       shihabScheduleFloatingPanelRender(false);
     }
@@ -4904,6 +5097,8 @@
     shihabClearMenuPointerLockNow();
     mehediResetOverlayAnchorCache();
     shihabHasHiddenVideoInDom = false;
+    shihabHiddenVideoRetryCount = 0;
+    shihabClearHiddenVideoRetryTimer();
     shihabLastRenderedMenuSig = "";
     shihabRenderedMenuRows = [];
     shihabRenderedMenuTargetVideoRef = null;
@@ -5156,10 +5351,20 @@
           return false;
         };
         if (mehediListCheck(shihabRec.addedNodes) || mehediListCheck(shihabRec.removedNodes)) {
+          shihabHiddenVideoRetryCount = 0;
           shihabSyncDiscoveredVideoObservers();
           shihabScheduleFloatingPanelRender(false);
           return;
         }
+      }
+      if (
+        mehediShowFloatingBar &&
+        !(shihabPanelDismissedUrl && shihabPanelDismissedUrl === location.href) &&
+        shihabHasHiddenVideoInDom &&
+        (!mehediShadowHost || mehediShadowHost.style.display === "none")
+      ) {
+        shihabHiddenVideoRetryCount = 0;
+        shihabEnsureHiddenVideoRetryScheduled();
       }
     });
 

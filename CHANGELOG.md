@@ -2,7 +2,34 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v2.0.1` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+> **Live GitHub Releases:** [All Releases (`v2.1.0` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+
+---
+
+## [v2.1.0] — 2026-12-19
+
+### Full Settings UI & Feature Parity with v1.2.4
+- **Standalone 11-Tab Configuration (`Options`) Window (`mhs-ui`)**:
+  - Hosted `OptionsDialog` as a dedicated centered standalone Win32 OS modal window (`680×560` DIP) with `Esc`/Cancel rollback, per-tab `AutoScroll`, strict clip bounds and clipped hit-testing, floating dropdowns above clip regions, non-overlapping status/validation banner, real hover/press states, and native Win32 `IFileOpenDialog` / `IFileSaveDialog` / folder pickers.
+  - Fixed 1:1 Direct2D `80%–200%` UI scaling via `SetTransform` without font double-inflation so layout, text, and mouse hit-testing stay aligned across all scale factors.
+  - Fixed `TextInput` (multiline `\n` editing, soft word-wrapping, click-to-caret, drag/double-click selection, horizontal/vertical scroll, context menu, recalibrated Segoe UI glyph widths), `Dropdown` (outside-click dismiss repaint, `220 DIP` scrollable popup, keyboard navigation), and `CheckedListBox` (draggable scrollbar thumb + keyboard navigation).
+  - Completed every missing/stubbed control across all 11 tabs: General (default browsers, live Bridge `Restart`, `Add browser...` picker, UI Scale), File types (`Edit list ...` excluded addresses, editable min capture size + stepper, soft-wrapped lists), Save to (folder `Browse` pickers), Downloads (Virus Scanner `Browse`, live `Register Native Host`, live `Custom Theme...`), Connection (editable default max conn, rolling quota readout, scrollable per-host limits), Proxy / Socks (clean 3-GroupBox layout), Sites Logins (scrollable 3-column table + inline `New`/`Del`), Dial Up / VPN (live Windows network adapters), Sounds (`Browse` + `Play ▶` preview buttons via `PlaySoundW`/`MessageBeep`), Debrid & Vault (scrollable table, `Save & Test`, confirmed `Forget All Sign-Ins`), and Updates & P2P (`Check for Updates Now...`, instant `Reset Skipped Version`).
+- **Main Window, Secondary Dialogs, i18n & Backend Runtime Parity**:
+  - Fixed close/minimize-to-tray + working-set trim, `Alt` mnemonics, `WM_IME_*`, Boss-Key Global Hotkey live re-registration, `NIN_BALLOONUSERCLICK`, DropTarget persistence + monitor work area, clipboard seeding (`magnet:` + exclusions), `.ef2`/`.txt` import/export, light-theme QR quiet zone, `VirtualGrid` column resize/scrollbars/ID-preserved selection/newest-first sort/`CF_HDROP` drag, ribbon width at 125% scale, and 14-language i18n with RTL (`ar`/`ur`).
+  - Wired all secondary dialogs (`EditDownload`, Progress Speed Limiter/Completion/Torrent/Stop Live Recording/Sparkline, Properties Save + async Checksum + Archive Extraction, Scheduler blank-date fix + queue management, Batch `*` wildcard & browser batch links, live BFS Site Grabber, unified Torrent Inspector + `keep_seeding` fix + `CreateTorrent`, Media probe/helpers/subtitles/chapters, RSS live fetch + filters, LAN Remote live toggle/port, Safe Archive Extractor, Network Diagnostics/Speed Test/Crash Recovery, Auto-Updater release notes scrolling, Tell a Friend, Registration, compact DeleteConfirm, Browser Extension Guide, CLI/MCP Help, and Queue Countdown).
+  - Enforced fail-closed Debrid torrent offload (refusing silent fallback to direct P2P), shared single `Arc<GcraLimiter>` across HTTP/HLS/FTP/PostProcessor/BitTorrent, HTTP/HTTPS `site_logins`, `auto_detect_browser_user_agent`, SSRF-checked BFS `crawl_site` grabber, safe `7z.exe` pre-audit + `.7z`/`.rar`/`.xz` & HatchZip extraction, `temporary_directory` staging, `duplicate_file_mode`, `remember_last_save_path`, MotW on multi-file torrents & `gallery-dl`, post-queue power/VPN-hangup/command actions, Periodic Sync Queue + wake timer, NIC OS watcher + `auto_resume_on_network_restore`, HKCU `Run` startup sync, and dynamic Remote Web / Click'n'Load / Bridge server rebinding.
+
+### Browser Extension Floating Download Icon Fix (Adblocker Compatibility & Recovery)
+- **Defeated Adblocker `head ~ div[style*="z-index"]` Popunder Rules (`extension/mehedi_content.js`)**:
+  - Switched the floating pill host and update toast host from `<div>` to custom elements (`<mhs-video-panel>` and `<mhs-update-toast>`) and enforced `!important` inline `display`/`visibility`/`opacity` via `shihabSetHostDisplay()`, fixing the issue where **Stands AdBlocker** (`STYLE#stndz-general-13`) and similar EasyList/uBlock/AdGuard rules hid the `<html>`-mounted floating download button on YouTube, Facebook, and other sites.
+- **Occlusion, Scrubber, Fade-In & Stream-Error Hardening (`extension/mehedi_content.js`)**:
+  - Fixed overlapping hidden `<video>` deadlock, transparent `role="dialog"`/`aria-modal="true"` false-hides, and `display: contents` + `overflow` clipping bugs via shared visibility helpers.
+  - Added `transitionend`/`animationend`/`visibilitychange` listeners plus a bounded retry timer (`400ms`, max 30 retries, stopped when visible/dismissed/hidden/disposed) so fade-in videos, skeleton overlays, and YouTube Shorts recover automatically instead of staying permanently hidden.
+  - Prevented large main players (`>= 300×200`) inside `[data-testid*="preview"]`/`[aria-label*="progress"]` wrappers from being treated as scrubbers, stopped non-dialog opaque `<div>` checks from hiding actively playing videos, cleared `shihabPanelDismissedUrl` on SPA URL change, added YouTube `#masthead-container` clearance (avoiding search/mic/Sign-In overlap), and wrapped stream collection in `try/catch` with atomic cache updates.
+- **Resilient Open-Tab Re-Injection (`extension/shihab_background.js`)**:
+  - Added `shihabInjectScriptWithFrame0Fallback` (falling back to `allFrames: false` if a sandboxed iframe causes `allFrames: true` to fail), isolated `MAIN`-world `mehedi_page_hook.js` from `mehedi_content.js` via `Promise.allSettled`, skipped discarded/non-HTTP(S) tabs, and triggered re-injection on `chrome.runtime.onStartup`.
+- **CI & Hygiene**:
+  - Resolved `cargo fmt`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and a `SEC-11` error-string literal in `mhs-win32/src/power.rs`. Synchronized all binaries, Win32 manifests, and Chromium/Firefox MV3 extension manifests to **`v2.1.0`**.
 
 ---
 
