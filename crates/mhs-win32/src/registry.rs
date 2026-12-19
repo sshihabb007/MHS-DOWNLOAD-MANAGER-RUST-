@@ -5,10 +5,10 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WOW64_32KEY,
-    KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS,
-    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 use crate::error::{Win32Error, Win32Result, str_to_wide_null, wide_slice_to_string};
@@ -68,6 +68,7 @@ pub const CLASSES_TORRENT_PROGID_KEY: &str = r"Software\Classes\MHSDownloadManag
 pub enum RegHive {
     CurrentUser,
     LocalMachine,
+    ClassesRoot,
 }
 
 impl RegHive {
@@ -75,6 +76,7 @@ impl RegHive {
         match self {
             Self::CurrentUser => HKEY_CURRENT_USER,
             Self::LocalMachine => HKEY_LOCAL_MACHINE,
+            Self::ClassesRoot => HKEY_CLASSES_ROOT,
         }
     }
 }
@@ -546,7 +548,7 @@ pub fn has_run_startup_entry() -> bool {
 pub fn write_uninstall_entry(hive: RegHive, entry: &UninstallEntry<'_>) -> Win32Result<()> {
     let view = match hive {
         RegHive::LocalMachine => RegView::Wow64_64,
-        RegHive::CurrentUser => RegView::Default,
+        RegHive::CurrentUser | RegHive::ClassesRoot => RegView::Default,
     };
     let install_str = entry
         .install_dir

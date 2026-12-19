@@ -1492,6 +1492,7 @@ pub fn batch_capture_to_request(dto: &BatchCapturePayload) -> BatchCaptureReques
             .collect(),
         start_immediately: dto.start_immediately.unwrap_or(false),
         incognito: dto.incognito,
+        save_directory: None,
     }
 }
 

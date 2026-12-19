@@ -12,10 +12,12 @@ torrent = ["dep:mhs-torrent"]
 mhs-core.workspace = true
 mhs-win32.workspace = true
 mhs-storage.workspace = true
+mhs-muxer.workspace = true
 mhs-net.workspace = true
 mhs-engine.workspace = true
 mhs-torrent = { workspace = true, optional = true }
 mhs-media.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 zeroize.workspace = true

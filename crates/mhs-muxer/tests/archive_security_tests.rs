@@ -50,6 +50,7 @@ fn default_req(archive_path: PathBuf, dest_dir: PathBuf) -> ExtractRequest {
         referrer_url: String::new(),
         delete_archive_on_success: false,
         max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+        use_hatch_zip_in_place: false,
     }
 }
 

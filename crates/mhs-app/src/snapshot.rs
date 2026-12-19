@@ -15,6 +15,91 @@ pub const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_micros(16_667);
 /// Free disk space cache TTL in milliseconds (`5s`), matching `BridgeHttpServer.DriveFreeSpaceCacheTtlMs`.
 pub const FREE_DISK_CACHE_TTL_MS: u64 = 5_000;
 
+/// Per-file view inside a BitTorrent row projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TorrentFileRowView {
+    pub index: usize,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub completed_bytes: u64,
+    pub selected: bool,
+}
+
+/// Per-peer view inside a BitTorrent row projection.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TorrentPeerRowView {
+    pub endpoint: String,
+    pub ip: String,
+    pub country_code: String,
+    pub country_badge: String,
+    pub client_name: String,
+    pub direction: String,
+    pub flags: String,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub progress_percent: f64,
+}
+
+/// Per-tracker view inside a BitTorrent row projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TorrentTrackerRowView {
+    pub url: String,
+    pub status: String,
+    pub peers_returned: usize,
+    pub seeders: i64,
+    pub leechers: i64,
+    pub last_announce_utc: String,
+}
+
+/// Discovered URL entry returned by [`UiEvent::SiteCrawlCompleted`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GrabbedUrlView {
+    pub url: String,
+    pub title: String,
+    pub extension: String,
+    pub content_length: Option<u64>,
+}
+
+/// Parsed RSS/Atom feed item returned by [`UiEvent::RssFeedFetched`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RssEntryView {
+    pub guid: String,
+    pub title: String,
+    pub download_url: String,
+    pub size_bytes: i64,
+    pub published_utc: String,
+}
+
+/// Network adapter summary returned inside [`NetworkDiagnosticsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkAdapterView {
+    pub name: String,
+    pub description: String,
+    pub is_up: bool,
+    pub ipv4_addrs: Vec<String>,
+    pub ipv6_addrs: Vec<String>,
+    pub display_label: String,
+}
+
+/// Result summary returned by [`UiEvent::NetworkDiagnosticsCompleted`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkDiagnosticsReport {
+    pub dns_mode: String,
+    pub dns_provider: String,
+    pub dns_ok: bool,
+    pub dns_latency_ms: u64,
+    pub dns_detail: String,
+    pub proxy_mode: String,
+    pub bound_adapter: String,
+    pub bridge_port: u16,
+    pub bridge_listening: bool,
+    pub remote_web_enabled: bool,
+    pub remote_web_port: u16,
+    pub cnl2_enabled: bool,
+    pub cnl2_port: u16,
+    pub adapters: Vec<NetworkAdapterView>,
+}
+
 /// Immutable UI row projection of a [`mhs_core::models::DownloadItem`] for 60 Hz rendering and queries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadRowView {
@@ -57,6 +142,40 @@ pub struct DownloadRowView {
     pub segments: Vec<SegmentChunk>,
     #[serde(default)]
     pub torrent_pieces: Vec<u8>,
+    #[serde(default)]
+    pub referer: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub auth_user: String,
+    #[serde(default)]
+    pub auth_password: String,
+    #[serde(default)]
+    pub archive_password: String,
+    #[serde(default)]
+    pub etag: String,
+    #[serde(default)]
+    pub etag_host: String,
+    #[serde(default)]
+    pub auto_extract: bool,
+    #[serde(default)]
+    pub bypass_debrid: bool,
+    #[serde(default)]
+    pub show_complete_dialog: bool,
+    #[serde(default)]
+    pub open_when_complete: bool,
+    #[serde(default)]
+    pub exit_app_on_complete: bool,
+    #[serde(default)]
+    pub deferred_rename_target: String,
+    #[serde(default)]
+    pub speed_limit_kbps: i32,
+    #[serde(default)]
+    pub torrent_files: Vec<TorrentFileRowView>,
+    #[serde(default)]
+    pub torrent_peers: Vec<TorrentPeerRowView>,
+    #[serde(default)]
+    pub torrent_trackers: Vec<TorrentTrackerRowView>,
 }
 
 /// Live summary of a configured download queue.
@@ -225,6 +344,132 @@ pub enum EngineCommand {
     ShowMainWindow,
     OpenUpdater,
     Shutdown,
+    UpdateDownloadProperties {
+        id: String,
+        url: Option<String>,
+        file_name: Option<String>,
+        save_directory: Option<String>,
+        category_name: Option<String>,
+        queue_name: Option<String>,
+        referer: Option<String>,
+        description: Option<String>,
+        auth_user: Option<String>,
+        auth_password: Option<String>,
+        archive_password: Option<String>,
+        expected_checksum: Option<String>,
+        deferred_rename_target: Option<String>,
+        max_connections: Option<i32>,
+        auto_extract: Option<bool>,
+        bypass_debrid: Option<bool>,
+        open_when_complete: Option<bool>,
+        exit_app_on_complete: Option<bool>,
+    },
+    RefreshDownloadAddress {
+        id: String,
+        new_url: String,
+        new_referer: Option<String>,
+        new_cookies: Option<String>,
+        resume_now: bool,
+    },
+    SetItemSpeedLimit {
+        id: String,
+        enabled: bool,
+        limit_kbps: i32,
+    },
+    UpdateItemCompletionOptions {
+        id: String,
+        open_when_complete: Option<bool>,
+        show_complete_dialog: Option<bool>,
+        exit_app_on_complete: Option<bool>,
+        auto_extract: Option<bool>,
+    },
+    StopLiveRecording {
+        target: String,
+    },
+    MoveQueueItemOrder {
+        id: String,
+        delta: i32,
+    },
+    AssignQueue {
+        id: String,
+        queue_name: String,
+    },
+    RedownloadInPlace {
+        id: String,
+    },
+    ForceRecheckTorrent {
+        id: String,
+    },
+    CreateTorrent {
+        request_id: u64,
+        source_path: String,
+        output_path: String,
+        trackers: Vec<String>,
+        web_seeds: Vec<String>,
+        is_private: bool,
+        piece_length: Option<u64>,
+        comment: Option<String>,
+    },
+    CrawlSite {
+        request_id: u64,
+        start_url: String,
+        max_depth: u8,
+        same_domain_only: bool,
+        preset_index: usize,
+        custom_regex: Option<String>,
+    },
+    CancelSiteCrawl {
+        request_id: u64,
+    },
+    FetchRssFeed {
+        request_id: u64,
+        feed_url: String,
+    },
+    ProbeMedia {
+        request_id: u64,
+        url: String,
+        is_playlist: bool,
+    },
+    InstallMediaHelper {
+        request_id: u64,
+        tool: String,
+    },
+    ExtractArchive {
+        request_id: u64,
+        archive_path: String,
+        dest_dir: String,
+        subfolder_mode: String,
+        password: Option<String>,
+        delete_archive: bool,
+    },
+    CancelUpdate,
+    RegisterNativeHost {
+        request_id: u64,
+        extension_id: Option<String>,
+    },
+    RestartBridge,
+    VerifyDebridAccount {
+        request_id: u64,
+        provider: String,
+        api_token: String,
+    },
+    ForgetAllSignIns,
+    ResetSkippedVersion,
+    RunNetworkDiagnostics {
+        request_id: u64,
+    },
+    RunSpeedTest {
+        request_id: u64,
+    },
+    ProbeBatchSizes {
+        request_id: u64,
+        urls: Vec<String>,
+    },
+    PreviewSound {
+        wav_path: Option<String>,
+        is_error: bool,
+    },
+    ExecuteQueueCompletionActions(QueueCompletionActions),
 }
 
 impl EngineCommand {
@@ -280,6 +525,9 @@ pub enum UiEvent {
     DownloadCompleted {
         id: String,
         file_name: String,
+        save_directory: String,
+        open_when_complete: bool,
+        show_complete_dialog: bool,
         exit_app_on_complete: bool,
     },
     DownloadFailed {
@@ -288,8 +536,108 @@ pub enum UiEvent {
         error: String,
     },
     QueueCompleted(QueueCompletionActions),
+    QueueCompletionCountdown {
+        actions: QueueCompletionActions,
+        countdown_secs: u32,
+    },
+    QueueCompletionConfirmed(QueueCompletionActions),
     IntegrationToggled {
         enabled: bool,
+    },
+    PriorCrashDetected {
+        dirty_marker_path: String,
+        summary: String,
+    },
+    BridgeRestartRequested,
+    BridgeRestarted {
+        success: bool,
+        port: u16,
+        message: String,
+    },
+    ConfigServicesSyncRequested,
+    DebridVerified {
+        request_id: u64,
+        provider: String,
+        ok: bool,
+        username: String,
+        account_status: String,
+        error: Option<String>,
+    },
+    SiteCrawlCompleted {
+        request_id: u64,
+        start_url: String,
+        pages_visited: usize,
+        items: Vec<GrabbedUrlView>,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    RssFeedFetched {
+        request_id: u64,
+        feed_url: String,
+        feed_title: String,
+        entries: Vec<RssEntryView>,
+        error: Option<String>,
+    },
+    MediaProbeCompleted {
+        request_id: u64,
+        url: String,
+        is_playlist: bool,
+        json_payload: Option<String>,
+        error: Option<String>,
+    },
+    MediaHelperInstallProgress {
+        request_id: u64,
+        tool: String,
+        status: String,
+        done: bool,
+        ok: bool,
+        installed_path: Option<String>,
+        error: Option<String>,
+    },
+    ArchiveExtractCompleted {
+        request_id: u64,
+        archive_path: String,
+        output_root: Option<String>,
+        extracted_files: usize,
+        total_bytes: u64,
+        error: Option<String>,
+    },
+    TorrentCreated {
+        request_id: u64,
+        output_path: Option<String>,
+        info_hash_hex: Option<String>,
+        error: Option<String>,
+    },
+    NativeHostRegistered {
+        request_id: u64,
+        ok: bool,
+        message: String,
+    },
+    NetworkDiagnosticsCompleted {
+        request_id: u64,
+        report: NetworkDiagnosticsReport,
+    },
+    SpeedTestCompleted {
+        request_id: u64,
+        ok: bool,
+        download_mbps: f64,
+        latency_ms: u64,
+        server_label: String,
+        error: Option<String>,
+    },
+    BatchSizesProbed {
+        request_id: u64,
+        sizes: Vec<(String, i64)>,
+    },
+    UpdateAvailableNotified {
+        latest_version: String,
+        html_url: String,
+        release_notes: String,
+    },
+    UpdateDownloadProgress {
+        bytes_received: u64,
+        total_bytes: u64,
+        stage: String,
     },
     ShutdownRequested,
 }

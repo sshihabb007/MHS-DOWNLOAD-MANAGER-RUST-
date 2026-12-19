@@ -18,23 +18,25 @@ use mhs_app::{
     UiEvent, resolve_youtube_streams_blocking,
 };
 use mhs_core::error::{MhsError, MhsResult};
+use mhs_media::tidy_old_update_artifacts;
 use mhs_servers::{
     BridgeHooks, BridgeServerHandle, BridgeServerOptions, Cnl2LinksHook, Cnl2ServerHandle,
     Cnl2ServerOptions, DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT, DEFAULT_REMOTE_UI_PORT,
     MAIN_QUEUE_NAME, NativeHostOptions, RemoteUiServerHandle, RemoteUiServerOptions,
-    batch_capture_to_request, captured_link_to_add_request, forward_cli_to_running_instance,
-    run_cli_subcommand, run_mcp_stdio_server, run_native_messaging_loop_with_options,
-    start_bridge_server_with_options, start_cnl2_server_with_options,
-    start_remote_ui_server_with_options,
+    batch_capture_to_request, captured_link_to_add_request,
+    ensure_current_user_native_messaging_host_registered_if_needed,
+    forward_cli_to_running_instance, run_cli_subcommand, run_mcp_stdio_server,
+    run_native_messaging_loop_with_options, start_bridge_server_with_options,
+    start_cnl2_server_with_options, start_remote_ui_server_with_options,
 };
 use mhs_storage::{SecretsVault, StateStore};
 #[cfg(feature = "gui")]
 use mhs_win32::has_reparse_point_in_path;
 use mhs_win32::{
-    HeartbeatMapping, InstanceMutex, attach_parent_console_if_not_redirected, run_crash_watchdog,
-    suspend_system,
+    HeartbeatMapping, InstanceMutex, attach_parent_console_if_not_redirected, execute_power_action,
+    hang_up_dialup, run_crash_watchdog,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 #[cfg(feature = "gui")]
@@ -288,14 +290,165 @@ fn resolve_configured_bridge_port(custom_dir: Option<&Path>) -> MhsResult<u16> {
         .unwrap_or(DEFAULT_BRIDGE_PORT))
 }
 
+struct LiveServerHandles {
+    bridge_handle: Option<BridgeServerHandle>,
+    bridge_port: u16,
+    bridge_hooks: BridgeHooks,
+    remote_handle: Option<RemoteUiServerHandle>,
+    remote_port: Option<u16>,
+    cnl2_handle: Option<Cnl2ServerHandle>,
+    cnl2_port: Option<u16>,
+    cnl2_links_hook: Option<Cnl2LinksHook>,
+}
+
+impl LiveServerHandles {
+    async fn sync_with_config(&mut self, kernel: &Arc<AppKernel>) {
+        let cfg = kernel.config_snapshot();
+
+        // 1. Remote LAN Web UI live toggle / port rebind
+        let want_remote_port = if cfg.remote_web_enabled {
+            Some(
+                u16::try_from(cfg.remote_web_port)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .unwrap_or(DEFAULT_REMOTE_UI_PORT),
+            )
+        } else {
+            None
+        };
+        if want_remote_port != self.remote_port {
+            if let Some(prev) = self.remote_handle.take() {
+                prev.shutdown_wait().await;
+            }
+            self.remote_port = None;
+            if let Some(port) = want_remote_port {
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+                match start_remote_ui_server_with_options(
+                    kernel.clone(),
+                    RemoteUiServerOptions {
+                        bind_addr: addr,
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        self.remote_handle = Some(handle);
+                        self.remote_port = Some(port);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "mdm warning: optional LAN Remote UI server failed to bind {addr}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Click'n'Load 2 live toggle / port rebind
+        let want_cnl_port = if cfg.enable_click_n_load {
+            Some(
+                u16::try_from(cfg.click_n_load_port)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .unwrap_or(DEFAULT_CNL2_PORT),
+            )
+        } else {
+            None
+        };
+        if want_cnl_port != self.cnl2_port {
+            if let Some(prev) = self.cnl2_handle.take() {
+                prev.shutdown_wait().await;
+            }
+            self.cnl2_port = None;
+            if let Some(port) = want_cnl_port {
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                match start_cnl2_server_with_options(
+                    kernel.clone(),
+                    Cnl2ServerOptions {
+                        bind_addr: addr,
+                        on_links_received: self.cnl2_links_hook.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        self.cnl2_handle = Some(handle);
+                        self.cnl2_port = Some(port);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "mdm warning: optional Click'n'Load v2 server failed to bind {addr}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Bridge port change rebind
+        let want_bridge_port = u16::try_from(cfg.local_bridge_port)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_BRIDGE_PORT);
+        if want_bridge_port != self.bridge_port {
+            let _ = self.restart_bridge(kernel, want_bridge_port).await;
+        }
+    }
+
+    async fn restart_bridge(&mut self, kernel: &Arc<AppKernel>, port: u16) -> (bool, u16, String) {
+        if let Some(prev) = self.bridge_handle.take() {
+            prev.shutdown_wait().await;
+        }
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        match start_bridge_server_with_options(
+            kernel.clone(),
+            BridgeServerOptions {
+                bind_addr: addr,
+                hooks: self.bridge_hooks.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                self.bridge_handle = Some(handle);
+                self.bridge_port = port;
+                (
+                    true,
+                    port,
+                    format!("Browser bridge restarted on 127.0.0.1:{port}."),
+                )
+            }
+            Err(err) => (
+                false,
+                port,
+                format!("Failed to restart browser bridge on 127.0.0.1:{port}: {err}"),
+            ),
+        }
+    }
+
+    async fn shutdown_all(&mut self) {
+        if let Some(cnl) = self.cnl2_handle.take() {
+            cnl.shutdown_wait().await;
+        }
+        self.cnl2_port = None;
+        if let Some(remote) = self.remote_handle.take() {
+            remote.shutdown_wait().await;
+        }
+        self.remote_port = None;
+        if let Some(bridge) = self.bridge_handle.take() {
+            bridge.shutdown_wait().await;
+        }
+    }
+}
+
 struct RunningServices {
     kernel: Arc<AppKernel>,
     exit_requested: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
     _heartbeat: Option<Arc<HeartbeatMapping>>,
-    bridge_handle: BridgeServerHandle,
-    remote_handle: Option<RemoteUiServerHandle>,
-    cnl2_handle: Option<Cnl2ServerHandle>,
+    servers: Arc<AsyncMutex<LiveServerHandles>>,
     loop_task: Option<JoinHandle<()>>,
 }
 
@@ -309,6 +462,11 @@ impl RunningServices {
     ) -> MhsResult<Self> {
         let kernel = AppKernel::open(parsed.custom_config_dir.as_deref())?;
         let _ = kernel.store().load_or_create_bridge_token()?;
+        if let Ok(exe) = std::env::current_exe() {
+            let data_dir = kernel.store().base_dir();
+            let _ = tidy_old_update_artifacts(&exe, data_dir);
+            let _ = ensure_current_user_native_messaging_host_registered_if_needed(&exe, data_dir);
+        }
         let cfg = kernel.config_snapshot();
 
         let heartbeat = if enable_heartbeat && cfg.crash_monitor_enabled {
@@ -396,18 +554,18 @@ impl RunningServices {
             kernel.clone(),
             BridgeServerOptions {
                 bind_addr: bridge_addr,
-                hooks: bridge_hooks,
+                hooks: bridge_hooks.clone(),
                 ..Default::default()
             },
         )
         .await?;
 
-        let remote_handle = if cfg.remote_web_enabled {
-            let remote_port = u16::try_from(cfg.remote_web_port)
+        let (remote_handle, remote_port) = if cfg.remote_web_enabled {
+            let rp = u16::try_from(cfg.remote_web_port)
                 .ok()
                 .filter(|&p| p > 0)
                 .unwrap_or(DEFAULT_REMOTE_UI_PORT);
-            let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), remote_port);
+            let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), rp);
             match start_remote_ui_server_with_options(
                 kernel.clone(),
                 RemoteUiServerOptions {
@@ -417,45 +575,56 @@ impl RunningServices {
             )
             .await
             {
-                Ok(handle) => Some(handle),
+                Ok(handle) => (Some(handle), Some(rp)),
                 Err(err) => {
                     eprintln!(
                         "mdm warning: optional LAN Remote UI server failed to bind {remote_addr}: {err}"
                     );
-                    None
+                    (None, None)
                 }
             }
         } else {
-            None
+            (None, None)
         };
 
-        let cnl2_handle = if cfg.enable_click_n_load {
-            let cnl_port = u16::try_from(cfg.click_n_load_port)
+        let (cnl2_handle, cnl2_port) = if cfg.enable_click_n_load {
+            let cp = u16::try_from(cfg.click_n_load_port)
                 .ok()
                 .filter(|&p| p > 0)
                 .unwrap_or(DEFAULT_CNL2_PORT);
-            let cnl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cnl_port);
+            let cnl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cp);
             match start_cnl2_server_with_options(
                 kernel.clone(),
                 Cnl2ServerOptions {
                     bind_addr: cnl_addr,
-                    on_links_received: cnl2_links_hook,
+                    on_links_received: cnl2_links_hook.clone(),
                     ..Default::default()
                 },
             )
             .await
             {
-                Ok(handle) => Some(handle),
+                Ok(handle) => (Some(handle), Some(cp)),
                 Err(err) => {
                     eprintln!(
                         "mdm warning: optional Click'n'Load v2 server failed to bind {cnl_addr}: {err}"
                     );
-                    None
+                    (None, None)
                 }
             }
         } else {
-            None
+            (None, None)
         };
+
+        let servers = Arc::new(AsyncMutex::new(LiveServerHandles {
+            bridge_handle: Some(bridge_handle),
+            bridge_port,
+            bridge_hooks,
+            remote_handle,
+            remote_port,
+            cnl2_handle,
+            cnl2_port,
+            cnl2_links_hook,
+        }));
 
         for q in &cfg.queues {
             if q.start_on_startup {
@@ -493,6 +662,7 @@ impl RunningServices {
         let loop_exit_flag = exit_requested.clone();
         let loop_exit_notify = exit_notify.clone();
         let loop_hb = heartbeat.clone();
+        let loop_servers = servers.clone();
         let loop_task = tokio::spawn(async move {
             run_background_service_loop(
                 loop_kernel,
@@ -500,6 +670,8 @@ impl RunningServices {
                 loop_exit_notify,
                 auto_close_ms,
                 loop_hb,
+                loop_servers,
+                gui_mode,
             )
             .await;
         });
@@ -509,9 +681,7 @@ impl RunningServices {
             exit_requested,
             exit_notify,
             _heartbeat: heartbeat,
-            bridge_handle,
-            remote_handle,
-            cnl2_handle,
+            servers,
             loop_task: Some(loop_task),
         })
     }
@@ -532,13 +702,7 @@ impl RunningServices {
         {
             handle.abort();
         }
-        if let Some(cnl) = self.cnl2_handle.take() {
-            cnl.shutdown_wait().await;
-        }
-        if let Some(remote) = self.remote_handle.take() {
-            remote.shutdown_wait().await;
-        }
-        self.bridge_handle.shutdown_wait().await;
+        self.servers.lock().await.shutdown_all().await;
         let _ = self.kernel.shutdown_cleanly_async().await;
     }
 }
@@ -566,6 +730,8 @@ async fn run_background_service_loop(
     exit_notify: Arc<Notify>,
     auto_close_ms: u32,
     heartbeat: Option<Arc<HeartbeatMapping>>,
+    servers: Arc<AsyncMutex<LiveServerHandles>>,
+    gui_mode: bool,
 ) {
     let mut events_rx = kernel.subscribe_events();
     let mut scheduler_tick = tokio::time::interval(Duration::from_secs(5));
@@ -684,16 +850,43 @@ async fn run_background_service_loop(
                             });
                         }
                     }
-                    Ok(UiEvent::QueueCompleted(actions)) => {
-                        let act = actions.system_power_action_when_done.trim();
-                        if act.eq_ignore_ascii_case("Sleep") || act.eq_ignore_ascii_case("Standby") {
-                            let _ = suspend_system(false);
-                        } else if act.eq_ignore_ascii_case("Hibernate") {
-                            let _ = suspend_system(true);
+                    Ok(UiEvent::ConfigServicesSyncRequested) => {
+                        servers.lock().await.sync_with_config(&kernel).await;
+                    }
+                    Ok(UiEvent::BridgeRestartRequested) => {
+                        let cfg = kernel.config_snapshot();
+                        let port = u16::try_from(cfg.local_bridge_port)
+                            .ok()
+                            .filter(|&p| p > 0)
+                            .unwrap_or(DEFAULT_BRIDGE_PORT);
+                        let (success, bound_port, message) =
+                            servers.lock().await.restart_bridge(&kernel, port).await;
+                        kernel.emit_ui_event(UiEvent::BridgeRestarted {
+                            success,
+                            port: bound_port,
+                            message,
+                        });
+                    }
+                    Ok(UiEvent::QueueCompletionConfirmed(actions)) => {
+                        if actions.hang_up_when_done {
+                            let _ = hang_up_dialup();
                         }
+                        let _ = execute_power_action(&actions.system_power_action_when_done);
                         if actions.exit_app_when_done {
                             kernel.request_ui_shutdown();
                             break;
+                        }
+                    }
+                    Ok(UiEvent::QueueCompleted(actions)) => {
+                        if !gui_mode {
+                            if actions.hang_up_when_done {
+                                let _ = hang_up_dialup();
+                            }
+                            let _ = execute_power_action(&actions.system_power_action_when_done);
+                            if actions.exit_app_when_done {
+                                kernel.request_ui_shutdown();
+                                break;
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

@@ -12,7 +12,7 @@ use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
     Button, ButtonVariant, Checkbox, DrawList, Dropdown, ModalDialogFrame, PointF, RectF,
-    TextDrawStyle, TextInput,
+    TextDrawStyle, TextInput, ThemeColor,
 };
 
 use super::{
@@ -47,6 +47,14 @@ pub enum DuplicateCheckResult {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DuplicateResolution {
+    #[default]
+    None,
+    Overwrite,
+    RenameUnique,
+}
+
 #[derive(Debug, Clone)]
 pub struct AddDownloadDialog {
     pub mode: AddDownloadMode,
@@ -74,15 +82,23 @@ pub struct AddDownloadDialog {
     pub remember_category_folder: Checkbox,
     pub validation_error: Option<String>,
     pub duplicate_notice: Option<String>,
+    pub pending_duplicate: Option<DuplicateCheckResult>,
+    pub duplicate_resolution: DuplicateResolution,
     pub preserved_capture: Option<AddDownloadRequest>,
     pub probe_request_id: Option<u64>,
     pub probing: bool,
     pub resume_supported: Option<bool>,
     pub total_bytes: i64,
     pub size_resume_badge: String,
+    pub server_ip: String,
+    pub server_country_code: String,
+    pub is_hls_or_mux: bool,
+    pub quality_badge: String,
     category_names: Vec<String>,
     queue_names: Vec<String>,
     store_base_dir: PathBuf,
+    filename_manually_edited: bool,
+    save_dir_manually_edited: bool,
 }
 
 impl AddDownloadDialog {
@@ -111,6 +127,8 @@ impl AddDownloadDialog {
 
         let mut user_agent_input = TextInput::new("add_ua");
         user_agent_input.set_text(&cfg.default_user_agent);
+
+        let is_hls_or_mux = initial_url.is_some_and(is_hls_url);
 
         let mut dlg = Self {
             mode: AddDownloadMode::AddUrl,
@@ -154,7 +172,7 @@ impl AddDownloadDialog {
                 "Auto-extract archive on completion",
                 cfg.auto_extract_archives,
             ),
-            bypass_debrid: Checkbox::new("add_bypass_debrid", "Bypass Debrid resolver", false),
+            bypass_debrid: Checkbox::new("add_bypass_debrid", "Bypass Debrid", false),
             remember_category_folder: Checkbox::new(
                 "add_remember_cat",
                 "Change folder for \"General\" category on last selected",
@@ -162,15 +180,23 @@ impl AddDownloadDialog {
             ),
             validation_error: None,
             duplicate_notice: None,
+            pending_duplicate: None,
+            duplicate_resolution: DuplicateResolution::None,
             preserved_capture: None,
             probe_request_id: None,
             probing: false,
             resume_supported: None,
             total_bytes: -1,
             size_resume_badge: "Size: Unknown   |   Resume capability: Unknown".to_string(),
+            server_ip: String::new(),
+            server_country_code: String::new(),
+            is_hls_or_mux,
+            quality_badge: String::new(),
             category_names,
             queue_names,
             store_base_dir: default_store_base_dir(),
+            filename_manually_edited: false,
+            save_dir_manually_edited: false,
         };
         dlg.url_input.set_focused(true);
         dlg.auto_match_category_and_path(cfg, downloads_root);
@@ -190,6 +216,7 @@ impl AddDownloadDialog {
         dlg.mode = AddDownloadMode::FileInfoCapture;
         dlg.standalone = true;
         dlg.preserved_capture = Some(req.clone());
+        dlg.url_input.set_read_only(true);
 
         let resolved_name = resolve_capture_filename(req);
         if !resolved_name.is_empty() {
@@ -241,6 +268,11 @@ impl AddDownloadDialog {
         {
             dlg.cookies_input.set_text(cookies.trim());
         }
+        if let Some(ref proxy) = req.proxy_override
+            && !proxy.trim().is_empty()
+        {
+            dlg.proxy_override_input.set_text(proxy.trim());
+        }
         if let Some(ref cksum) = req.expected_checksum
             && !cksum.trim().is_empty()
         {
@@ -251,7 +283,11 @@ impl AddDownloadDialog {
         {
             dlg.deferred_rename_input.set_text(def_ren.trim());
         }
-        if let Some(ref title) = req.tab_title
+        if let Some(ref explicit_desc) = req.description
+            && !explicit_desc.trim().is_empty()
+        {
+            dlg.description_input.set_text(explicit_desc.trim());
+        } else if let Some(ref title) = req.tab_title
             && !title.trim().is_empty()
         {
             let mut desc = title.trim().to_string();
@@ -287,7 +323,22 @@ impl AddDownloadDialog {
         if let Some(ae) = req.auto_extract {
             dlg.auto_extract.checked = ae;
         }
+        dlg.bypass_debrid.checked = req.bypass_debrid;
         dlg.incognito.checked = req.incognito || cfg.keep_private_downloads;
+        dlg.is_hls_or_mux = is_hls_url(req.url.trim())
+            || req
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("mpegurl"))
+            || req
+                .audio_url
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty());
+        if let Some(ref ql) = req.quality_label
+            && !ql.trim().is_empty()
+        {
+            dlg.quality_badge = ql.trim().to_string();
+        }
 
         let video_bytes = req.file_size.unwrap_or(-1);
         let audio_bytes = req.audio_size.unwrap_or(0).max(0);
@@ -300,12 +351,100 @@ impl AddDownloadDialog {
         let can_probe = lower_url.starts_with("http://") || lower_url.starts_with("https://");
         dlg.probe_request_id = (probe_request_id > 0).then_some(probe_request_id);
         dlg.probing = can_probe && (video_bytes <= 0 || probe_request_id > 0);
-        dlg.resume_supported = None;
+        dlg.resume_supported = req.resume_supported;
         dlg.total_bytes = total_bytes;
         dlg.url_input.set_focused(false);
         dlg.file_name_input.set_focused(true);
         dlg.refresh_size_resume_badge();
         dlg
+    }
+
+    pub fn try_autofill_from_clipboard(
+        &mut self,
+        clip_text: &str,
+        cfg: &AppConfig,
+        downloads_root: &Path,
+    ) -> bool {
+        if self.mode != AddDownloadMode::AddUrl || !self.url_input.text().trim().is_empty() {
+            return false;
+        }
+        let first_line = clip_text.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() || validate_download_url(first_line).is_err() {
+            return false;
+        }
+        self.url_input.set_text(first_line);
+        self.filename_manually_edited = false;
+        self.save_dir_manually_edited = false;
+        self.is_hls_or_mux = is_hls_url(first_line);
+        self.auto_match_category_and_path(cfg, downloads_root);
+        self.refresh_size_resume_badge();
+        true
+    }
+
+    pub fn on_url_or_filename_edited(&mut self, cfg: &AppConfig, downloads_root: &Path) {
+        self.pending_duplicate = None;
+        self.duplicate_resolution = DuplicateResolution::None;
+        self.duplicate_notice = None;
+        self.is_hls_or_mux = is_hls_url(self.url_input.text().trim())
+            || self
+                .preserved_capture
+                .as_ref()
+                .and_then(|c| c.audio_url.as_deref())
+                .is_some_and(|a| !a.trim().is_empty());
+
+        if matches!(self.mode, AddDownloadMode::EditDownload { .. }) {
+            return;
+        }
+        if self.file_name_input.focused() {
+            self.filename_manually_edited = !self.file_name_input.text().trim().is_empty();
+        }
+        if self.save_dir_input.focused() {
+            self.save_dir_manually_edited = !self.save_dir_input.text().trim().is_empty();
+        }
+        if self.url_input.focused() && !self.filename_manually_edited {
+            let inferred = infer_filename_from_url(self.url_input.text());
+            if !inferred.is_empty() {
+                self.file_name_input.set_text(sanitize_file_name(&inferred));
+            }
+        }
+        self.rematch_category_respecting_manual(cfg, downloads_root);
+        self.refresh_size_resume_badge();
+    }
+
+    pub fn is_magnet_source(&self) -> bool {
+        self.url_input
+            .text()
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("magnet:?")
+    }
+
+    pub fn probe_command(&mut self, request_id: u64) -> Option<EngineCommand> {
+        let url = self.url_input.text().trim().to_string();
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return None;
+        }
+        self.probe_request_id = Some(request_id);
+        self.probing = true;
+        self.refresh_size_resume_badge();
+        Some(EngineCommand::ProbeCaptureUrl {
+            request_id,
+            url,
+            referer: self.referer_input.text().trim().to_string(),
+            cookies: if self.incognito.checked {
+                String::new()
+            } else {
+                self.cookies_input.text().trim().to_string()
+            },
+            user_agent: self.user_agent_input.text().trim().to_string(),
+            origin: self
+                .preserved_capture
+                .as_ref()
+                .and_then(|c| c.origin.clone())
+                .unwrap_or_default(),
+            omit_cookies: self.incognito.checked,
+        })
     }
 
     /// Applies an asynchronous [`UiEvent::ProbeUrlResult`] matching `probe_request_id`.
@@ -379,8 +518,25 @@ impl AddDownloadDialog {
             None if self.probing => "Probing...",
             None => "Unknown",
         };
-        self.size_resume_badge =
-            format!("Size: {size_text}   |   Resume capability: {resume_text}");
+        let mut badge = format!("Size: {size_text}   |   Resume capability: {resume_text}");
+        if self.is_hls_or_mux {
+            let tag = if !self.quality_badge.is_empty() {
+                format!("HLS/MUX {}", self.quality_badge)
+            } else {
+                "HLS/MUX".to_string()
+            };
+            badge.push_str(&format!("   [{tag}]"));
+        } else if !self.quality_badge.is_empty() {
+            badge.push_str(&format!("   [{}]", self.quality_badge));
+        }
+        let cc = self.server_country_code.trim();
+        let ip = self.server_ip.trim();
+        if !cc.is_empty() {
+            badge.push_str(&format!("   [{cc}]"));
+        } else if !ip.is_empty() {
+            badge.push_str(&format!("   [{ip}]"));
+        }
+        self.size_resume_badge = badge;
     }
 
     /// Returns a cloned [`AppConfig`] updating the selected category's `default_folder` when
@@ -425,8 +581,10 @@ impl AddDownloadDialog {
     pub fn apply_cli_overrides(&mut self, save_dir: Option<&str>, file_name: Option<&str>) {
         if let Some(name) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
             self.file_name_input.set_text(name);
+            self.filename_manually_edited = true;
         }
         if let Some(dir) = save_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            self.save_dir_manually_edited = true;
             match normalize_safe_capture_save_directory(dir, &self.store_base_dir) {
                 Some(safe) => {
                     self.save_dir_input.set_text(&safe);
@@ -450,12 +608,30 @@ impl AddDownloadDialog {
         };
         dlg.file_name_input.set_text(&item.file_name);
         dlg.save_dir_input.set_text(&item.save_directory);
+        dlg.referer_input.set_text(&item.referer);
+        dlg.description_input.set_text(&item.description);
         dlg.expected_checksum_input
             .set_text(&item.expected_checksum);
+        dlg.deferred_rename_input
+            .set_text(&item.deferred_rename_target);
         dlg.max_connections = item
             .max_connections
             .clamp(1, cfg.max_allowed_connections_cap());
         dlg.incognito.checked = item.is_private;
+        dlg.auto_extract.checked = item.auto_extract;
+        dlg.bypass_debrid.checked = item.bypass_debrid;
+        if !item.auth_user.trim().is_empty() || !item.auth_password.is_empty() {
+            dlg.use_auth.checked = true;
+            dlg.auth_user_input.set_text(&item.auth_user);
+            dlg.auth_pass_input.set_text(&item.auth_password);
+        }
+        dlg.total_bytes = item.total_bytes;
+        dlg.resume_supported = Some(item.resume_supported);
+        dlg.server_ip = item.server_ip.clone();
+        dlg.server_country_code = item.server_country_code.clone();
+        dlg.is_hls_or_mux = item.is_hls || is_hls_url(&item.url);
+        dlg.filename_manually_edited = true;
+        dlg.save_dir_manually_edited = true;
         if let Some(cat_idx) = dlg
             .category_names
             .iter()
@@ -470,6 +646,8 @@ impl AddDownloadDialog {
         {
             dlg.queue_dropdown.select(Some(q_idx));
         }
+        dlg.update_remember_folder_label();
+        dlg.refresh_size_resume_badge();
         dlg
     }
 
@@ -487,7 +665,6 @@ impl AddDownloadDialog {
     }
 
     pub fn auto_match_category_and_path(&mut self, cfg: &AppConfig, base_dir: &Path) {
-        let categories = effective_categories(cfg, base_dir);
         let url_name = infer_filename_from_url(self.url_input.text());
         if !url_name.is_empty()
             && (self.file_name_input.text().is_empty()
@@ -495,14 +672,13 @@ impl AddDownloadDialog {
         {
             self.file_name_input.set_text(&url_name);
         }
+        self.save_dir_manually_edited = false;
+        self.rematch_category_respecting_manual(cfg, base_dir);
+    }
 
-        let probe_name = if self
-            .url_input
-            .text()
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("magnet:?")
-        {
+    fn rematch_category_respecting_manual(&mut self, cfg: &AppConfig, base_dir: &Path) {
+        let categories = effective_categories(cfg, base_dir);
+        let probe_name = if self.is_magnet_source() {
             "download.torrent"
         } else {
             self.file_name_input.text()
@@ -531,12 +707,14 @@ impl AddDownloadDialog {
                 "Change folder for \"{}\" category on last selected",
                 rule.name
             );
-            let raw_folder = rule.default_folder.trim();
-            if !raw_folder.is_empty()
-                && let Some(normalized) =
-                    normalize_safe_capture_save_directory(raw_folder, &self.store_base_dir)
-            {
-                self.save_dir_input.set_text(&normalized);
+            if !self.save_dir_manually_edited {
+                let raw_folder = rule.default_folder.trim();
+                if !raw_folder.is_empty()
+                    && let Some(normalized) =
+                        normalize_safe_capture_save_directory(raw_folder, &self.store_base_dir)
+                {
+                    self.save_dir_input.set_text(&normalized);
+                }
             }
         }
     }
@@ -573,6 +751,65 @@ impl AddDownloadDialog {
         }
         self.duplicate_notice = None;
         DuplicateCheckResult::None
+    }
+
+    pub fn has_pending_duplicate(&self) -> bool {
+        self.pending_duplicate.is_some()
+    }
+
+    pub fn prepare_submit_with_duplicate_check(
+        &mut self,
+        items: &[DownloadRowView],
+        cfg: &AppConfig,
+    ) -> Option<DuplicateCheckResult> {
+        if matches!(self.mode, AddDownloadMode::EditDownload { .. })
+            || self.duplicate_resolution != DuplicateResolution::None
+        {
+            return None;
+        }
+        let dup = self.check_duplicate(items);
+        match dup {
+            DuplicateCheckResult::None => None,
+            DuplicateCheckResult::FileExistsOnDisk { .. } => {
+                if cfg.duplicate_file_mode == 0 {
+                    self.resolve_duplicate_unique();
+                    None
+                } else if cfg.duplicate_file_mode == 1 {
+                    self.resolve_duplicate_overwrite();
+                    None
+                } else {
+                    self.pending_duplicate = Some(dup.clone());
+                    Some(dup)
+                }
+            }
+            DuplicateCheckResult::DuplicateActive { .. }
+            | DuplicateCheckResult::DuplicateCompleted { .. } => {
+                self.pending_duplicate = Some(dup.clone());
+                Some(dup)
+            }
+        }
+    }
+
+    pub fn resolve_duplicate_overwrite(&mut self) {
+        self.duplicate_resolution = DuplicateResolution::Overwrite;
+        self.pending_duplicate = None;
+        self.duplicate_notice = Some("Overwrite confirmed for existing target.".to_string());
+    }
+
+    pub fn resolve_duplicate_unique(&mut self) {
+        let dir = self.save_dir_input.text().trim().to_string();
+        let cur_name = self.file_name_input.text().trim().to_string();
+        let unique = generate_unique_filename(&dir, &cur_name);
+        self.file_name_input.set_text(&unique);
+        self.filename_manually_edited = true;
+        self.duplicate_resolution = DuplicateResolution::RenameUnique;
+        self.pending_duplicate = None;
+        self.duplicate_notice = Some(format!("Renamed to unique file: {unique}"));
+    }
+
+    pub fn cancel_duplicate_prompt(&mut self) {
+        self.pending_duplicate = None;
+        self.duplicate_resolution = DuplicateResolution::None;
     }
 
     pub fn validate(&mut self, cfg: &AppConfig) -> Result<(), String> {
@@ -620,6 +857,26 @@ impl AddDownloadDialog {
         self.store_base_dir = base_dir.to_path_buf();
         self.validate(cfg)?;
         let validated_url = validate_download_url(self.url_input.text())?;
+        let referer = non_empty_trimmed(self.referer_input.text());
+        let base = self.preserved_capture.clone().unwrap_or_default();
+        let omit_cookies = self.incognito.checked || base.omit_cookies;
+        let cookies = if omit_cookies {
+            None
+        } else {
+            non_empty_trimmed(self.cookies_input.text()).or(base.cookies)
+        };
+
+        if let AddDownloadMode::EditDownload { ref id } = self.mode {
+            let resume_now = start_immediately && !self.scheduler_queued.checked;
+            return Ok(EngineCommand::RefreshDownloadAddress {
+                id: id.clone(),
+                new_url: validated_url,
+                new_referer: referer,
+                new_cookies: cookies,
+                resume_now,
+            });
+        }
+
         let raw_dir = self.save_dir_input.text().trim();
         let safe_dir = if raw_dir.is_empty() {
             None
@@ -636,15 +893,10 @@ impl AddDownloadDialog {
         };
 
         let file_name = non_empty_trimmed(self.file_name_input.text());
-        let referer = non_empty_trimmed(self.referer_input.text());
         let ua = non_empty_trimmed(self.user_agent_input.text());
-        let base = self.preserved_capture.clone().unwrap_or_default();
-        let omit_cookies = self.incognito.checked || base.omit_cookies;
-        let cookies = if omit_cookies {
-            None
-        } else {
-            non_empty_trimmed(self.cookies_input.text()).or(base.cookies)
-        };
+        let description = non_empty_trimmed(self.description_input.text()).or(base.description);
+        let proxy_override =
+            non_empty_trimmed(self.proxy_override_input.text()).or(base.proxy_override);
         let expected_checksum =
             non_empty_trimmed(self.expected_checksum_input.text()).or(base.expected_checksum);
         let deferred_rename =
@@ -719,6 +971,14 @@ impl AddDownloadDialog {
             auth_password,
             max_connections: Some(self.max_connections),
             resume_supported: self.resume_supported.or(base.resume_supported),
+            description,
+            bypass_debrid: self.bypass_debrid.checked || base.bypass_debrid,
+            proxy_override,
+            use_debrid_for_torrent: base.use_debrid_for_torrent,
+            subtitle_languages: base.subtitle_languages,
+            embed_subtitles: base.embed_subtitles,
+            embed_chapters: base.embed_chapters,
+            audio_extract_format: base.audio_extract_format,
         }))
     }
 
@@ -741,86 +1001,148 @@ impl AddDownloadDialog {
         if self.standalone || self.mode == AddDownloadMode::FileInfoCapture {
             return self.render_file_info_v124(bounds, palette, draw_list, hits);
         }
+        let is_edit = matches!(self.mode, AddDownloadMode::EditDownload { .. });
         let title = match &self.mode {
             AddDownloadMode::AddUrl => "Add New Download",
-            AddDownloadMode::EditDownload { .. } => "Edit Download Info",
+            AddDownloadMode::EditDownload { .. } => "Refresh Download Address",
             AddDownloadMode::FileInfoCapture => "Download File Info",
         };
         let frame = ModalDialogFrame::new(
             title,
             vec![
-                Button::new("add_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("add_start", "Start Download", ButtonVariant::Success),
+                Button::new(
+                    "add_queue",
+                    if is_edit {
+                        "Save Address"
+                    } else {
+                        "Add to Queue"
+                    },
+                    ButtonVariant::Secondary,
+                ),
+                Button::new(
+                    "add_start",
+                    if is_edit {
+                        "Refresh & Resume"
+                    } else {
+                        "Start Download"
+                    },
+                    ButtonVariant::Success,
+                ),
                 Button::new("add_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
         let (content, _) =
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x_lbl = content.x + 14.0;
-        let x_val = content.x + 142.0;
-        let w_val = (content.width - 156.0).max(160.0);
-        let mut y = content.y + 12.0;
+        let x_val = content.x + 136.0;
+        let w_val = (content.width - 150.0).max(160.0);
+        let half_w = ((w_val - 8.0) * 0.5).max(80.0);
+        let mut y = content.y + 10.0;
 
         draw_field_label(
             draw_list,
-            RectF::new(x_lbl, y, 122.0, 26.0),
+            RectF::new(x_lbl, y, 118.0, 24.0),
             "Address (URL):",
         );
+        let probe_w = 74.0;
+        let url_w = (w_val - probe_w - 6.0).max(120.0);
         render_text_input(
             &self.url_input,
             "add_url",
-            RectF::new(x_val, y, w_val, 26.0),
+            RectF::new(x_val, y, url_w, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 34.0;
+        render_action_button(
+            "add_probe",
+            if self.probing { "..." } else { "Probe" },
+            ButtonVariant::Secondary,
+            RectF::new(x_val + url_w + 6.0, y, probe_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
         draw_field_label(
             draw_list,
-            RectF::new(x_lbl, y, 122.0, 26.0),
+            RectF::new(x_lbl, y, 118.0, 24.0),
             "Save Directory:",
         );
+        let browse_w = 82.0;
+        let dir_w = (w_val - browse_w - 6.0).max(120.0);
         render_text_input(
             &self.save_dir_input,
             "add_savedir",
-            RectF::new(x_val, y, w_val, 26.0),
+            RectF::new(x_val, y, dir_w, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 34.0;
+        render_action_button(
+            "add_browse",
+            "Browse...",
+            ButtonVariant::Secondary,
+            RectF::new(x_val + dir_w + 6.0, y, browse_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
-        draw_field_label(draw_list, RectF::new(x_lbl, y, 122.0, 26.0), "File Name:");
+        draw_field_label(
+            draw_list,
+            RectF::new(x_lbl, y, 118.0, 24.0),
+            "File / Rename:",
+        );
         render_text_input(
             &self.file_name_input,
             "add_filename",
-            RectF::new(x_val, y, w_val, 26.0),
+            RectF::new(x_val, y, half_w, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 34.0;
+        render_text_input(
+            &self.deferred_rename_input,
+            "add_rename",
+            RectF::new(x_val + half_w + 8.0, y, half_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
         draw_field_label(
             draw_list,
-            RectF::new(x_lbl, y, 122.0, 26.0),
+            RectF::new(x_lbl, y, 118.0, 24.0),
             "Category / Queue:",
         );
-        let half_w = ((w_val - 8.0) * 0.5).max(80.0);
-        let cat_rect = RectF::new(x_val, y, half_w, 26.0);
-        let queue_rect = RectF::new(x_val + half_w + 8.0, y, half_w, 26.0);
-        y += 34.0;
+        let cat_rect = RectF::new(x_val, y, half_w, 24.0);
+        let queue_rect = RectF::new(x_val + half_w + 8.0, y, half_w, 24.0);
+        y += 30.0;
+
+        draw_field_label(draw_list, RectF::new(x_lbl, y, 118.0, 24.0), "Description:");
+        render_text_input(
+            &self.description_input,
+            "add_desc",
+            RectF::new(x_val, y, w_val, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
         draw_field_label(
             draw_list,
-            RectF::new(x_lbl, y, 122.0, 26.0),
+            RectF::new(x_lbl, y, 118.0, 24.0),
             "Referer / Proxy:",
         );
         render_text_input(
             &self.referer_input,
             "add_referer",
-            RectF::new(x_val, y, half_w, 26.0),
+            RectF::new(x_val, y, half_w, 24.0),
             palette,
             draw_list,
             &mut hits,
@@ -828,27 +1150,55 @@ impl AddDownloadDialog {
         render_text_input(
             &self.proxy_override_input,
             "add_proxy",
-            RectF::new(x_val + half_w + 8.0, y, half_w, 26.0),
+            RectF::new(x_val + half_w + 8.0, y, half_w, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 34.0;
+        y += 30.0;
 
         draw_field_label(
             draw_list,
-            RectF::new(x_lbl, y, 122.0, 26.0),
-            "Expected Hash:",
+            RectF::new(x_lbl, y, 118.0, 24.0),
+            "Cookies / Hash:",
+        );
+        render_text_input(
+            &self.cookies_input,
+            "add_cookies",
+            RectF::new(x_val, y, half_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
         );
         render_text_input(
             &self.expected_checksum_input,
             "add_checksum",
-            RectF::new(x_val, y, w_val, 26.0),
+            RectF::new(x_val + half_w + 8.0, y, half_w, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
+
+        let badge_rect = RectF::new(x_lbl, y, content.width - 28.0, 24.0);
+        draw_list.fill_rounded_rect(badge_rect, 4.0, ColorToken::BackgroundCard);
+        draw_list.stroke_rounded_rect(badge_rect, 4.0, 1.0, ColorToken::Border);
+        draw_list.draw_text(
+            badge_rect.inset(8.0, 0.0),
+            &self.size_resume_badge,
+            TextDrawStyle::default()
+                .with_size(11.0)
+                .with_weight(600)
+                .with_alignment(TextAlignment::Leading),
+            if self.probing {
+                ColorToken::AccentCyan
+            } else if self.resume_supported == Some(true) {
+                ColorToken::AccentGreen
+            } else {
+                ColorToken::TextSecondary
+            },
+        );
+        y += 28.0;
 
         render_checkbox(
             &self.use_auth,
@@ -903,7 +1253,7 @@ impl AddDownloadDialog {
                 draw_list,
                 &mut hits,
             );
-            y += 30.0;
+            y += 28.0;
         }
 
         render_checkbox(
@@ -922,7 +1272,7 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 26.0;
+        y += 24.0;
 
         render_checkbox(
             &self.auto_extract,
@@ -941,7 +1291,6 @@ impl AddDownloadDialog {
             &mut hits,
         );
 
-        // Paint dropdowns last so open option lists float above sibling fields cleanly.
         render_dropdown(
             &self.category_dropdown,
             "add_category",
@@ -959,20 +1308,13 @@ impl AddDownloadDialog {
             &mut hits,
         );
 
-        if let Some(ref msg) = self.validation_error {
-            draw_validation_banner(
-                draw_list,
-                RectF::new(x_lbl, content.bottom() - 28.0, content.width - 28.0, 22.0),
-                msg,
-                true,
-            );
+        let banner_rect = RectF::new(x_lbl, content.bottom() - 32.0, content.width - 28.0, 26.0);
+        if self.pending_duplicate.is_some() {
+            self.draw_duplicate_prompt_strip(banner_rect, palette, draw_list, &mut hits);
+        } else if let Some(ref msg) = self.validation_error {
+            draw_validation_banner(draw_list, banner_rect, msg, true);
         } else if let Some(ref dup) = self.duplicate_notice {
-            draw_validation_banner(
-                draw_list,
-                RectF::new(x_lbl, content.bottom() - 28.0, content.width - 28.0, 22.0),
-                dup,
-                false,
-            );
+            draw_validation_banner(draw_list, banner_rect, dup, false);
         }
 
         Ok(())
@@ -1012,7 +1354,7 @@ impl AddDownloadDialog {
         let x_val = content.x + 124.0;
         let w_val = (content.right() - 16.0 - x_val).max(180.0);
         let half_w = ((w_val - 8.0) * 0.5).max(80.0);
-        let mut y = content.y + 12.0;
+        let mut y = content.y + 10.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 102.0, 24.0), "URL:");
         render_text_input(
@@ -1023,7 +1365,7 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 102.0, 24.0), "File Name:");
         render_text_input(
@@ -1034,7 +1376,7 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 102.0, 24.0), "Save As:");
         let browse_w = 82.0;
@@ -1056,12 +1398,12 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 102.0, 24.0), "Category:");
         let cat_rect = RectF::new(x_val, y, half_w, 24.0);
         let queue_rect = RectF::new(x_val + half_w + 8.0, y, half_w, 24.0);
-        y += 30.0;
+        y += 28.0;
 
         render_checkbox(
             &self.remember_category_folder,
@@ -1071,9 +1413,8 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 28.0;
+        y += 26.0;
 
-        // File size & resume capability readout card + per-file connections stepper
         let info_rect = RectF::new(x_lbl, y, (content.right() - 16.0 - x_lbl).max(200.0), 34.0);
         draw_list.fill_rounded_rect(info_rect, 5.0, ColorToken::BackgroundCard);
         draw_list.stroke_rounded_rect(info_rect, 5.0, 1.0, ColorToken::Border);
@@ -1086,7 +1427,7 @@ impl AddDownloadDialog {
             ),
             &self.size_resume_badge,
             TextDrawStyle::default()
-                .with_size(11.5)
+                .with_size(11.0)
                 .with_weight(600)
                 .with_alignment(TextAlignment::Leading),
             if self.probing {
@@ -1128,7 +1469,7 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 42.0;
+        y += 40.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 102.0, 24.0), "Description:");
         render_text_input(
@@ -1139,7 +1480,7 @@ impl AddDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 30.0;
+        y += 29.0;
 
         draw_field_label(
             draw_list,
@@ -1164,10 +1505,11 @@ impl AddDownloadDialog {
         );
         y += 28.0;
 
+        let chk_w = ((info_rect.width - 12.0) / 3.0).max(120.0);
         render_checkbox(
             &self.incognito,
             "add_incognito",
-            RectF::new(x_lbl, y, 250.0, 22.0),
+            RectF::new(x_lbl, y, chk_w, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -1175,7 +1517,15 @@ impl AddDownloadDialog {
         render_checkbox(
             &self.auto_extract,
             "add_auto_extract",
-            RectF::new(x_lbl + 258.0, y, 220.0, 22.0),
+            RectF::new(x_lbl + chk_w + 6.0, y, chk_w, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_checkbox(
+            &self.bypass_debrid,
+            "add_bypass_debrid",
+            RectF::new(x_lbl + (chk_w + 6.0) * 2.0, y, chk_w, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -1184,22 +1534,15 @@ impl AddDownloadDialog {
         let banner_y = if self.standalone {
             content.bottom() - 72.0
         } else {
-            content.bottom() - 26.0
+            content.bottom() - 28.0
         };
-        if let Some(ref msg) = self.validation_error {
-            draw_validation_banner(
-                draw_list,
-                RectF::new(x_lbl, banner_y, info_rect.width, 22.0),
-                msg,
-                true,
-            );
+        let banner_rect = RectF::new(x_lbl, banner_y, info_rect.width, 24.0);
+        if self.pending_duplicate.is_some() {
+            self.draw_duplicate_prompt_strip(banner_rect, palette, draw_list, &mut hits);
+        } else if let Some(ref msg) = self.validation_error {
+            draw_validation_banner(draw_list, banner_rect, msg, true);
         } else if let Some(ref dup) = self.duplicate_notice {
-            draw_validation_banner(
-                draw_list,
-                RectF::new(x_lbl, banner_y, info_rect.width, 22.0),
-                dup,
-                false,
-            );
+            draw_validation_banner(draw_list, banner_rect, dup, false);
         }
 
         if self.standalone {
@@ -1245,7 +1588,6 @@ impl AddDownloadDialog {
             }
         }
 
-        // Paint dropdowns last so open option lists float cleanly above sibling fields.
         render_dropdown(
             &self.category_dropdown,
             "add_category",
@@ -1265,6 +1607,102 @@ impl AddDownloadDialog {
 
         Ok(())
     }
+
+    fn draw_duplicate_prompt_strip(
+        &self,
+        rect: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        draw_list.fill_rounded_rect(
+            rect,
+            5.0,
+            ThemeColor::with_alpha(ColorToken::AccentAmber, 0.16),
+        );
+        draw_list.stroke_rounded_rect(rect, 5.0, 1.0, ColorToken::AccentAmber);
+        let msg = self
+            .duplicate_notice
+            .as_deref()
+            .unwrap_or("Duplicate detected");
+        let btns_w = 248.0;
+        draw_list.draw_text(
+            RectF::new(
+                rect.x + 8.0,
+                rect.y,
+                (rect.width - btns_w - 14.0).max(80.0),
+                rect.height,
+            ),
+            msg,
+            TextDrawStyle::default()
+                .with_size(11.0)
+                .with_weight(600)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::AccentAmber,
+        );
+        let bx = (rect.right() - btns_w - 4.0).max(rect.x + 80.0);
+        let by = rect.y + 2.0;
+        let bh = (rect.height - 4.0).max(18.0);
+        render_action_button(
+            "add_dup_overwrite",
+            "Overwrite",
+            ButtonVariant::Danger,
+            RectF::new(bx, by, 76.0, bh),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "add_dup_unique",
+            "Unique Name",
+            ButtonVariant::Primary,
+            RectF::new(bx + 80.0, by, 96.0, bh),
+            palette,
+            draw_list,
+            hits,
+        );
+        render_action_button(
+            "add_dup_cancel",
+            "Cancel",
+            ButtonVariant::Secondary,
+            RectF::new(bx + 180.0, by, 66.0, bh),
+            palette,
+            draw_list,
+            hits,
+        );
+    }
+}
+
+fn generate_unique_filename(dir: &str, name: &str) -> String {
+    let clean = sanitize_file_name(name.trim());
+    let base_name = if clean.is_empty() {
+        "download.bin".to_string()
+    } else {
+        clean
+    };
+    let p = Path::new(&base_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&base_name);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for n in 1..=9999u32 {
+        let candidate = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        if dir.is_empty() || !Path::new(dir).join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}_copy.{ext}")
+}
+
+fn is_hls_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_query = lower.split('?').next().unwrap_or(&lower);
+    without_query.ends_with(".m3u8")
+        || without_query.ends_with(".mpd")
+        || lower.contains("format=m3u8")
+        || lower.contains("hls")
 }
 
 fn is_generic_capture_filename(name: &str) -> bool {

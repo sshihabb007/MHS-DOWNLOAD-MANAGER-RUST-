@@ -29,7 +29,7 @@ use windows::core::{
     ComObject, ComObjectInner, GUID, HRESULT, IUnknown, IUnknown_Vtbl, IUnknownImpl, Interface,
 };
 
-use crate::d2d_device::{BrushCache, RawVec2, to_d2d_vec2};
+use crate::d2d_device::{BrushCache, RawVec2, UiScaleTransformGuard, to_d2d_vec2};
 use crate::font_cache::{FontCache, TextAlignment, TextStyle};
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 
@@ -46,15 +46,15 @@ pub use sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
 pub use tabs::{TabItem, TabNavKey, TabStrip};
 pub use text_input::{
     Button, ButtonVariant, Checkbox, CheckedListBox, ClipboardBackend, Dropdown, MemoryClipboard,
-    ModalDialogFrame, Slider, TextInput, TextInputKey, Win32Clipboard, draw_group_box,
-    draw_section_banner,
+    ModalDialogFrame, Slider, TextInput, TextInputContextAction, TextInputKey, Win32Clipboard,
+    draw_group_box, draw_section_banner,
 };
 pub use uia::{UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState, UiaTreeSnapshot};
 pub use virtual_grid::{
     DragDropOutcome, DroppedTarget, GridColumn, GridColumnId, GridDropTarget, GridHitTarget,
     GridKeyModifiers, GridNavKey, VirtualGrid, build_cf_hdrop_payload, create_hdrop_data_object,
     extract_dropped_targets, extract_dropped_targets_from_paths, extract_dropped_targets_from_text,
-    parse_cf_hdrop_bytes, start_file_drag_out,
+    parse_cf_hdrop_bytes, row_matches_search, row_matches_search_with_meta, start_file_drag_out,
 };
 
 /// 2D DIP point for retained draw commands.
@@ -81,6 +81,13 @@ pub struct RectF {
 }
 
 impl RectF {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+
     #[inline]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
@@ -817,6 +824,40 @@ impl Drop for ClipDepthGuard<'_> {
     }
 }
 
+/// Draws a themed hover tooltip pill anchored near `anchor` and clamped inside `viewport`.
+pub fn draw_hover_tooltip(draw_list: &mut DrawList, anchor: RectF, viewport: RectF, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || viewport.width < 40.0 || viewport.height < 24.0 {
+        return;
+    }
+    let text_w = text_input::approx_segoe_ui_text_width(trimmed, 11.2, false);
+    let max_w = (viewport.width - 16.0).max(48.0);
+    let tip_w = (text_w + 24.0).clamp(44.0, max_w);
+    let tip_h = 24.0;
+    let preferred_x = anchor.x + (anchor.width - tip_w) * 0.5;
+    let x = preferred_x.clamp(
+        viewport.x + 6.0,
+        (viewport.right() - tip_w - 6.0).max(viewport.x + 6.0),
+    );
+    let below_y = anchor.bottom() + 4.0;
+    let y = if below_y + tip_h <= viewport.bottom() - 4.0 {
+        below_y
+    } else {
+        (anchor.y - tip_h - 4.0).max(viewport.y + 4.0)
+    };
+    let rect = RectF::new(x, y, tip_w, tip_h);
+    draw_list.fill_rounded_rect(rect, 4.0, ColorToken::DropdownSurface);
+    draw_list.stroke_rounded_rect(rect, 4.0, 1.0, ColorToken::DropdownBorder);
+    draw_list.draw_text(
+        rect.inset(8.0, 0.0),
+        trimmed,
+        TextDrawStyle::default()
+            .with_size(11.2)
+            .with_alignment(TextAlignment::Center),
+        ColorToken::DropdownText,
+    );
+}
+
 /// Submits a retained [`DrawList`] directly to Direct2D 1.1 (`ID2D1DeviceContext`) using cached
 /// solid brushes and DirectWrite text layouts. All colors resolve from [`ThemePaletteRuntime`].
 pub fn render_draw_list(
@@ -826,6 +867,7 @@ pub fn render_draw_list(
     fonts: &mut FontCache,
     palette: &ThemePaletteRuntime,
 ) -> MhsResult<()> {
+    let _scale_guard = UiScaleTransformGuard::push_if_identity(dc, palette.scale_factor());
     let mut clip_guard = ClipDepthGuard { dc, depth: 0 };
     let mut cached_factory: Option<ID2D1Factory> = None;
     let mut vec2_scratch: Vec<RawVec2> = Vec::new();
@@ -1123,7 +1165,7 @@ pub fn render_draw_list(
                 if s.is_empty() {
                     continue;
                 }
-                dwrite_style.font_size = style.font_size * palette.scale_factor();
+                dwrite_style.font_size = style.font_size;
                 dwrite_style.weight = style.weight;
                 dwrite_style.italic = style.italic;
                 dwrite_style.alignment = style.alignment;

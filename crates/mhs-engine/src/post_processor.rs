@@ -95,6 +95,13 @@ impl DownloadPostProcessor {
     pub fn new(policy: Arc<NetworkPolicyManager>) -> Self {
         let cfg = policy.config_snapshot();
         let global_limiter = global_limiter_from_config(&cfg);
+        Self::with_global_limiter(policy, global_limiter)
+    }
+
+    pub fn with_global_limiter(
+        policy: Arc<NetworkPolicyManager>,
+        global_limiter: Arc<GcraLimiter>,
+    ) -> Self {
         let hls_downloader =
             HlsDownloader::with_global_limiter(policy.clone(), global_limiter.clone());
         let http_client = MhsHttpClient::new(policy.clone());
@@ -272,7 +279,8 @@ impl DownloadPostProcessor {
 
         let mut mux_outcome: Option<MuxOutcome> = None;
         if needs_audio_mux {
-            let work_dir = save_dir.join(format!(
+            let mux_root = crate::resolve_staging_dir(cfg, &save_dir);
+            let work_dir = mux_root.join(format!(
                 ".mhs-mux-{}",
                 &Uuid::new_v4().simple().to_string()[..8]
             ));
@@ -448,6 +456,7 @@ impl DownloadPostProcessor {
                             String::new()
                         },
                         delete_archive_on_success: cfg.delete_archive_after_extract,
+                        use_hatch_zip_in_place: cfg.use_hatch_zip_in_place,
                         ..Default::default()
                     };
                     let res =

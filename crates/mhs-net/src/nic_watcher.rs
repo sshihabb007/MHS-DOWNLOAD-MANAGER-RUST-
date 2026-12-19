@@ -913,3 +913,17 @@ fn enumerate_win32_adapters() -> MhsResult<Vec<NetworkAdapterInfo>> {
 
     Ok(out)
 }
+
+pub fn enumerate_live_adapters() -> Vec<NetworkAdapterInfo> {
+    Win32AdapterSource.list_adapters().unwrap_or_default()
+}
+
+pub fn enumerate_live_adapter_names() -> Vec<String> {
+    let mut names = vec!["Any / System Default".to_string()];
+    for nic in enumerate_live_adapters() {
+        if !nic.name.trim().is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&nic.name)) {
+            names.push(nic.name);
+        }
+    }
+    names
+}

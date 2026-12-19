@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use mhs_core::checksum::{ExpectedChecksum, extract_server_digest_spec};
 use mhs_core::error::{MhsError, MhsResult};
-use mhs_core::models::{AppConfig, DEFAULT_USER_AGENT};
+use mhs_core::models::{AppConfig, SiteLoginCredential};
 use mhs_core::path_safety::sanitize_file_name;
 use mhs_core::ssrf::{
     is_always_blocked_ssrf_hostname, is_browser_service_worker_virtual_url, is_disallowed_hostname,
@@ -98,6 +98,8 @@ struct CachedClients {
     primary_client: reqwest::Client,
 }
 
+pub type SecretUnsealer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Coordinates DNS mode, VPN NIC binding, proxy/PAC routing, and HTTP/2 client pool eviction (`SEC-09`).
 pub struct NetworkPolicyManager {
     config: Arc<RwLock<AppConfig>>,
@@ -109,6 +111,7 @@ pub struct NetworkPolicyManager {
     cached_clients: Mutex<Option<CachedClients>>,
     internal_nic_proxy: Mutex<Option<Arc<SubprocessLoopbackProxy>>>,
     watcher_started: Mutex<bool>,
+    secret_unsealer: RwLock<Option<SecretUnsealer>>,
 }
 
 impl Drop for NetworkPolicyManager {
@@ -180,9 +183,39 @@ impl NetworkPolicyManager {
             cached_clients: Mutex::new(None),
             internal_nic_proxy: Mutex::new(None),
             watcher_started: Mutex::new(false),
+            secret_unsealer: RwLock::new(None),
         });
         mgr.ensure_event_listener();
         mgr
+    }
+
+    pub fn set_secret_unsealer(&self, unsealer: SecretUnsealer) {
+        *self
+            .secret_unsealer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(unsealer);
+    }
+
+    pub fn unseal_secret(&self, raw: &str) -> Option<String> {
+        if raw.is_empty() {
+            return Some(String::new());
+        }
+        let guard = self
+            .secret_unsealer
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref f) = *guard {
+            return f(raw);
+        }
+        let is_sealed = raw.starts_with("dpapi2:")
+            || raw.starts_with("aes3:")
+            || raw.starts_with("aes2:")
+            || raw.starts_with("dpapi:");
+        if is_sealed {
+            None
+        } else {
+            Some(raw.to_string())
+        }
     }
 
     pub(crate) fn proxy_deps(&self) -> ProxyDeps {
@@ -974,17 +1007,18 @@ impl MhsHttpClient {
 
             let mut req_builder = client.request(current_method.clone(), &effective_req_url);
 
-            let ua = gv_client_ua
+            let default_ua_owned: String;
+            let ua = match gv_client_ua
                 .or(active_ua_override.as_deref())
                 .or(spec.user_agent.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    if cfg_snapshot.default_user_agent.trim().is_empty() {
-                        DEFAULT_USER_AGENT
-                    } else {
-                        cfg_snapshot.default_user_agent.trim()
-                    }
-                });
+            {
+                Some(explicit) => explicit,
+                None => {
+                    default_ua_owned = effective_default_user_agent(&cfg_snapshot);
+                    default_ua_owned.as_str()
+                }
+            };
             req_builder = req_builder.header(USER_AGENT, ua);
             req_builder = req_builder.header(ACCEPT, "*/*");
             req_builder = req_builder.header("Want-Repr-Digest", "sha-256=9, md5=3");
@@ -1038,6 +1072,21 @@ impl MhsHttpClient {
                 {
                     let encoded = STANDARD.encode(format!("{user}:{pass}"));
                     req_builder = req_builder.header(AUTHORIZATION, format!("Basic {encoded}"));
+                } else if let Some(cred) =
+                    find_site_login_for_url(current_url.as_str(), &cfg_snapshot.site_logins)
+                    && !cred.user_name.trim().is_empty()
+                {
+                    let plain_pass = if !cred.password.expose().is_empty() {
+                        Some(cred.password.expose().to_string())
+                    } else if let Some(raw) = cred.password.raw_persisted() {
+                        self.policy.unseal_secret(raw)
+                    } else {
+                        Some(String::new())
+                    };
+                    if let Some(pw) = plain_pass {
+                        let encoded = STANDARD.encode(format!("{}:{}", cred.user_name.trim(), pw));
+                        req_builder = req_builder.header(AUTHORIZATION, format!("Basic {encoded}"));
+                    }
                 }
             }
 
@@ -2185,4 +2234,222 @@ fn _validate_header_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> 
         HeaderName::from_bytes(k.as_bytes()).ok()?,
         HeaderValue::from_str(v).ok()?,
     ))
+}
+
+pub fn find_site_login_for_url<'a>(
+    url: &str,
+    site_logins: &'a [SiteLoginCredential],
+) -> Option<&'a SiteLoginCredential> {
+    if url.trim().is_empty() || site_logins.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(url.trim()).ok()?;
+    let target_host = parsed.host_str()?.to_ascii_lowercase();
+    if target_host.is_empty() {
+        return None;
+    }
+    let target_scheme = parsed.scheme().to_ascii_lowercase();
+    let target_port = parsed.port_or_known_default();
+    let raw_path = parsed.path();
+    let target_path = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        raw_path.to_ascii_lowercase()
+    };
+
+    for cred in site_logins {
+        let mut pat = cred.server_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        let mut required_scheme = "";
+        for (prefix, scheme) in [
+            ("https://", "https"),
+            ("http://", "http"),
+            ("ftps://", "ftps"),
+            ("ftp://", "ftp"),
+        ] {
+            if let Some(rest) = pat.strip_prefix(prefix) {
+                required_scheme = scheme;
+                pat = rest.to_string();
+                break;
+            }
+        }
+        if !required_scheme.is_empty() && required_scheme != target_scheme {
+            continue;
+        }
+
+        let (mut pat_host, pat_path) = match pat.find('/') {
+            Some(idx) => (pat[..idx].trim_end_matches(':').to_string(), &pat[idx..]),
+            None => (pat.trim_end_matches(':').to_string(), ""),
+        };
+        if let Some(colon) = pat_host.rfind(':')
+            && colon > 0
+            && !pat_host.contains(']')
+            && let Ok(explicit_port) = pat_host[colon + 1..].parse::<u16>()
+        {
+            if target_port != Some(explicit_port) {
+                continue;
+            }
+            pat_host.truncate(colon);
+        }
+        if pat_host.is_empty() {
+            continue;
+        }
+
+        let host_matches = if let Some(apex) = pat_host.strip_prefix("*.") {
+            let dot_suffix = format!(".{apex}");
+            target_host == apex || target_host.ends_with(&dot_suffix)
+        } else {
+            target_host == pat_host
+        };
+        if !host_matches {
+            continue;
+        }
+
+        if !pat_path.is_empty() && pat_path != "/" {
+            let norm_pat = pat_path.trim_end_matches('/');
+            if target_path != norm_pat && !target_path.starts_with(&format!("{norm_pat}/")) {
+                continue;
+            }
+        }
+
+        return Some(cred);
+    }
+    None
+}
+
+pub fn detect_default_browser_user_agent() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            const FALLBACK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+            let prog_id = mhs_win32::reg_read_sz(
+                mhs_win32::RegHive::CurrentUser,
+                mhs_win32::RegView::Default,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+                Some("ProgId"),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+            let mut exe_path = String::new();
+            if !prog_id.trim().is_empty() {
+                let cmd_subkey = format!(r"{}\shell\open\command", prog_id.trim());
+                if let Ok(Some(raw_cmd)) = mhs_win32::reg_read_sz(
+                    mhs_win32::RegHive::ClassesRoot,
+                    mhs_win32::RegView::Default,
+                    &cmd_subkey,
+                    None,
+                ) {
+                    let trimmed = raw_cmd.trim();
+                    if let Some(after_quote) = trimmed.strip_prefix('"') {
+                        if let Some(end_q) = after_quote.find('"') {
+                            exe_path = after_quote[..end_q].to_string();
+                        }
+                    } else if let Some(sp) = trimmed.find(' ') {
+                        exe_path = trimmed[..sp].to_string();
+                    } else {
+                        exe_path = trimmed.to_string();
+                    }
+                }
+            }
+
+            if !exe_path.is_empty() {
+                let p = std::path::Path::new(&exe_path);
+                if p.is_file() {
+                    let major = mhs_win32::get_file_major_version(p).unwrap_or(0);
+                    let exe_lower = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if exe_lower.contains("firefox")
+                        || exe_lower.contains("librewolf")
+                        || exe_lower.contains("waterfox")
+                        || exe_lower.contains("zen")
+                    {
+                        let ff = if major >= 90 { major } else { 136 };
+                        return format!(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{ff}.0) Gecko/20100101 Firefox/{ff}.0"
+                        );
+                    }
+                    if exe_lower.contains("msedge") {
+                        let ed = if major >= 100 { major } else { 135 };
+                        return format!(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ed}.0.0.0 Safari/537.36 Edg/{ed}.0.0.0"
+                        );
+                    }
+                    if major >= 100 {
+                        return format!(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+                        );
+                    }
+                }
+            }
+            FALLBACK_UA.to_string()
+        })
+        .clone()
+}
+
+pub fn effective_default_user_agent(cfg: &AppConfig) -> String {
+    let raw = cfg.default_user_agent.trim();
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("auto")
+        || (cfg.auto_detect_browser_user_agent && raw.contains("Chrome/131.0.0.0"))
+    {
+        return detect_default_browser_user_agent();
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod site_login_tests {
+    use super::*;
+    use mhs_core::secret::SecretString;
+
+    #[test]
+    fn site_login_matches_scheme_wildcard_port_and_path() {
+        let logins = vec![
+            SiteLoginCredential {
+                server_pattern: "https://*.example.com:8443/private".to_string(),
+                user_name: "alice".to_string(),
+                password: SecretString::new_plain("secret".to_string()),
+                ..Default::default()
+            },
+            SiteLoginCredential {
+                server_pattern: "files.test.org/dl".to_string(),
+                user_name: "bob".to_string(),
+                password: SecretString::new_plain("pw".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            find_site_login_for_url("https://cdn.example.com:8443/private/a.zip", &logins)
+                .map(|c| c.user_name.as_str()),
+            Some("alice")
+        );
+        assert_eq!(
+            find_site_login_for_url("https://example.com:8443/private", &logins)
+                .map(|c| c.user_name.as_str()),
+            Some("alice")
+        );
+        assert!(
+            find_site_login_for_url("http://cdn.example.com:8443/private/a.zip", &logins).is_none()
+        );
+        assert!(
+            find_site_login_for_url("https://cdn.example.com:443/private/a.zip", &logins).is_none()
+        );
+        assert!(
+            find_site_login_for_url("https://cdn.example.com:8443/private2/a.zip", &logins)
+                .is_none()
+        );
+        assert_eq!(
+            find_site_login_for_url("http://files.test.org/dl/item.bin", &logins)
+                .map(|c| c.user_name.as_str()),
+            Some("bob")
+        );
+    }
 }

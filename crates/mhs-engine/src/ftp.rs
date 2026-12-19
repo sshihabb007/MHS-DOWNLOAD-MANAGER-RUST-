@@ -88,7 +88,7 @@ pub struct FtpTransferOutcome {
     pub tls_mode: FtpTlsMode,
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Rejects `\r`, `\n`, and `\0` to prevent FTP control-channel command injection.
 pub fn validate_ftp_command_token(label: &str, value: &str) -> MhsResult<()> {
@@ -332,7 +332,15 @@ impl FtpDownloader {
                 target_path.display()
             )));
         }
-        let part_path = PathBuf::from(format!("{}.mhs.part", target_path.display()));
+        let staging_dir = crate::resolve_staging_dir(&cfg, &save_dir);
+        let part_path = if !item.part_file_path.trim().is_empty()
+            && Path::new(item.part_file_path.trim()).is_file()
+            && !has_reparse_point_in_path(Path::new(item.part_file_path.trim()))
+        {
+            PathBuf::from(item.part_file_path.trim())
+        } else {
+            resolve_path_strictly_under_root(&staging_dir, &format!("{safe_name}.mhs.part"))?
+        };
         if has_reparse_point_in_path(&part_path) {
             return Err(MhsError::PathUnsafe(format!(
                 "unsafe NTFS reparse point in .mhs.part path: {}",

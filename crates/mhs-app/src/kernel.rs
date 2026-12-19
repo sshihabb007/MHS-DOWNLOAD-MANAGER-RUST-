@@ -9,21 +9,23 @@ use std::time::{Duration, Instant};
 use chrono::{Local, Utc};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::{
-    AppConfig, BridgeStatusReply, CategoryRule, DEFAULT_CONTEXT_MENU_CSV, DownloadItem,
-    DownloadStatus,
+    AppConfig, BridgeStatusReply, CategoryRule, DEFAULT_CONTEXT_MENU_CSV, DebridAccount,
+    DownloadItem, DownloadStatus,
 };
 use mhs_core::path_safety::{
     is_unc_or_device_path, resolve_path_strictly_under_root, sanitize_file_name,
     strip_verbatim_prefix,
 };
+use mhs_core::rate_limit::GcraLimiter;
 use mhs_core::secret::SecretString;
 use mhs_core::ssrf::validate_external_uri;
 use mhs_engine::{
     BrowserRelayHub, DownloadPostProcessor, DynamicSegmentEngine, FtpDownloader, HlsDownloader,
     MAIN_QUEUE_NAME, OverlappedDiskPool, ProgressCallback, QueueScheduler, TransferProgress,
-    is_direct_mobile_googlevideo_url, is_googlevideo_url, is_quota_exceeded,
-    is_real_googlevideo_domain, record_quota_bytes, resolve_canonical_queue_name,
-    sanitize_googlevideo_url, sanitize_media_cdn_url,
+    create_shared_global_limiter, is_direct_mobile_googlevideo_url, is_googlevideo_url,
+    is_quota_exceeded, is_real_googlevideo_domain, is_remote_sync_update_available,
+    record_quota_bytes, resolve_canonical_queue_name, sanitize_googlevideo_url,
+    sanitize_media_cdn_url,
 };
 use mhs_media::{
     AutoUpdater, DebridManager, GoogleDriveResolver, HelperDownloadUpdate, HelperTool,
@@ -31,9 +33,11 @@ use mhs_media::{
     YouTubeInnerTubeResolver, YouTubeStreamsReply, is_poisoned_web_googlevideo_url,
     select_best_stream_pair, stamp_last_update_check_utc,
 };
+use mhs_muxer::{ExtractRequest, SafeArchiveExtractor, SubfolderMode};
 use mhs_net::{
-    HttpRequestSpec, LoopbackPolicy, MhsHttpClient, NetworkPolicyManager, NicBindingManager,
-    PrivateNetworkPolicy, extract_filename_from_url, is_same_http_origin,
+    HttpRequestSpec, LoopbackPolicy, MhsHttpClient, NetworkEvent, NetworkPolicyManager,
+    NicBindingManager, PrivateNetworkPolicy, SiteGrabberPreset, SiteGrabberRequest, crawl_site,
+    enumerate_live_adapters, extract_filename_from_url, is_same_http_origin,
 };
 use mhs_storage::{SecretsVault, StateStore, ThemePreset, ThemeRegistry};
 #[cfg(feature = "torrent")]
@@ -42,10 +46,14 @@ use mhs_torrent::{
     TorrentTelemetrySnapshot, create_torrent_file, inspect_torrent_file, parse_magnet_uri,
 };
 use mhs_win32::{
-    get_available_disk_bytes, get_long_path_no_verbatim, has_reparse_point_in_path,
-    spawn_detached_shell_execute,
+    CHROMIUM_NATIVE_HOST_KEYS, FIREFOX_EXTENSION_ID, GECKO_NATIVE_HOST_KEYS,
+    NATIVE_MESSAGING_HOST_NAME, apply_restricted_file_acl, get_available_disk_bytes,
+    get_long_path_no_verbatim, has_reparse_point_in_path, preview_sound, remove_run_startup_entry,
+    run_post_queue_command, set_run_startup_entry, spawn_detached_shell_execute,
+    write_native_host_keys, write_zone_identifier,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -53,8 +61,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::snapshot::{
-    CommandOutcome, DownloadRowView, EngineCommand, FREE_DISK_CACHE_TTL_MS, QueueSummaryView,
-    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateInstallState, UpdateStatusView,
+    CommandOutcome, DownloadRowView, EngineCommand, FREE_DISK_CACHE_TTL_MS, GrabbedUrlView,
+    NetworkAdapterView, NetworkDiagnosticsReport, QueueSummaryView, RssEntryView, SnapshotBus,
+    SnapshotWakeupHook, TorrentFileRowView, TorrentPeerRowView, TorrentTrackerRowView, UiEvent,
+    UiSnapshot, UpdateInstallState, UpdateStatusView,
 };
 
 const MAX_LOCAL_TORRENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -105,6 +115,22 @@ pub struct AddDownloadRequest {
     pub max_connections: Option<i32>,
     #[serde(default)]
     pub resume_supported: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub bypass_debrid: bool,
+    #[serde(default)]
+    pub proxy_override: Option<String>,
+    #[serde(default)]
+    pub use_debrid_for_torrent: bool,
+    #[serde(default)]
+    pub subtitle_languages: Option<String>,
+    #[serde(default)]
+    pub embed_subtitles: bool,
+    #[serde(default)]
+    pub embed_chapters: bool,
+    #[serde(default)]
+    pub audio_extract_format: Option<String>,
 }
 
 impl Default for AddDownloadRequest {
@@ -149,6 +175,14 @@ impl Default for AddDownloadRequest {
             auth_password: None,
             max_connections: None,
             resume_supported: None,
+            description: None,
+            bypass_debrid: false,
+            proxy_override: None,
+            use_debrid_for_torrent: false,
+            subtitle_languages: None,
+            embed_subtitles: false,
+            embed_chapters: true,
+            audio_extract_format: None,
         }
     }
 }
@@ -173,6 +207,8 @@ pub struct BatchCaptureRequest {
     pub start_immediately: bool,
     #[serde(default)]
     pub incognito: bool,
+    #[serde(default)]
+    pub save_directory: Option<String>,
 }
 
 /// Filter options for [`AppKernel::status_items`].
@@ -456,6 +492,7 @@ pub struct AppKernel {
     items: Arc<RwLock<ItemStore>>,
     policy: Arc<NetworkPolicyManager>,
     download_policy: Arc<NetworkPolicyManager>,
+    global_limiter: Arc<GcraLimiter>,
     disk_pool: Arc<OverlappedDiskPool>,
     http_engine: Arc<DynamicSegmentEngine>,
     hls_downloader: Arc<HlsDownloader>,
@@ -479,6 +516,10 @@ pub struct AppKernel {
     latest_update_result: RwLock<Option<UpdateCheckResult>>,
     update_check_in_flight: AtomicBool,
     update_install_in_flight: AtomicBool,
+    update_cancel_token: Mutex<Option<CancellationToken>>,
+    crawl_cancel_tokens: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    force_recheck_ids: Mutex<HashSet<String>>,
+    prior_crash_info: RwLock<Option<(String, String)>>,
     persist_debouncer: PersistDebouncer,
     persist_lock: Mutex<()>,
     recent_captured_urls: Mutex<HashMap<String, Instant>>,
@@ -513,6 +554,16 @@ impl AppKernel {
         let items = store.load_downloads()?;
         let vault = store.vault().clone();
         let _ = vault.seal_config_in_place(&mut cfg);
+        if cfg
+            .complete_dialog_snooze_until_utc
+            .trim()
+            .eq_ignore_ascii_case("RESTART")
+        {
+            cfg.complete_dialog_snooze_until_utc.clear();
+            let _ = store.save_config(&cfg);
+        }
+
+        let prior_crash = detect_prior_crash_marker(store.base_dir());
 
         let nic_manager = Arc::new(NicBindingManager::new(cfg.bound_network_adapter.clone()));
         let policy = NetworkPolicyManager::with_components_and_private_policy(
@@ -523,38 +574,61 @@ impl AppKernel {
         );
         let download_policy = NetworkPolicyManager::with_components_and_private_policy(
             cfg.clone(),
-            nic_manager,
+            nic_manager.clone(),
             loopback_policy,
             PrivateNetworkPolicy::AllowRoutableLan,
         );
+        let unseal_vault = vault.clone();
+        let unsealer: mhs_net::SecretUnsealer = Arc::new(move |raw| {
+            unseal_vault
+                .unprotect(raw)
+                .ok()
+                .map(|p| p.expose().to_string())
+        });
+        policy.set_secret_unsealer(unsealer.clone());
+        download_policy.set_secret_unsealer(unsealer);
+
+        let global_limiter = create_shared_global_limiter(&cfg);
         let disk_pool = Arc::new(OverlappedDiskPool::default_pool()?);
         let relay_hub = Arc::new(BrowserRelayHub::new(disk_pool.clone()));
-        let http_engine = Arc::new(DynamicSegmentEngine::new(
+        let http_engine = Arc::new(DynamicSegmentEngine::with_global_limiter(
             download_policy.clone(),
             disk_pool.clone(),
             relay_hub.clone(),
+            global_limiter.clone(),
         ));
-        let hls_downloader = Arc::new(HlsDownloader::new(download_policy.clone()));
-        let ftp_downloader = Arc::new(FtpDownloader::new(
+        let hls_downloader = Arc::new(HlsDownloader::with_global_limiter(
             download_policy.clone(),
-            disk_pool.clone(),
+            global_limiter.clone(),
         ));
+        let ftp_downloader = Arc::new(
+            FtpDownloader::new(download_policy.clone(), disk_pool.clone())
+                .with_global_limiter(global_limiter.clone()),
+        );
         let youtube_resolver = Arc::new(YouTubeInnerTubeResolver::new(policy.clone()));
         let media_helpers = Arc::new(MediaHelpersManager::new(store.base_dir(), policy.clone()));
         let debrid_manager = Arc::new(DebridManager::new(policy.clone(), vault.clone()));
         let rss_manager = Arc::new(RssFeedManager::new(policy.clone()));
         let auto_updater = Arc::new(AutoUpdater::new(policy.clone()));
         #[cfg(feature = "torrent")]
-        let torrent_service = Arc::new(TorrentService::with_policy(cfg.clone(), policy.clone()));
+        let torrent_service = Arc::new(TorrentService::with_policy_and_limiter(
+            cfg.clone(),
+            policy.clone(),
+            global_limiter.clone(),
+        ));
         let post_processor = Arc::new(
-            DownloadPostProcessor::new(download_policy.clone())
-                .with_store(store.clone())
-                .with_disk_pool(disk_pool.clone())
-                .with_relay_hub(relay_hub.clone()),
+            DownloadPostProcessor::with_global_limiter(
+                download_policy.clone(),
+                global_limiter.clone(),
+            )
+            .with_store(store.clone())
+            .with_disk_pool(disk_pool.clone())
+            .with_relay_hub(relay_hub.clone()),
         );
 
         let mut scheduler = QueueScheduler::new();
         scheduler.initialize_periodic_sync_on_startup(&cfg, &items, Utc::now());
+        let _ = scheduler.sync_wake_timer(&cfg.queues, Local::now());
 
         let theme_registry = ThemeRegistry::new(Some(store.base_dir()));
         let free_disk_cache = FreeDiskCache::new();
@@ -567,6 +641,7 @@ impl AppKernel {
             items: Arc::new(RwLock::new(ItemStore::from_vec(items))),
             policy,
             download_policy,
+            global_limiter,
             disk_pool,
             http_engine,
             hls_downloader,
@@ -590,6 +665,10 @@ impl AppKernel {
             latest_update_result: RwLock::new(None),
             update_check_in_flight: AtomicBool::new(false),
             update_install_in_flight: AtomicBool::new(false),
+            update_cancel_token: Mutex::new(None),
+            crawl_cancel_tokens: Mutex::new(HashMap::new()),
+            force_recheck_ids: Mutex::new(HashSet::new()),
+            prior_crash_info: RwLock::new(prior_crash.clone()),
             persist_debouncer: PersistDebouncer::new(),
             persist_lock: Mutex::new(()),
             recent_captured_urls: Mutex::new(HashMap::new()),
@@ -599,8 +678,64 @@ impl AppKernel {
         });
 
         let _ = kernel.self_weak.set(Arc::downgrade(&kernel));
+        if let Some(rt) = kernel.effective_runtime_handle() {
+            let _ = nic_manager.start_os_watcher();
+            let mut net_rx = nic_manager.subscribe();
+            let weak_k = Arc::downgrade(&kernel);
+            rt.spawn(async move {
+                loop {
+                    match net_rx.recv().await {
+                        Ok(NetworkEvent::NetworkRestored { .. }) => {
+                            let Some(k) = weak_k.upgrade() else {
+                                break;
+                            };
+                            if k.config_snapshot().auto_resume_on_network_restore {
+                                let _ = k.resume_downloads_after_network_restore();
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+            });
+        }
+        if let Some((marker_path, summary)) = prior_crash {
+            kernel.snapshot_bus.emit_event(UiEvent::PriorCrashDetected {
+                dirty_marker_path: marker_path,
+                summary,
+            });
+        }
         kernel.publish_snapshot_immediate();
         Ok(kernel)
+    }
+
+    pub fn take_prior_crash_info(&self) -> Option<(String, String)> {
+        self.prior_crash_info
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn resume_downloads_after_network_restore(&self) -> usize {
+        let ids: Vec<String> = {
+            let items = self.items.read().unwrap_or_else(|e| e.into_inner());
+            items
+                .iter()
+                .filter(|it| matches!(it.status(), DownloadStatus::Error))
+                .map(|it| it.id.clone())
+                .collect()
+        };
+        let mut resumed = 0usize;
+        for id in ids {
+            self.start_item_by_id(&id);
+            resumed += 1;
+        }
+        if resumed > 0 {
+            self.snapshot_bus.advance_state_epoch();
+            self.publish_snapshot_immediate();
+        }
+        resumed
     }
 
     /// Returns the lock-free current [`UiSnapshot`].
@@ -616,6 +751,12 @@ impl AppKernel {
     /// Subscribes to lifecycle & UI wakeup events (`broadcast::Receiver<UiEvent>`).
     pub fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
         self.snapshot_bus.subscribe_events()
+    }
+
+    /// Emits a [`UiEvent`] to all subscribers and triggers the UI wakeup hook.
+    pub fn emit_ui_event(&self, event: UiEvent) {
+        self.snapshot_bus.emit_event(event);
+        self.snapshot_bus.trigger_wakeup();
     }
 
     /// Installs or clears a synchronous wakeup callback invoked whenever a new [`UiSnapshot`] is committed.
@@ -882,6 +1023,445 @@ impl AppKernel {
                 self.request_ui_shutdown();
                 Ok(CommandOutcome::None)
             }
+            EngineCommand::UpdateDownloadProperties {
+                id,
+                url,
+                file_name,
+                save_directory,
+                category_name,
+                queue_name,
+                referer,
+                description,
+                auth_user,
+                auth_password,
+                archive_password,
+                expected_checksum,
+                deferred_rename_target,
+                max_connections,
+                auto_extract,
+                bypass_debrid,
+                open_when_complete,
+                exit_app_on_complete,
+            } => {
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+                            it.url = u.trim().to_string();
+                        }
+                        if let Some(f) = file_name.filter(|s| !s.trim().is_empty()) {
+                            it.file_name = sanitize_file_name(&f);
+                        }
+                        if let Some(sd) = save_directory
+                            && let Some(norm) =
+                                normalize_safe_capture_save_directory(&sd, self.store.base_dir())
+                        {
+                            it.save_directory = norm;
+                        }
+                        if let Some(cat) = category_name.filter(|s| !s.trim().is_empty()) {
+                            it.category_name = cat;
+                        }
+                        if let Some(q) = queue_name {
+                            it.queue_name = if q.trim().is_empty() {
+                                String::new()
+                            } else {
+                                resolve_canonical_queue_name(&q)
+                            };
+                        }
+                        if let Some(r) = referer {
+                            it.referer = r;
+                        }
+                        if let Some(d) = description {
+                            it.description = d;
+                        }
+                        if let Some(u) = auth_user {
+                            it.auth_user = u;
+                        }
+                        if let Some(pw) = auth_password {
+                            it.auth_password = SecretString::new_plain(pw);
+                        }
+                        if let Some(apw) = archive_password {
+                            it.archive_password = SecretString::new_plain(apw);
+                        }
+                        if let Some(ck) = expected_checksum {
+                            it.expected_checksum = ck;
+                        }
+                        if let Some(dr) = deferred_rename_target {
+                            it.deferred_rename_target = dr.trim().to_string();
+                        }
+                        if let Some(mc) = max_connections.filter(|&v| v > 0) {
+                            it.max_connections = mc;
+                        }
+                        if let Some(ae) = auto_extract {
+                            it.auto_extract = ae;
+                        }
+                        if let Some(bd) = bypass_debrid {
+                            it.bypass_debrid = bd;
+                        }
+                        if let Some(owc) = open_when_complete {
+                            it.open_when_complete = owc;
+                        }
+                        if let Some(eoc) = exit_app_on_complete {
+                            it.exit_app_on_complete = eoc;
+                        }
+                        let _ = self.vault.seal_download_in_place(it);
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::RefreshDownloadAddress {
+                id,
+                new_url,
+                new_referer,
+                new_cookies,
+                resume_now,
+            } => {
+                let trimmed = new_url.trim();
+                let _ = validate_external_uri(trimmed, true)?;
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        it.url = trimmed.to_string();
+                        if let Some(r) = new_referer {
+                            it.referer = r;
+                        }
+                        if let Some(c) = new_cookies {
+                            it.cookies = SecretString::new_plain(c);
+                            let _ = self.vault.seal_download_in_place(it);
+                        }
+                        if it.status() == DownloadStatus::WaitingRefresh
+                            || it.status() == DownloadStatus::Error
+                        {
+                            it.set_status(DownloadStatus::Paused, "Address refreshed");
+                        }
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                if resume_now {
+                    self.start_item_by_id(&id);
+                }
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::SetItemSpeedLimit {
+                id,
+                enabled,
+                limit_kbps,
+            } => {
+                let clamped = limit_kbps.clamp(1, 1_000_000);
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        it.use_item_speed_limit = enabled;
+                        if limit_kbps > 0 {
+                            it.item_speed_limit_kb = clamped;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                #[cfg(feature = "torrent")]
+                {
+                    let eff = if enabled { clamped as u64 } else { 0 };
+                    self.torrent_service.set_session_speed_limit_kbps(&id, eff);
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::UpdateItemCompletionOptions {
+                id,
+                open_when_complete,
+                show_complete_dialog,
+                exit_app_on_complete,
+                auto_extract,
+            } => {
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        if let Some(v) = open_when_complete {
+                            it.open_when_complete = v;
+                        }
+                        if let Some(v) = show_complete_dialog {
+                            it.show_complete_dialog = v;
+                        }
+                        if let Some(v) = exit_app_on_complete {
+                            it.exit_app_on_complete = v;
+                        }
+                        if let Some(v) = auto_extract {
+                            it.auto_extract = v;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::StopLiveRecording { target } => {
+                let count = self.request_live_stream_stop(&target)?;
+                Ok(CommandOutcome::AffectedCount(count))
+            }
+            EngineCommand::MoveQueueItemOrder { id, delta } => {
+                let moved = self.move_queue_item_order(&id, delta);
+                Ok(CommandOutcome::AffectedCount(usize::from(moved)))
+            }
+            EngineCommand::AssignQueue { id, queue_name } => {
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        it.queue_name = if queue_name.trim().is_empty() {
+                            String::new()
+                        } else {
+                            resolve_canonical_queue_name(&queue_name)
+                        };
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::RedownloadInPlace { id } => {
+                let _ = self.pause(&id);
+                let mut found = false;
+                {
+                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(it) = items.get_mut(&id) {
+                        found = true;
+                        if !it.part_file_path.trim().is_empty() {
+                            let p = Path::new(it.part_file_path.trim());
+                            if p.is_file() && !has_reparse_point_in_path(p) {
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                        it.part_file_path.clear();
+                        it.segments.clear();
+                        it.downloaded_bytes = 0;
+                        it.sha256_hex.clear();
+                        it.computed_checksum.clear();
+                        it.checksum_status.clear();
+                        it.etag.clear();
+                        it.etag_host.clear();
+                        it.set_status(DownloadStatus::Queued, "Queued");
+                    }
+                }
+                if !found {
+                    return Err(MhsError::NotFound(format!("download not found: {id}")));
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.schedule_downloads_save();
+                self.publish_snapshot_immediate();
+                self.start_item_by_id(&id);
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::ForceRecheckTorrent { id } => {
+                let _ = self.pause(&id);
+                {
+                    let mut set = self
+                        .force_recheck_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    set.insert(id.clone());
+                }
+                self.start_item_by_id(&id);
+                Ok(CommandOutcome::AffectedCount(1))
+            }
+            EngineCommand::CreateTorrent {
+                request_id,
+                source_path,
+                output_path,
+                trackers,
+                web_seeds,
+                is_private,
+                piece_length,
+                comment,
+            } => {
+                self.spawn_create_torrent(
+                    request_id,
+                    source_path,
+                    output_path,
+                    trackers,
+                    web_seeds,
+                    is_private,
+                    piece_length,
+                    comment,
+                );
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::CrawlSite {
+                request_id,
+                start_url,
+                max_depth,
+                same_domain_only,
+                preset_index,
+                custom_regex,
+            } => {
+                self.spawn_site_crawl(
+                    request_id,
+                    start_url,
+                    max_depth,
+                    same_domain_only,
+                    preset_index,
+                    custom_regex,
+                );
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::CancelSiteCrawl { request_id } => {
+                let guard = self
+                    .crawl_cancel_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(flag) = guard.get(&request_id) {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::FetchRssFeed {
+                request_id,
+                feed_url,
+            } => {
+                self.spawn_fetch_rss_feed(request_id, feed_url);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ProbeMedia {
+                request_id,
+                url,
+                is_playlist,
+            } => {
+                self.spawn_probe_media(request_id, url, is_playlist);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::InstallMediaHelper { request_id, tool } => {
+                self.spawn_install_media_helper(request_id, tool);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ExtractArchive {
+                request_id,
+                archive_path,
+                dest_dir,
+                subfolder_mode,
+                password,
+                delete_archive,
+            } => {
+                self.spawn_extract_archive(
+                    request_id,
+                    archive_path,
+                    dest_dir,
+                    subfolder_mode,
+                    password,
+                    delete_archive,
+                );
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::CancelUpdate => {
+                if let Some(tok) = self
+                    .update_cancel_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    tok.cancel();
+                }
+                self.set_update_install_state(UpdateInstallState::Idle, None);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::RegisterNativeHost {
+                request_id,
+                extension_id,
+            } => {
+                let res = self.register_native_host_for_current_user(extension_id.as_deref());
+                match res {
+                    Ok(msg) => {
+                        self.snapshot_bus.emit_event(UiEvent::NativeHostRegistered {
+                            request_id,
+                            ok: true,
+                            message: msg,
+                        });
+                    }
+                    Err(err) => {
+                        self.snapshot_bus.emit_event(UiEvent::NativeHostRegistered {
+                            request_id,
+                            ok: false,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                self.snapshot_bus.trigger_wakeup();
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::RestartBridge => {
+                self.snapshot_bus
+                    .emit_event(UiEvent::BridgeRestartRequested);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::VerifyDebridAccount {
+                request_id,
+                provider,
+                api_token,
+            } => {
+                self.spawn_verify_debrid_account(request_id, provider, api_token);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ForgetAllSignIns => {
+                self.forget_all_sign_ins()?;
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ResetSkippedVersion => {
+                let _ = self.modify_config(|cfg| {
+                    cfg.skipped_update_version.clear();
+                });
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::RunNetworkDiagnostics { request_id } => {
+                self.spawn_network_diagnostics(request_id);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::RunSpeedTest { request_id } => {
+                self.spawn_speed_test(request_id);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ProbeBatchSizes { request_id, urls } => {
+                self.spawn_probe_batch_sizes(request_id, urls);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::PreviewSound { wav_path, is_error } => {
+                let _ = preview_sound(wav_path.as_deref(), is_error);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ExecuteQueueCompletionActions(actions) => {
+                self.snapshot_bus
+                    .emit_event(UiEvent::QueueCompletionConfirmed(actions));
+                Ok(CommandOutcome::None)
+            }
         }
     }
 
@@ -1009,6 +1589,7 @@ impl AppKernel {
             .save_directory
             .as_deref()
             .and_then(|d| normalize_safe_capture_save_directory(d, self.store.base_dir()));
+        let explicit_save_dir_for_remember = safe_save_dir.clone();
         let effective_save_dir = safe_save_dir
             .or_else(|| {
                 let df = resolved_cat.default_folder.trim();
@@ -1023,9 +1604,26 @@ impl AppKernel {
                     .to_string_lossy()
                     .into_owned()
             });
-        item.save_directory = effective_save_dir;
+        item.save_directory = effective_save_dir.clone();
 
-        if !item.is_torrent {
+        if let Some(chosen_dir) = explicit_save_dir_for_remember
+            && resolved_cat.remember_last_save_path
+            && !chosen_dir.eq_ignore_ascii_case(resolved_cat.default_folder.trim())
+        {
+            let target_cat_name = item.category_name.clone();
+            let _ = self.modify_config(|live_cfg| {
+                if let Some(cat) = live_cfg
+                    .categories
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&target_cat_name))
+                    && cat.remember_last_save_path
+                {
+                    cat.default_folder = chosen_dir;
+                }
+            });
+        }
+
+        if !item.is_torrent && cfg.duplicate_file_mode != 1 {
             item.file_name =
                 ensure_unique_filename_in_dir(Path::new(&item.save_directory), &item.file_name);
         }
@@ -1077,6 +1675,29 @@ impl AppKernel {
         item.is_private_incognito = req.incognito;
         item.exit_app_on_complete = req.exit_when_done;
         item.auto_extract = req.auto_extract.unwrap_or(cfg.auto_extract_archives);
+        if let Some(ref desc) = req.description {
+            item.description = desc.clone();
+        }
+        item.bypass_debrid = req.bypass_debrid;
+        item.use_debrid_for_torrent = req.use_debrid_for_torrent;
+        if let Some(ref sub_langs) = req.subtitle_languages {
+            item.subtitle_languages = sub_langs.clone();
+        }
+        item.embed_subtitles = req.embed_subtitles;
+        item.embed_chapters = req.embed_chapters;
+        if let Some(ref afmt) = req.audio_extract_format
+            && !afmt.trim().is_empty()
+        {
+            item.audio_extract_format = afmt.trim().to_string();
+        }
+        if let Some(ref proxy_ov) = req.proxy_override
+            && !proxy_ov.trim().is_empty()
+        {
+            item.extra.insert(
+                "ShihabProxyOverride".to_string(),
+                serde_json::Value::String(proxy_ov.trim().to_string()),
+            );
+        }
         if let Some(conns) = req.max_connections
             && conns > 0
         {
@@ -1403,6 +2024,7 @@ impl AppKernel {
 
             let row = self.add_capture(AddDownloadRequest {
                 url: trimmed.to_string(),
+                save_directory: req.save_directory.clone(),
                 cookies: scoped_cookies,
                 user_agent: if req.user_agent.trim().is_empty() {
                     None
@@ -1737,22 +2359,19 @@ impl AppKernel {
         include_private: bool,
     ) -> MhsResult<Vec<String>> {
         let cfg = self.config_snapshot();
-        let items_to_start = {
+        let (items_to_start, sync_probes_due) = {
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
             let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             if include_private {
-                sched
-                    .start_queue(queue_name, &cfg, items.as_mut_slice(), Utc::now())
-                    .items_to_start
+                let res = sched.start_queue(queue_name, &cfg, items.as_mut_slice(), Utc::now());
+                (res.items_to_start, res.sync_probes_due)
             } else {
                 let mut visible: Vec<DownloadItem> = items
                     .iter()
                     .filter(|it| !it.is_private_incognito)
                     .cloned()
                     .collect();
-                let started = sched
-                    .start_queue(queue_name, &cfg, &mut visible, Utc::now())
-                    .items_to_start;
+                let res = sched.start_queue(queue_name, &cfg, &mut visible, Utc::now());
                 for vis in &visible {
                     if let Some(live) = items.get_mut(&vis.id)
                         && !live.is_private_incognito
@@ -1761,12 +2380,15 @@ impl AppKernel {
                         live.queue_name = vis.queue_name.clone();
                     }
                 }
-                started
+                (res.items_to_start, res.sync_probes_due)
             }
         };
 
         for id in &items_to_start {
             self.start_item_by_id(id);
+        }
+        for sync_queue in sync_probes_due {
+            self.spawn_periodic_sync_probe(sync_queue);
         }
 
         self.snapshot_bus.advance_state_epoch();
@@ -1832,8 +2454,8 @@ impl AppKernel {
         };
 
         if tick_res.config_mutated {
-            let queues = cfg.queues;
-            let quota_history = cfg.quota_history;
+            let queues = cfg.queues.clone();
+            let quota_history = cfg.quota_history.clone();
             let _ = self.modify_config(|live_cfg| {
                 live_cfg.queues = queues;
                 if quota_history.len() >= live_cfg.quota_history.len() {
@@ -1841,13 +2463,40 @@ impl AppKernel {
                 }
             });
         }
+        if tick_res.wake_timer_updated {
+            let latest_cfg = self.config_snapshot();
+            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = sched.sync_wake_timer(&latest_cfg.queues, Local::now());
+        }
         if !tick_res.items_to_pause.is_empty() {
             self.pause_resolved_ids(&tick_res.items_to_pause, false);
         }
         for id in &tick_res.items_to_start {
             self.start_item_by_id(id);
         }
+        for sync_queue in tick_res.sync_probes_due {
+            self.spawn_periodic_sync_probe(sync_queue);
+        }
         for completion in tick_res.completed_queues {
+            if let Some(ref raw_cmd) = completion.run_command_when_done
+                && !raw_cmd.trim().is_empty()
+            {
+                let _ = run_post_queue_command(raw_cmd);
+            }
+            let needs_countdown = completion.exit_app_when_done
+                || completion.hang_up_when_done
+                || (!completion.system_power_action_when_done.trim().is_empty()
+                    && !completion
+                        .system_power_action_when_done
+                        .trim()
+                        .eq_ignore_ascii_case("None"));
+            if needs_countdown {
+                self.snapshot_bus
+                    .emit_event(UiEvent::QueueCompletionCountdown {
+                        actions: completion.clone(),
+                        countdown_secs: 30,
+                    });
+            }
             self.snapshot_bus
                 .emit_event(UiEvent::QueueCompleted(completion));
         }
@@ -2152,10 +2801,12 @@ impl AppKernel {
     where
         F: FnOnce(&mut AppConfig) -> MhsResult<(bool, R)>,
     {
-        let (committed, result) = {
+        let (committed, result, services_changed) = {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut new_cfg = self.config_snapshot();
+            let prev_cfg = self.config_snapshot();
+            let mut new_cfg = prev_cfg.clone();
             let (should_commit, result) = mutate(&mut new_cfg)?;
+            let mut services_changed = false;
             if should_commit {
                 self.vault.seal_config_in_place(&mut new_cfg)?;
                 self.store.save_config(&new_cfg)?;
@@ -2164,20 +2815,42 @@ impl AppKernel {
                 self.download_policy.update_config(new_cfg.clone());
                 #[cfg(feature = "torrent")]
                 self.torrent_service.update_config(new_cfg.clone());
-                self.http_engine.set_global_speed_limit_kb(
-                    new_cfg.global_speed_limiter_enabled,
-                    new_cfg.global_speed_limit_kb,
-                );
+                let global_bps =
+                    if new_cfg.global_speed_limiter_enabled && new_cfg.global_speed_limit_kb > 0 {
+                        (new_cfg.global_speed_limit_kb as u64).saturating_mul(1024)
+                    } else {
+                        0
+                    };
+                self.global_limiter.set_rate(global_bps);
+                if prev_cfg.launch_on_startup != new_cfg.launch_on_startup {
+                    if new_cfg.launch_on_startup {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = set_run_startup_entry(&exe);
+                        }
+                    } else {
+                        let _ = remove_run_startup_entry();
+                    }
+                }
+                services_changed = prev_cfg.remote_web_enabled != new_cfg.remote_web_enabled
+                    || prev_cfg.remote_web_port != new_cfg.remote_web_port
+                    || prev_cfg.enable_click_n_load != new_cfg.enable_click_n_load
+                    || prev_cfg.click_n_load_port != new_cfg.click_n_load_port
+                    || prev_cfg.local_bridge_port != new_cfg.local_bridge_port;
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.sync_power_guard(&new_cfg);
+                    let _ = sched.sync_wake_timer(&new_cfg.queues, Local::now());
                 }
                 self.snapshot_bus.advance_state_epoch();
             }
-            (should_commit, result)
+            (should_commit, result, services_changed)
         };
         if committed {
             self.publish_snapshot_immediate();
+            if services_changed {
+                self.snapshot_bus
+                    .emit_event(UiEvent::ConfigServicesSyncRequested);
+            }
         }
         Ok(result)
     }
@@ -2443,14 +3116,35 @@ impl AppKernel {
                                 &initial_file_name,
                                 &initial_deferred_rename,
                             );
-                            it.set_status(DownloadStatus::Completed, "Complete");
-                            Some((it.file_name.clone(), it.exit_app_on_complete))
+                            let final_label = if work_item.status() == DownloadStatus::Completed
+                                && !work_item.status_text.trim().is_empty()
+                                && !work_item.status_text.eq_ignore_ascii_case("Complete")
+                            {
+                                work_item.status_text.clone()
+                            } else {
+                                "Complete".to_string()
+                            };
+                            it.set_status(DownloadStatus::Completed, &final_label);
+                            Some((
+                                it.file_name.clone(),
+                                it.save_directory.clone(),
+                                it.open_when_complete,
+                                it.show_complete_dialog,
+                                it.exit_app_on_complete,
+                            ))
                         } else {
                             None
                         }
                     }
                 };
-                let Some((file_name, exit_on_done)) = updated else {
+                let Some((
+                    file_name,
+                    save_directory,
+                    open_when_complete,
+                    show_complete_dialog,
+                    exit_on_done,
+                )) = updated
+                else {
                     return;
                 };
 
@@ -2461,6 +3155,9 @@ impl AppKernel {
                 self.snapshot_bus.emit_event(UiEvent::DownloadCompleted {
                     id: item_id,
                     file_name,
+                    save_directory,
+                    open_when_complete,
+                    show_complete_dialog,
                     exit_app_on_complete: exit_on_done,
                 });
             }
@@ -2646,6 +3343,14 @@ impl AppKernel {
         let _ = self.modify_config(|live_cfg| {
             stamp_last_update_check_utc(live_cfg);
         });
+        if res.ok && res.update_available {
+            self.snapshot_bus
+                .emit_event(UiEvent::UpdateAvailableNotified {
+                    latest_version: res.latest_version.clone(),
+                    html_url: res.html_url.clone(),
+                    release_notes: res.release_notes.clone(),
+                });
+        }
         Ok(res)
     }
 
@@ -2696,45 +3401,79 @@ impl AppKernel {
             None,
         );
 
+        let cancel_tok = CancellationToken::new();
+        {
+            let mut guard = self
+                .update_cancel_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(cancel_tok.clone()) {
+                prev.cancel();
+            }
+        }
+
         let kernel_weak = self.self_weak.get().cloned();
         let progress_cb = move |bytes_received: u64, total_bytes: u64| {
             if let Some(ref weak) = kernel_weak
                 && let Some(kernel) = weak.upgrade()
             {
+                let is_verifying = total_bytes > 0 && bytes_received >= total_bytes;
                 {
                     let mut st = kernel
                         .update_status
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
-                    st.install_state = UpdateInstallState::Downloading {
-                        bytes_received,
-                        total_bytes,
+                    st.install_state = if is_verifying {
+                        UpdateInstallState::VerifyingSha256
+                    } else {
+                        UpdateInstallState::Downloading {
+                            bytes_received,
+                            total_bytes,
+                        }
                     };
                     st.last_error = None;
                 }
+                kernel
+                    .snapshot_bus
+                    .emit_event(UiEvent::UpdateDownloadProgress {
+                        bytes_received,
+                        total_bytes,
+                        stage: if is_verifying {
+                            "VerifyingSha256".to_string()
+                        } else {
+                            "Downloading".to_string()
+                        },
+                    });
                 kernel.publish_snapshot_coalesced();
             }
         };
 
-        let pinned = match self
-            .auto_updater
-            .download_and_verify_with_progress(
-                &check,
-                &cfg,
-                self.store.base_dir(),
-                Some(&progress_cb),
-            )
-            .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                let msg = err.to_string();
-                self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
-                return Err(err);
+        let dl_fut = self.auto_updater.download_and_verify_with_progress(
+            &check,
+            &cfg,
+            self.store.base_dir(),
+            Some(&progress_cb),
+        );
+        let pinned = tokio::select! {
+            biased;
+            _ = cancel_tok.cancelled() => {
+                self.set_update_install_state(UpdateInstallState::Idle, None);
+                return Err(MhsError::Cancelled);
+            }
+            res = dl_fut => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                    return Err(err);
+                }
             }
         };
-
-        self.set_update_install_state(UpdateInstallState::VerifyingSha256, None);
+        let _ = self
+            .update_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
 
         let launch_args =
             build_verified_update_launch_args(check.install_mode, &check.current_version);
@@ -2865,9 +3604,8 @@ impl AppKernel {
         let progress_cb = self.make_progress_callback(item_id.clone(), run_id, cancel.clone());
 
         if work_item.is_torrent {
-            if work_item.use_debrid_for_torrent
-                && !work_item.bypass_debrid
-                && let Some(unlocked) = self
+            if work_item.use_debrid_for_torrent && !work_item.bypass_debrid {
+                let unlocked = self
                     .debrid_manager
                     .try_unlock_torrent_or_magnet(
                         if work_item.torrent_magnet_or_path.trim().is_empty() {
@@ -2879,15 +3617,23 @@ impl AppKernel {
                         cancel,
                     )
                     .await
-            {
+                    .ok_or_else(|| {
+                        MhsError::Io(std::io::Error::other(
+                            "Debrid torrent/magnet cloud unlock failed (refusing silent fallback to direct P2P swarm to protect privacy).",
+                        ))
+                    })?;
                 work_item.is_torrent = false;
                 work_item.url = unlocked.unrestricted_url;
                 if !unlocked.file_name.trim().is_empty() {
-                    let unique = ensure_unique_filename_in_dir(
-                        Path::new(work_item.save_directory.trim()),
-                        &unlocked.file_name,
-                    );
-                    work_item.file_name = unique;
+                    let next_name = if work_cfg.duplicate_file_mode == 1 {
+                        sanitize_file_name(&unlocked.file_name)
+                    } else {
+                        ensure_unique_filename_in_dir(
+                            Path::new(work_item.save_directory.trim()),
+                            &unlocked.file_name,
+                        )
+                    };
+                    work_item.file_name = next_name;
                 }
                 if unlocked.max_chunks > 0 {
                     work_item.max_connections =
@@ -2918,6 +3664,15 @@ impl AppKernel {
                             work_cfg,
                         );
                         return Ok(post.final_path);
+                    }
+                    if tor_path.is_dir() && work_cfg.write_zone_identifier {
+                        let motw_dir = tor_path.clone();
+                        let host_url = work_item.url.clone();
+                        let ref_url = work_item.referer.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            apply_motw_dir_recursively(&motw_dir, &host_url, &ref_url);
+                        })
+                        .await;
                     }
                     return Ok(tor_path);
                 }
@@ -3237,6 +3992,17 @@ impl AppKernel {
                 .collect()
         });
 
+        let force_recheck = self
+            .force_recheck_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&work_item.id);
+        let speed_limit_kbps =
+            if work_item.use_item_speed_limit && work_item.item_speed_limit_kb > 0 {
+                work_item.item_speed_limit_kb as u64
+            } else {
+                0
+            };
         let req = AddTorrentRequest {
             target: Some(target_str.clone()),
             metadata: None,
@@ -3250,9 +4016,10 @@ impl AppKernel {
             target_share_ratio: work_item.torrent_target_share_ratio,
             max_seed_minutes: u32::try_from(work_item.torrent_max_seed_minutes.max(0)).unwrap_or(0),
             max_seed_duration: None,
-            force_recheck: false,
+            force_recheck,
             item_id: Some(work_item.id.clone()),
             direct_peers: Vec::new(),
+            speed_limit_kbps,
         };
 
         let handle = match self.torrent_service.add_torrent(req.clone()).await {
@@ -3279,6 +4046,17 @@ impl AppKernel {
             match snap.status {
                 TorrentSessionStatus::Completed => {
                     let _ = self.torrent_service.remove(&info_hash, false).await;
+                    if snap.uploaded_bytes > 0 {
+                        work_item.set_status(
+                            DownloadStatus::Completed,
+                            &format!("Complete (Seeded {:.2}x)", snap.share_ratio),
+                        );
+                    } else if snap.files.len() > 1 {
+                        work_item.set_status(
+                            DownloadStatus::Completed,
+                            &format!("Complete ({} files)", snap.files.len()),
+                        );
+                    }
                     let safe_leaf = sanitize_file_name(if snap.name.trim().is_empty() {
                         &work_item.file_name
                     } else {
@@ -4098,6 +4876,61 @@ impl AppKernel {
         } else {
             live.map_or(-1, |l| l.eta_seconds)
         };
+        let (torrent_files, torrent_peers, torrent_trackers) = {
+            #[cfg(feature = "torrent")]
+            {
+                if it.is_torrent
+                    && let Some(snap) = self.torrent_service.telemetry_by_item_id(&it.id)
+                {
+                    let files = snap
+                        .files
+                        .into_iter()
+                        .map(|f| TorrentFileRowView {
+                            index: f.index,
+                            relative_path: f.relative_path,
+                            size_bytes: f.size_bytes,
+                            completed_bytes: f.completed_bytes,
+                            selected: f.selected,
+                        })
+                        .collect();
+                    let peers = snap
+                        .peers
+                        .into_iter()
+                        .map(|p| TorrentPeerRowView {
+                            endpoint: p.endpoint,
+                            ip: p.ip,
+                            country_code: p.country_code,
+                            country_badge: p.country_badge,
+                            client_name: p.client_name,
+                            direction: p.direction,
+                            flags: p.flags,
+                            downloaded_bytes: p.downloaded_bytes,
+                            uploaded_bytes: p.uploaded_bytes,
+                            progress_percent: p.progress_percent,
+                        })
+                        .collect();
+                    let trackers = snap
+                        .trackers
+                        .into_iter()
+                        .map(|t| TorrentTrackerRowView {
+                            url: t.url,
+                            status: t.status,
+                            peers_returned: t.peers_returned,
+                            seeders: t.seeders,
+                            leechers: t.leechers,
+                            last_announce_utc: t.last_announce_utc,
+                        })
+                        .collect();
+                    (files, peers, trackers)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                }
+            }
+            #[cfg(not(feature = "torrent"))]
+            {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
         DownloadRowView {
             id: it.id.clone(),
             url: it.url.clone(),
@@ -4137,7 +4970,849 @@ impl AppKernel {
             active_workers: live.map_or(0, |l| l.active_workers),
             segments: it.segments.clone(),
             torrent_pieces: live.map_or_else(Vec::new, |l| l.torrent_pieces.clone()),
+            referer: it.referer.clone(),
+            description: it.description.clone(),
+            auth_user: it.auth_user.clone(),
+            auth_password: it.auth_password.expose().to_string(),
+            archive_password: it.archive_password.expose().to_string(),
+            etag: it.etag.clone(),
+            etag_host: it.etag_host.clone(),
+            auto_extract: it.auto_extract,
+            bypass_debrid: it.bypass_debrid,
+            show_complete_dialog: it.show_complete_dialog,
+            open_when_complete: it.open_when_complete,
+            exit_app_on_complete: it.exit_app_on_complete,
+            deferred_rename_target: it.deferred_rename_target.clone(),
+            speed_limit_kbps: if it.use_item_speed_limit {
+                it.item_speed_limit_kb
+            } else {
+                0
+            },
+            torrent_files,
+            torrent_peers,
+            torrent_trackers,
         }
+    }
+
+    fn move_queue_item_order(&self, id: &str, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let moved = {
+            let mut store = self.items.write().unwrap_or_else(|e| e.into_inner());
+            let Some(&cur_idx) = store.index_by_id.get(id) else {
+                return false;
+            };
+            let q_name = store.items[cur_idx].queue_name.clone();
+            let same_queue_indices: Vec<usize> = store
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.queue_name.eq_ignore_ascii_case(&q_name))
+                .map(|(idx, _)| idx)
+                .collect();
+            let Some(pos) = same_queue_indices.iter().position(|&idx| idx == cur_idx) else {
+                return false;
+            };
+            let target_pos = if delta < 0 {
+                pos.saturating_sub(delta.unsigned_abs() as usize)
+            } else {
+                (pos + delta as usize).min(same_queue_indices.len().saturating_sub(1))
+            };
+            if target_pos == pos {
+                return false;
+            }
+            let target_idx = same_queue_indices[target_pos];
+            store.items.swap(cur_idx, target_idx);
+            store.rebuild_index();
+            true
+        };
+        if moved {
+            self.snapshot_bus.advance_state_epoch();
+            self.schedule_downloads_save();
+            self.publish_snapshot_immediate();
+        }
+        moved
+    }
+
+    fn spawn_periodic_sync_probe(&self, queue_name: String) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            return;
+        };
+        rt.spawn(async move {
+            let candidates: Vec<DownloadItem> = {
+                let items = kernel.items.read().unwrap_or_else(|e| e.into_inner());
+                items
+                    .iter()
+                    .filter(|it| {
+                        it.queue_name.eq_ignore_ascii_case(&queue_name)
+                            && it.status() == DownloadStatus::Completed
+                            && !it.is_torrent
+                            && !it.is_ytdlp_job
+                            && !it.is_gallery_job
+                            && (starts_with_ascii_ci(&it.url, "http://")
+                                || starts_with_ascii_ci(&it.url, "https://"))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if candidates.is_empty() {
+                return;
+            }
+            let client = MhsHttpClient::new(kernel.download_policy.clone());
+            for item in candidates {
+                let Ok(meta) = client
+                    .probe_url_with_spec(HttpRequestSpec::probe_get(&item.url))
+                    .await
+                else {
+                    continue;
+                };
+                if !meta.success {
+                    continue;
+                }
+                if is_remote_sync_update_available(
+                    &meta.etag,
+                    &meta.last_modified,
+                    meta.content_length,
+                    &item,
+                ) {
+                    let _ = kernel.dispatch(EngineCommand::RedownloadInPlace { id: item.id });
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_create_torrent(
+        &self,
+        request_id: u64,
+        source_path: String,
+        output_path: String,
+        trackers: Vec<String>,
+        web_seeds: Vec<String>,
+        is_private: bool,
+        piece_length: Option<u64>,
+        comment: Option<String>,
+    ) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus.emit_event(UiEvent::TorrentCreated {
+                request_id,
+                output_path: None,
+                info_hash_hex: None,
+                error: Some("background runtime unavailable".to_string()),
+            });
+            return;
+        };
+        rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                create_torrent_with_options(
+                    &source_path,
+                    &output_path,
+                    trackers,
+                    web_seeds,
+                    is_private,
+                    piece_length,
+                    comment,
+                )
+            })
+            .await;
+            let ev = match res {
+                Ok(Ok((out, hash))) => UiEvent::TorrentCreated {
+                    request_id,
+                    output_path: Some(out),
+                    info_hash_hex: Some(hash),
+                    error: None,
+                },
+                Ok(Err(err)) => UiEvent::TorrentCreated {
+                    request_id,
+                    output_path: None,
+                    info_hash_hex: None,
+                    error: Some(err),
+                },
+                Err(e) => UiEvent::TorrentCreated {
+                    request_id,
+                    output_path: None,
+                    info_hash_hex: None,
+                    error: Some(format!("create torrent task panicked: {e}")),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_site_crawl(
+        &self,
+        request_id: u64,
+        start_url: String,
+        max_depth: u8,
+        same_domain_only: bool,
+        preset_index: usize,
+        custom_regex: Option<String>,
+    ) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus.emit_event(UiEvent::SiteCrawlCompleted {
+                request_id,
+                start_url,
+                pages_visited: 0,
+                items: Vec::new(),
+                cancelled: false,
+                error: Some("background runtime unavailable".to_string()),
+            });
+            return;
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self
+                .crawl_cancel_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(request_id, cancel_flag.clone());
+        }
+        rt.spawn(async move {
+            let client = MhsHttpClient::new(kernel.policy.clone());
+            let req = SiteGrabberRequest {
+                start_url: start_url.clone(),
+                max_depth: max_depth.clamp(1, 3),
+                same_domain_only,
+                preset: SiteGrabberPreset::from_index(preset_index),
+                custom_regex,
+                max_pages: 35,
+            };
+            let ev = match crawl_site(&client, &req, &cancel_flag).await {
+                Ok(res) => UiEvent::SiteCrawlCompleted {
+                    request_id,
+                    start_url: res.start_url,
+                    pages_visited: res.pages_visited,
+                    items: res
+                        .items
+                        .into_iter()
+                        .map(|it| GrabbedUrlView {
+                            url: it.url,
+                            title: it.title,
+                            extension: it.extension,
+                            content_length: it.content_length,
+                        })
+                        .collect(),
+                    cancelled: res.cancelled,
+                    error: None,
+                },
+                Err(err) => UiEvent::SiteCrawlCompleted {
+                    request_id,
+                    start_url,
+                    pages_visited: 0,
+                    items: Vec::new(),
+                    cancelled: cancel_flag.load(Ordering::Acquire),
+                    error: Some(err.to_string()),
+                },
+            };
+            {
+                let mut guard = kernel
+                    .crawl_cancel_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&request_id);
+            }
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_fetch_rss_feed(&self, request_id: u64, feed_url: String) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus.emit_event(UiEvent::RssFeedFetched {
+                request_id,
+                feed_url,
+                feed_title: String::new(),
+                entries: Vec::new(),
+                error: Some("background runtime unavailable".to_string()),
+            });
+            return;
+        };
+        rt.spawn(async move {
+            let ev = match kernel.rss_manager.fetch_and_parse_feed(&feed_url).await {
+                Ok(parsed) => UiEvent::RssFeedFetched {
+                    request_id,
+                    feed_url,
+                    feed_title: parsed.feed_title,
+                    entries: parsed
+                        .items
+                        .into_iter()
+                        .map(|e| RssEntryView {
+                            guid: e.guid_id,
+                            title: e.title,
+                            download_url: e.download_url,
+                            size_bytes: e.size_bytes,
+                            published_utc: e.published_date,
+                        })
+                        .collect(),
+                    error: None,
+                },
+                Err(err) => UiEvent::RssFeedFetched {
+                    request_id,
+                    feed_url,
+                    feed_title: String::new(),
+                    entries: Vec::new(),
+                    error: Some(err.to_string()),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_probe_media(&self, request_id: u64, url: String, is_playlist: bool) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus.emit_event(UiEvent::MediaProbeCompleted {
+                request_id,
+                url,
+                is_playlist,
+                json_payload: None,
+                error: Some("background runtime unavailable".to_string()),
+            });
+            return;
+        };
+        rt.spawn(async move {
+            let cfg = kernel.config_snapshot();
+            let store = kernel.store.clone();
+            let url_clone = url.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                probe_video_info_blocking(&store, &cfg, &url_clone, is_playlist)
+            })
+            .await;
+            let ev = match res {
+                Ok(Ok(json_payload)) => UiEvent::MediaProbeCompleted {
+                    request_id,
+                    url,
+                    is_playlist,
+                    json_payload: Some(json_payload.to_string()),
+                    error: None,
+                },
+                Ok(Err(err)) => UiEvent::MediaProbeCompleted {
+                    request_id,
+                    url,
+                    is_playlist,
+                    json_payload: None,
+                    error: Some(err),
+                },
+                Err(e) => UiEvent::MediaProbeCompleted {
+                    request_id,
+                    url,
+                    is_playlist,
+                    json_payload: None,
+                    error: Some(format!("media probe panicked: {e}")),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_install_media_helper(&self, request_id: u64, tool: String) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus
+                .emit_event(UiEvent::MediaHelperInstallProgress {
+                    request_id,
+                    tool,
+                    status: "Failed".to_string(),
+                    done: true,
+                    ok: false,
+                    installed_path: None,
+                    error: Some("background runtime unavailable".to_string()),
+                });
+            return;
+        };
+        rt.spawn(async move {
+            let parsed_tool = match tool.trim().to_ascii_lowercase().as_str() {
+                "yt-dlp" | "ytdlp" | "yt_dlp" => Some(HelperTool::YtDlp),
+                "ffmpeg" => Some(HelperTool::Ffmpeg),
+                "deno" => Some(HelperTool::Deno),
+                "gallery-dl" | "gallerydl" | "gallery_dl" => Some(HelperTool::GalleryDl),
+                _ => None,
+            };
+            let Some(helper_tool) = parsed_tool else {
+                kernel
+                    .snapshot_bus
+                    .emit_event(UiEvent::MediaHelperInstallProgress {
+                        request_id,
+                        tool,
+                        status: "Unsupported tool".to_string(),
+                        done: true,
+                        ok: false,
+                        installed_path: None,
+                        error: Some("Unsupported media helper tool name".to_string()),
+                    });
+                kernel.snapshot_bus.trigger_wakeup();
+                return;
+            };
+            let k_cb = kernel.clone();
+            let tool_cb = tool.clone();
+            let on_status = move |msg: &str| {
+                k_cb.snapshot_bus
+                    .emit_event(UiEvent::MediaHelperInstallProgress {
+                        request_id,
+                        tool: tool_cb.clone(),
+                        status: msg.to_string(),
+                        done: false,
+                        ok: true,
+                        installed_path: None,
+                        error: None,
+                    });
+                k_cb.snapshot_bus.trigger_wakeup();
+            };
+            let ev = match kernel
+                .media_helpers
+                .install_tool(helper_tool, Some(&on_status))
+                .await
+            {
+                Ok(path) => UiEvent::MediaHelperInstallProgress {
+                    request_id,
+                    tool,
+                    status: "Installed".to_string(),
+                    done: true,
+                    ok: true,
+                    installed_path: Some(path.to_string_lossy().into_owned()),
+                    error: None,
+                },
+                Err(err) => UiEvent::MediaHelperInstallProgress {
+                    request_id,
+                    tool,
+                    status: "Failed".to_string(),
+                    done: true,
+                    ok: false,
+                    installed_path: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_extract_archive(
+        &self,
+        request_id: u64,
+        archive_path: String,
+        dest_dir: String,
+        subfolder_mode: String,
+        password: Option<String>,
+        delete_archive: bool,
+    ) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus
+                .emit_event(UiEvent::ArchiveExtractCompleted {
+                    request_id,
+                    archive_path,
+                    output_root: None,
+                    extracted_files: 0,
+                    total_bytes: 0,
+                    error: Some("background runtime unavailable".to_string()),
+                });
+            return;
+        };
+        rt.spawn(async move {
+            let cfg = kernel.config_snapshot();
+            let mode = if subfolder_mode.trim().eq_ignore_ascii_case("Always") {
+                SubfolderMode::Always
+            } else if subfolder_mode.trim().eq_ignore_ascii_case("Never") {
+                SubfolderMode::Never
+            } else {
+                SubfolderMode::Smart
+            };
+            let mut passwords = Vec::new();
+            if let Some(p) = password.filter(|s| !s.is_empty()) {
+                passwords.push(Zeroizing::new(p));
+            }
+            for saved in &cfg.saved_archive_passwords {
+                let plain = saved.expose();
+                if !plain.is_empty() && !passwords.iter().any(|p| p.as_str() == plain) {
+                    passwords.push(Zeroizing::new(plain.to_string()));
+                }
+            }
+            let arch_clone = archive_path.clone();
+            let req = ExtractRequest {
+                archive_path: PathBuf::from(&archive_path),
+                dest_dir: PathBuf::from(&dest_dir),
+                subfolder_mode: mode,
+                passwords,
+                write_motw: cfg.write_zone_identifier,
+                delete_archive_on_success: delete_archive,
+                use_hatch_zip_in_place: cfg.use_hatch_zip_in_place,
+                ..Default::default()
+            };
+            let ev = match tokio::task::spawn_blocking(move || SafeArchiveExtractor::extract(req))
+                .await
+            {
+                Ok(Ok(res)) => UiEvent::ArchiveExtractCompleted {
+                    request_id,
+                    archive_path: arch_clone,
+                    output_root: Some(res.output_root.to_string_lossy().into_owned()),
+                    extracted_files: res.extracted_files,
+                    total_bytes: res.total_bytes,
+                    error: None,
+                },
+                Ok(Err(err)) => UiEvent::ArchiveExtractCompleted {
+                    request_id,
+                    archive_path: arch_clone,
+                    output_root: None,
+                    extracted_files: 0,
+                    total_bytes: 0,
+                    error: Some(err.to_string()),
+                },
+                Err(e) => UiEvent::ArchiveExtractCompleted {
+                    request_id,
+                    archive_path: arch_clone,
+                    output_root: None,
+                    extracted_files: 0,
+                    total_bytes: 0,
+                    error: Some(format!("archive extract panicked: {e}")),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn register_native_host_for_current_user(
+        &self,
+        extension_id: Option<&str>,
+    ) -> MhsResult<String> {
+        let exe_path = std::env::current_exe()?;
+        let data_dir = self.store.base_dir();
+        let mut allowed_ids: Vec<String> = Vec::new();
+        if let Some(raw) = extension_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut clean = raw;
+            if clean.len() >= 19 && clean[..19].eq_ignore_ascii_case("chrome-extension://") {
+                clean = &clean[19..];
+            }
+            let clean = clean.trim_end_matches('/').to_ascii_lowercase();
+            if clean.len() != 32 || !clean.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+                return Err(MhsError::Internal(
+                    "Please enter a valid Chromium Extension ID (32 lowercase letters a-p)."
+                        .to_string(),
+                ));
+            }
+            allowed_ids.push(clean);
+        }
+        if let Some(exe_dir) = exe_path.parent() {
+            let bundled_ext = exe_dir.join("extension");
+            if bundled_ext.is_dir()
+                && let Some(bundled_id) = compute_unpacked_ext_id(&bundled_ext)
+                && !allowed_ids.contains(&bundled_id)
+            {
+                allowed_ids.push(bundled_id);
+            }
+        }
+        let chromium_manifest_path = data_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+        if let Ok(raw) = std::fs::read_to_string(&chromium_manifest_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = val.get("allowed_origins").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = s
+                        .trim()
+                        .trim_start_matches("chrome-extension://")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase();
+                    if clean.len() == 32
+                        && clean.bytes().all(|b| (b'a'..=b'p').contains(&b))
+                        && !allowed_ids.contains(&clean)
+                    {
+                        allowed_ids.push(clean);
+                    }
+                }
+            }
+        }
+        if allowed_ids.is_empty() {
+            return Err(MhsError::Internal(
+                "Please enter a valid Chromium Extension ID (32 lowercase letters a-p)."
+                    .to_string(),
+            ));
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let exe_safe = exe_path
+            .to_string_lossy()
+            .replace('"', "")
+            .replace('%', "%%");
+        let launcher_path = data_dir.join("shihab_native_host_launcher.cmd");
+        std::fs::write(
+            &launcher_path,
+            format!("@echo off\r\n\"{exe_safe}\" --shihab-native-messaging-host\r\n").as_bytes(),
+        )?;
+        let _ = apply_restricted_file_acl(&launcher_path);
+        let origins: Vec<String> = allowed_ids
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
+        let chromium_json = serde_json::to_string_pretty(&serde_json::json!({
+            "name": NATIVE_MESSAGING_HOST_NAME,
+            "description": "MHS Download Manager Native Messaging Host (mdm.exe)",
+            "path": launcher_path.to_string_lossy(),
+            "type": "stdio",
+            "allowed_origins": origins,
+        }))?;
+        std::fs::write(&chromium_manifest_path, chromium_json.as_bytes())?;
+        let _ = apply_restricted_file_acl(&chromium_manifest_path);
+
+        let firefox_manifest_path =
+            data_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.firefox.json"));
+        let firefox_json = serde_json::to_string_pretty(&serde_json::json!({
+            "name": NATIVE_MESSAGING_HOST_NAME,
+            "description": "MHS Download Manager Native Messaging Host (mdm.exe)",
+            "path": launcher_path.to_string_lossy(),
+            "type": "stdio",
+            "allowed_extensions": [FIREFOX_EXTENSION_ID],
+        }))?;
+        std::fs::write(&firefox_manifest_path, firefox_json.as_bytes())?;
+        let _ = apply_restricted_file_acl(&firefox_manifest_path);
+
+        write_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, &chromium_manifest_path, false)
+            .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
+        write_native_host_keys(&GECKO_NATIVE_HOST_KEYS, &firefox_manifest_path, false)
+            .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
+
+        Ok(format!(
+            "Native Messaging Host registered in HKCU for {} Chromium ID(s) + Firefox ({}).",
+            allowed_ids.len(),
+            chromium_manifest_path.display()
+        ))
+    }
+
+    fn spawn_verify_debrid_account(&self, request_id: u64, provider: String, api_token: String) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            self.snapshot_bus.emit_event(UiEvent::DebridVerified {
+                request_id,
+                provider,
+                ok: false,
+                username: String::new(),
+                account_status: String::new(),
+                error: Some("background runtime unavailable".to_string()),
+            });
+            return;
+        };
+        rt.spawn(async move {
+            let mut acct = DebridAccount {
+                provider: provider.clone(),
+                encrypted_api_token: SecretString::new_plain(api_token),
+                enabled: true,
+                ..Default::default()
+            };
+            let res = kernel.debrid_manager.verify_account(&mut acct).await;
+            let ev = match res {
+                Ok(chk) => UiEvent::DebridVerified {
+                    request_id,
+                    provider,
+                    ok: chk.active,
+                    username: acct.username,
+                    account_status: chk.status_summary.clone(),
+                    error: if chk.active {
+                        None
+                    } else {
+                        Some(chk.status_summary)
+                    },
+                },
+                Err(err) => UiEvent::DebridVerified {
+                    request_id,
+                    provider,
+                    ok: false,
+                    username: String::new(),
+                    account_status: "Error".to_string(),
+                    error: Some(err.to_string()),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_network_diagnostics(&self, request_id: u64) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            return;
+        };
+        rt.spawn(async move {
+            let cfg = kernel.config_snapshot();
+            let adapters: Vec<NetworkAdapterView> = enumerate_live_adapters()
+                .into_iter()
+                .map(|a| NetworkAdapterView {
+                    display_label: a.display_label(),
+                    name: a.name,
+                    description: a.description,
+                    is_up: a.is_up,
+                    ipv4_addrs: a.ipv4_addrs.into_iter().map(|ip| ip.to_string()).collect(),
+                    ipv6_addrs: a.ipv6_addrs.into_iter().map(|ip| ip.to_string()).collect(),
+                })
+                .collect();
+
+            let dns_start = Instant::now();
+            let dns_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                kernel
+                    .policy
+                    .resolver()
+                    .resolve_socket_addrs("github.com", 443),
+            )
+            .await;
+            let dns_latency_ms = dns_start.elapsed().as_millis() as u64;
+            let (dns_ok, dns_detail) = match dns_res {
+                Ok(Ok(addrs)) if !addrs.is_empty() => (
+                    true,
+                    format!(
+                        "Resolved github.com -> {} ({} ms)",
+                        addrs[0].ip(),
+                        dns_latency_ms
+                    ),
+                ),
+                Ok(Ok(_)) => (false, "DNS returned 0 addresses".to_string()),
+                Ok(Err(e)) => (false, format!("DNS error: {e}")),
+                Err(_) => (false, "DNS probe timed out".to_string()),
+            };
+
+            let bridge_port = u16::try_from(cfg.local_bridge_port)
+                .ok()
+                .filter(|&p| p > 0)
+                .unwrap_or(45779);
+            let bridge_listening = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::TcpStream::connect(("127.0.0.1", bridge_port)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+
+            let report = NetworkDiagnosticsReport {
+                dns_mode: cfg.dns_mode.clone(),
+                dns_provider: cfg.dns_provider.clone(),
+                dns_ok,
+                dns_latency_ms,
+                dns_detail,
+                proxy_mode: cfg.proxy_mode.clone(),
+                bound_adapter: if cfg.bound_network_adapter.trim().is_empty() {
+                    "Any / System Default".to_string()
+                } else {
+                    cfg.bound_network_adapter.clone()
+                },
+                bridge_port,
+                bridge_listening,
+                remote_web_enabled: cfg.remote_web_enabled,
+                remote_web_port: u16::try_from(cfg.remote_web_port).unwrap_or(8463),
+                cnl2_enabled: cfg.enable_click_n_load,
+                cnl2_port: u16::try_from(cfg.click_n_load_port).unwrap_or(9666),
+                adapters,
+            };
+            kernel
+                .snapshot_bus
+                .emit_event(UiEvent::NetworkDiagnosticsCompleted { request_id, report });
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_speed_test(&self, request_id: u64) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            return;
+        };
+        rt.spawn(async move {
+            let client = MhsHttpClient::new(kernel.policy.clone());
+            let test_url = "https://speed.cloudflare.com/__down?bytes=5000000";
+            let start = Instant::now();
+            let ev = match tokio::time::timeout(
+                Duration::from_secs(15),
+                client.send(HttpRequestSpec::probe_get(test_url)),
+            )
+            .await
+            {
+                Ok(Ok(mut resp)) if resp.status().is_success() => {
+                    let latency_ms = start.elapsed().as_millis() as u64;
+                    let dl_start = Instant::now();
+                    let mut total_bytes: u64 = 0;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                        if total_bytes >= 10 * 1024 * 1024
+                            || dl_start.elapsed() >= Duration::from_secs(10)
+                        {
+                            break;
+                        }
+                    }
+                    let secs = dl_start.elapsed().as_secs_f64().max(0.001);
+                    let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+                    UiEvent::SpeedTestCompleted {
+                        request_id,
+                        ok: total_bytes > 0,
+                        download_mbps: mbps,
+                        latency_ms,
+                        server_label: "Cloudflare Edge (speed.cloudflare.com)".to_string(),
+                        error: if total_bytes == 0 {
+                            Some("Received 0 bytes from speed test endpoint".to_string())
+                        } else {
+                            None
+                        },
+                    }
+                }
+                Ok(Ok(resp)) => UiEvent::SpeedTestCompleted {
+                    request_id,
+                    ok: false,
+                    download_mbps: 0.0,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    server_label: "Cloudflare Edge".to_string(),
+                    error: Some(format!("HTTP {}", resp.status().as_u16())),
+                },
+                Ok(Err(e)) => UiEvent::SpeedTestCompleted {
+                    request_id,
+                    ok: false,
+                    download_mbps: 0.0,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    server_label: "Cloudflare Edge".to_string(),
+                    error: Some(e.to_string()),
+                },
+                Err(_) => UiEvent::SpeedTestCompleted {
+                    request_id,
+                    ok: false,
+                    download_mbps: 0.0,
+                    latency_ms: 15_000,
+                    server_label: "Cloudflare Edge".to_string(),
+                    error: Some("Speed test timed out".to_string()),
+                },
+            };
+            kernel.snapshot_bus.emit_event(ev);
+            kernel.snapshot_bus.trigger_wakeup();
+        });
+    }
+
+    fn spawn_probe_batch_sizes(&self, request_id: u64, urls: Vec<String>) {
+        let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self())
+        else {
+            return;
+        };
+        rt.spawn(async move {
+            let client = MhsHttpClient::new(kernel.download_policy.clone());
+            let mut results = Vec::with_capacity(urls.len());
+            for url in urls.into_iter().take(64) {
+                let sz = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.probe_url_with_spec(HttpRequestSpec::probe_get(&url)),
+                )
+                .await
+                {
+                    Ok(Ok(meta)) if meta.success && meta.content_length > 0 => meta.content_length,
+                    _ => -1,
+                };
+                results.push((url, sz));
+            }
+            kernel.snapshot_bus.emit_event(UiEvent::BatchSizesProbed {
+                request_id,
+                sizes: results,
+            });
+            kernel.snapshot_bus.trigger_wakeup();
+        });
     }
 
     fn effective_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
@@ -5260,15 +6935,27 @@ pub fn inspect_torrent_target_blocking(
     }
 }
 
-/// Creates a canonical `.torrent` file from `source_path` at `output_path`.
-pub fn create_torrent_blocking(
+/// Creates a canonical `.torrent` file with full tracker, webseed, privacy, piece-length, and comment options.
+pub fn create_torrent_with_options(
     source_path: &str,
     output_path: &str,
-    _cfg: &AppConfig,
-) -> Result<String, String> {
+    trackers: Vec<String>,
+    web_seeds: Vec<String>,
+    is_private: bool,
+    piece_length: Option<u64>,
+    comment: Option<String>,
+) -> Result<(String, String), String> {
     #[cfg(not(feature = "torrent"))]
     {
-        let _ = (source_path, output_path);
+        let _ = (
+            source_path,
+            output_path,
+            trackers,
+            web_seeds,
+            is_private,
+            piece_length,
+            comment,
+        );
         Err("BitTorrent support is disabled in this build".to_string())
     }
     #[cfg(feature = "torrent")]
@@ -5298,17 +6985,116 @@ pub fn create_torrent_blocking(
         let req = CreateTorrentRequest {
             source_path: abs_src,
             output_path: abs_out,
-            trackers: Vec::new(),
+            trackers,
             tracker_tiers: Vec::new(),
-            web_seeds: Vec::new(),
-            is_private: false,
-            piece_length: None,
-            comment: Some("Created by MHS Download Manager".to_string()),
+            web_seeds,
+            is_private,
+            piece_length: piece_length.and_then(|v| u32::try_from(v).ok()),
+            comment: comment.or_else(|| Some("Created by MHS Download Manager".to_string())),
             created_by: None,
         };
         let res = create_torrent_file(&req).map_err(|e| e.to_string())?;
-        Ok(res.output_path.to_string_lossy().into_owned())
+        Ok((
+            res.output_path.to_string_lossy().into_owned(),
+            res.info_hash_hex,
+        ))
     }
+}
+
+/// Creates a canonical `.torrent` file from `source_path` at `output_path`.
+pub fn create_torrent_blocking(
+    source_path: &str,
+    output_path: &str,
+    _cfg: &AppConfig,
+) -> Result<String, String> {
+    create_torrent_with_options(
+        source_path,
+        output_path,
+        Vec::new(),
+        Vec::new(),
+        false,
+        None,
+        None,
+    )
+    .map(|(path, _)| path)
+}
+
+fn detect_prior_crash_marker(base_dir: &Path) -> Option<(String, String)> {
+    let crash_dir = base_dir.join("crashes");
+    if has_reparse_point_in_path(&crash_dir) || !crash_dir.is_dir() {
+        return None;
+    }
+    let dirty_marker = crash_dir.join("dirty_shutdown.marker");
+    if dirty_marker.is_file() && !has_reparse_point_in_path(&dirty_marker) {
+        let summary = std::fs::read_to_string(&dirty_marker)
+            .unwrap_or_else(|_| "Previous session terminated unexpectedly.".to_string());
+        let _ = std::fs::remove_file(&dirty_marker);
+        return Some((
+            dirty_marker.to_string_lossy().into_owned(),
+            summary.trim().to_string(),
+        ));
+    }
+    let stale_session = crash_dir.join("session.running");
+    if stale_session.is_file() && !has_reparse_point_in_path(&stale_session) {
+        let pid_text = std::fs::read_to_string(&stale_session).unwrap_or_default();
+        let summary = format!(
+            "Previous session (PID {}) did not exit cleanly.",
+            pid_text.trim()
+        );
+        return Some((stale_session.to_string_lossy().into_owned(), summary));
+    }
+    None
+}
+
+fn apply_motw_dir_recursively(dir: &Path, host_url: &str, referer_url: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if has_reparse_point_in_path(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            apply_motw_dir_recursively(&path, host_url, referer_url);
+        } else if meta.is_file() {
+            let _ = write_zone_identifier(&path, host_url, referer_url);
+        }
+    }
+}
+
+fn compute_unpacked_ext_id(ext_dir: &Path) -> Option<String> {
+    let full = std::fs::canonicalize(ext_dir).ok()?;
+    let full_str = full.to_string_lossy();
+    let mut s = strip_verbatim_prefix(&full_str).replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    if let Some(first) = s.chars().next()
+        && first.is_ascii_alphabetic()
+        && s.as_bytes().get(1) == Some(&b':')
+    {
+        let mut chars = s.chars();
+        let drive = chars.next().unwrap().to_ascii_uppercase();
+        s = format!("{drive}{}", chars.as_str());
+    }
+    let mut utf16_le = Vec::with_capacity(s.len() * 2);
+    for unit in s.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let digest = Sha256::digest(&utf16_le);
+    let mut out = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        out.push((b'a' + (byte >> 4)) as char);
+        out.push((b'a' + (byte & 0x0F)) as char);
+    }
+    Some(out)
 }
 
 fn status_canonical_label(st: DownloadStatus) -> &'static str {

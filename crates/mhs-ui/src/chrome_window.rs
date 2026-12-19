@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mhs_core::error::{MhsError, MhsResult};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea,
@@ -15,7 +16,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -33,15 +36,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
     WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSEXW, WS_CAPTION,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_CAPTION,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
-use crate::d2d_device::{BrushCache, D2dDeviceManager, DEFAULT_DPI, sanitize_dpi};
+use crate::d2d_device::{
+    BrushCache, D2dDeviceManager, DEFAULT_DPI, UiScaleTransformGuard, sanitize_dpi,
+};
 use crate::font_cache::{FontCache, TextAlignment, TextStyle, to_wide_null};
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
+
+const WM_IME_STARTCOMPOSITION_MSG: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION_MSG: u32 = 0x010E;
+const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
+const GCS_COMPSTR_FLAG: u32 = 0x0008;
+const GCS_RESULTSTR_FLAG: u32 = 0x0800;
 
 /// Default custom titlebar height in DIPs (`32 dip`, matching `ShihabChromeTitleBar.cs`).
 pub const DEFAULT_CAPTION_HEIGHT_DIP: f32 = 32.0;
@@ -139,6 +150,43 @@ pub enum CaptionButton {
     MaximizeRestore,
     /// Slot 3: Close (`X`).
     Close,
+}
+
+impl CaptionButton {
+    /// Returns the desktop hover tooltip text for this caption button matching `ShihabChromeTitleBar.cs`.
+    #[inline]
+    pub const fn tooltip_text(self, is_maximized: bool) -> &'static str {
+        match self {
+            Self::BackgroundMinimize => "Minimize to Background (System Tray) — Ctrl+Shift+B",
+            Self::Minimize => "Minimize",
+            Self::MaximizeRestore => {
+                if is_maximized {
+                    "Restore Down"
+                } else {
+                    "Maximize"
+                }
+            }
+            Self::Close => "Close",
+        }
+    }
+}
+
+/// System-key (`WM_SYSKEYDOWN`) event captured by [`ChromeWindow`] for Alt+mnemonic & `Alt+Enter` handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SysKeyEvent {
+    pub vk: u16,
+    pub alt_down: bool,
+    pub ctrl_down: bool,
+    pub shift_down: bool,
+}
+
+/// IME composition lifecycle event captured by [`ChromeWindow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImeEvent {
+    StartComposition,
+    Composition(String),
+    Result(String),
+    EndComposition,
 }
 
 /// Semantic result of DPI-aware non-client hit testing.
@@ -245,9 +293,28 @@ pub fn compute_caption_layout_with_buttons(
     caption_height_dip: f32,
     buttons: CaptionButtonConfig,
 ) -> CaptionLayout {
-    let scale = sanitize_dpi(dpi) / DEFAULT_DPI;
-    let cap_h = ((caption_height_dip.max(0.0) * scale).round() as i32).min(window_rect_px.height());
-    let btn_w = (DEFAULT_CAPTION_BUTTON_WIDTH_DIP * scale).round() as i32;
+    compute_caption_layout_scaled(
+        window_rect_px,
+        sanitize_dpi(dpi) / DEFAULT_DPI,
+        caption_height_dip,
+        buttons,
+    )
+}
+
+fn compute_caption_layout_scaled(
+    window_rect_px: RectPx,
+    scale: f32,
+    caption_height_dip: f32,
+    buttons: CaptionButtonConfig,
+) -> CaptionLayout {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let cap_h =
+        ((caption_height_dip.max(0.0) * safe_scale).round() as i32).min(window_rect_px.height());
+    let btn_w = (DEFAULT_CAPTION_BUTTON_WIDTH_DIP * safe_scale).round() as i32;
 
     let top = window_rect_px.top;
     let bottom = top + cap_h;
@@ -330,13 +397,37 @@ pub fn classify_nc_hit_test_with_buttons(
     resize_border_dip: f32,
     buttons: CaptionButtonConfig,
 ) -> ChromeHitZone {
+    classify_nc_hit_test_scaled(
+        point_px,
+        window_rect_px,
+        sanitize_dpi(dpi) / DEFAULT_DPI,
+        is_maximized,
+        caption_height_dip,
+        resize_border_dip,
+        buttons,
+    )
+}
+
+fn classify_nc_hit_test_scaled(
+    point_px: PointPx,
+    window_rect_px: RectPx,
+    scale: f32,
+    is_maximized: bool,
+    caption_height_dip: f32,
+    resize_border_dip: f32,
+    buttons: CaptionButtonConfig,
+) -> ChromeHitZone {
     if !window_rect_px.contains(point_px) {
         return ChromeHitZone::Nowhere;
     }
 
-    let scale = sanitize_dpi(dpi) / DEFAULT_DPI;
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     if !is_maximized {
-        let grip = (resize_border_dip.max(0.0) * scale).round() as i32;
+        let grip = (resize_border_dip.max(0.0) * safe_scale).round() as i32;
         if grip > 0 {
             let on_left = point_px.x < window_rect_px.left + grip;
             let on_right = point_px.x >= window_rect_px.right - grip;
@@ -371,7 +462,7 @@ pub fn classify_nc_hit_test_with_buttons(
     }
 
     let layout =
-        compute_caption_layout_with_buttons(window_rect_px, dpi, caption_height_dip, buttons);
+        compute_caption_layout_scaled(window_rect_px, safe_scale, caption_height_dip, buttons);
     if layout.title_bar.contains(point_px) {
         if layout.close_btn.contains(point_px) {
             return ChromeHitZone::CaptionButton(CaptionButton::Close);
@@ -500,14 +591,17 @@ struct ChromeWindowInner {
     hover_button: Option<CaptionButton>,
     pressed_button: Option<CaptionButton>,
     tracking_mouse_leave: bool,
+    close_action_emitted: bool,
     pending_actions: Vec<ChromeAction>,
+    pending_sys_keys: Vec<SysKeyEvent>,
+    pending_ime_events: Vec<ImeEvent>,
     message_hook: Option<WindowMessageHook>,
     destroyed: bool,
     attached_to_hwnd: AtomicBool,
 }
 
 /// Converts a logical DIP extent into physical pixels for monitor `dpi` (`96.0` = 100%)
-/// and user UI scale factor (`0.90..=2.00`).
+/// and user UI scale factor (`0.80..=2.00`).
 #[inline]
 pub fn scale_dip_to_px_for_dpi(dip: f32, dpi: f32, user_scale_factor: f32) -> i32 {
     let safe_dip = if dip.is_finite() && dip > 0.0 {
@@ -517,7 +611,7 @@ pub fn scale_dip_to_px_for_dpi(dip: f32, dpi: f32, user_scale_factor: f32) -> i3
     };
     let safe_dpi = sanitize_dpi(dpi);
     let safe_scale = if user_scale_factor.is_finite() {
-        user_scale_factor.clamp(0.90, 2.00)
+        user_scale_factor.clamp(0.80, 2.00)
     } else {
         1.0
     };
@@ -600,7 +694,10 @@ impl ChromeWindow {
             hover_button: None,
             pressed_button: None,
             tracking_mouse_leave: false,
+            close_action_emitted: false,
             pending_actions: Vec::new(),
+            pending_sys_keys: Vec::new(),
+            pending_ime_events: Vec::new(),
             message_hook: None,
             destroyed: false,
             attached_to_hwnd: AtomicBool::new(false),
@@ -763,6 +860,25 @@ impl ChromeWindow {
         std::mem::take(&mut self.inner.borrow_mut().pending_actions)
     }
 
+    /// Drains pending [`SysKeyEvent`]s captured from `WM_SYSKEYDOWN`.
+    pub fn take_sys_key_events(&mut self) -> Vec<SysKeyEvent> {
+        std::mem::take(&mut self.inner.borrow_mut().pending_sys_keys)
+    }
+
+    /// Drains pending [`ImeEvent`]s captured from `WM_IME_STARTCOMPOSITION` / `WM_IME_COMPOSITION` /
+    /// `WM_IME_ENDCOMPOSITION`.
+    pub fn take_ime_events(&mut self) -> Vec<ImeEvent> {
+        std::mem::take(&mut self.inner.borrow_mut().pending_ime_events)
+    }
+
+    /// Returns the currently hovered caption button and its tooltip text, if any.
+    pub fn hovered_caption_tooltip(&self) -> Option<(CaptionButton, &'static str)> {
+        let st = self.inner.borrow();
+        let btn = st.hover_button?;
+        let is_max = !st.hwnd.is_invalid() && unsafe { IsZoomed(st.hwnd).as_bool() };
+        Some((btn, btn.tooltip_text(is_max)))
+    }
+
     /// Installs or clears an optional message hook invoked after custom chrome hit-testing.
     pub fn set_message_hook(&mut self, hook: Option<WindowMessageHook>) {
         self.inner.borrow_mut().message_hook = hook;
@@ -872,11 +988,12 @@ impl ChromeWindow {
 
     /// Returns the current [`CaptionLayout`] in client-relative pixels (`origin = (0, 0)`).
     pub fn client_caption_layout(&self) -> CaptionLayout {
-        let (hwnd, dpi, width_dip, height_dip, caption_height_dip, buttons) = {
+        let (hwnd, eff_scale, width_dip, height_dip, caption_height_dip, buttons) = {
             let st = self.inner.borrow();
+            let eff_scale = (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor();
             (
                 st.hwnd,
-                st.dpi,
+                eff_scale,
                 st.config.width_dip,
                 st.config.height_dip,
                 st.config.caption_height_dip,
@@ -884,16 +1001,15 @@ impl ChromeWindow {
             )
         };
         let rect = window_rect_px(hwnd).unwrap_or_else(|| {
-            let scale = dpi / DEFAULT_DPI;
             RectPx::new(
                 0,
                 0,
-                (width_dip * scale).round() as i32,
-                (height_dip * scale).round() as i32,
+                (width_dip * eff_scale).round() as i32,
+                (height_dip * eff_scale).round() as i32,
             )
         });
         let local_rect = RectPx::new(0, 0, rect.width(), rect.height());
-        compute_caption_layout_with_buttons(local_rect, dpi, caption_height_dip, buttons)
+        compute_caption_layout_scaled(local_rect, eff_scale, caption_height_dip, buttons)
     }
 
     /// Renders the borderless 1 px frame border and configured caption bar into `device`'s
@@ -935,15 +1051,20 @@ impl ChromeWindow {
             )
         };
 
+        let _scale_guard = UiScaleTransformGuard::push_if_identity(
+            device.device_context(),
+            palette.scale_factor(),
+        );
+
+        let eff_scale = (sanitize_dpi(dpi) / DEFAULT_DPI) * palette.scale_factor();
         let rect = window_rect_px(hwnd).unwrap_or(RectPx::new(
             0,
             0,
-            width_dip.round() as i32,
-            height_dip.round() as i32,
+            (width_dip * eff_scale).round() as i32,
+            (height_dip * eff_scale).round() as i32,
         ));
-        let scale = dpi / DEFAULT_DPI;
-        let win_w_dip = rect.width() as f32 / scale;
-        let win_h_dip = rect.height() as f32 / scale;
+        let win_w_dip = rect.width() as f32 / eff_scale;
+        let win_h_dip = rect.height() as f32 / eff_scale;
         let btn_w_dip = DEFAULT_CAPTION_BUTTON_WIDTH_DIP;
 
         let title_bar_rect = D2D_RECT_F {
@@ -1209,7 +1330,7 @@ impl ChromeWindow {
         )?;
 
         let text_w = (cursor_x - 40.0).max(20.0);
-        let font_sz = 12.0 * palette.scale_factor();
+        let font_sz = 12.0;
         let title_style = TextStyle {
             font_size: font_sz,
             weight: 400,
@@ -1222,6 +1343,69 @@ impl ChromeWindow {
             brushes.get_or_create_token(device, &palette, ColorToken::TitleBarText)?;
         let title_y = ((cap_h_dip - font_sz * 1.35) * 0.5).max(0.0);
         device.draw_text_layout(32.0, title_y, &layout, title_brush);
+
+        // Hover tooltip for caption buttons
+        if pressed_button.is_none()
+            && let Some(hot_btn) = hover_button
+        {
+            let anchor = match hot_btn {
+                CaptionButton::Close => Some(close_rect),
+                CaptionButton::MaximizeRestore => max_rect,
+                CaptionButton::Minimize => min_rect,
+                CaptionButton::BackgroundMinimize => bg_rect,
+            };
+            if let Some(btn_rect) = anchor {
+                let tip_text = hot_btn.tooltip_text(is_max);
+                let tip_style = TextStyle {
+                    font_size: 11.0,
+                    weight: 400,
+                    alignment: TextAlignment::Center,
+                    trim_ellipsis: true,
+                    ..Default::default()
+                };
+                let est_w = (tip_text.chars().count() as f32 * 6.4 + 18.0)
+                    .clamp(52.0, (win_w_dip - 12.0).max(52.0));
+                let tip_h = 22.0;
+                let tip_x = (btn_rect.right - est_w).clamp(6.0, (win_w_dip - est_w - 6.0).max(6.0));
+                let tip_y = cap_h_dip + 3.0;
+                if tip_y + tip_h < win_h_dip {
+                    let tip_rect = D2D_RECT_F {
+                        left: tip_x,
+                        top: tip_y,
+                        right: tip_x + est_w,
+                        bottom: tip_y + tip_h,
+                    };
+                    let tip_rr = D2D1_ROUNDED_RECT {
+                        rect: tip_rect,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    let bg_b = brushes.get_or_create_token(
+                        device,
+                        &palette,
+                        ColorToken::DropdownSurface,
+                    )?;
+                    device.fill_rounded_rect(tip_rr, bg_b);
+                    let bd_b = brushes.get_or_create_token(
+                        device,
+                        &palette,
+                        ColorToken::DropdownBorder,
+                    )?;
+                    device.draw_rounded_rect(tip_rr, bd_b, 1.0);
+                    if let Ok(tip_layout) =
+                        fonts.create_text_layout(tip_text, &tip_style, est_w - 10.0, tip_h)
+                    {
+                        let fg_b = brushes.get_or_create_token(
+                            device,
+                            &palette,
+                            ColorToken::DropdownText,
+                        )?;
+                        let ty = tip_y + ((tip_h - 11.0 * 1.35) * 0.5).max(0.0);
+                        device.draw_text_layout(tip_x + 5.0, ty, &tip_layout, fg_b);
+                    }
+                }
+            }
+        }
 
         // 1 px border when not maximized
         if !is_max && win_w_dip > 2.0 && win_h_dip > 2.0 {
@@ -1581,7 +1765,7 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 mmi.ptMaxSize.y = work.height();
             }
             if let Ok(st) = inner.try_borrow() {
-                let scale = st.dpi / DEFAULT_DPI;
+                let scale = (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor();
                 mmi.ptMinTrackSize.x = (st.config.min_width_dip * scale).round().max(160.0) as i32;
                 mmi.ptMinTrackSize.y = (st.config.min_height_dip * scale).round().max(120.0) as i32;
             }
@@ -1596,10 +1780,10 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 return LRESULT(HTCLIENT as isize);
             };
             let is_max = unsafe { IsZoomed(hwnd).as_bool() };
-            let Ok((dpi, caption_height_dip, resize_border_dip, buttons)) =
+            let Ok((eff_scale, caption_height_dip, resize_border_dip, buttons)) =
                 inner.try_borrow().map(|st| {
                     (
-                        st.dpi,
+                        (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor(),
                         st.config.caption_height_dip,
                         st.config.resize_border_dip,
                         CaptionButtonConfig::from_window_config(&st.config),
@@ -1613,10 +1797,10 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             } else {
                 0.0
             };
-            let zone = classify_nc_hit_test_with_buttons(
+            let zone = classify_nc_hit_test_scaled(
                 pt,
                 win_rect,
-                dpi,
+                eff_scale,
                 is_max,
                 caption_height_dip,
                 resize_dip,
@@ -1688,6 +1872,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     width: w,
                     height: h,
                 });
+                if wparam.0 == SIZE_MINIMIZED && st.config.intercept_minimize {
+                    st.pending_actions.push(ChromeAction::Minimize);
+                }
                 st.config.top_most
             });
             if top_most && !hwnd.is_invalid() {
@@ -1725,17 +1912,22 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_MOUSEMOVE => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
+            let Ok((eff_scale, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
-                    st.dpi,
+                    (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor(),
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
             }) else {
                 return LRESULT(0);
             };
-            let hit =
-                hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
+            let hit = hit_test_client_caption_button_scaled(
+                hwnd,
+                eff_scale,
+                cap_h_dip,
+                buttons,
+                PointPx::new(lx, ly),
+            );
             let mut changed = false;
             let mut need_track = false;
             if let Ok(mut st) = inner.try_borrow_mut() {
@@ -1792,17 +1984,22 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_LBUTTONDOWN => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
+            let Ok((eff_scale, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
-                    st.dpi,
+                    (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor(),
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
             }) else {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             };
-            let hit =
-                hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
+            let hit = hit_test_client_caption_button_scaled(
+                hwnd,
+                eff_scale,
+                cap_h_dip,
+                buttons,
+                PointPx::new(lx, ly),
+            );
             if hit.is_some() {
                 if let Ok(mut st) = inner.try_borrow_mut() {
                     st.pressed_button = hit;
@@ -1820,17 +2017,22 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_LBUTTONUP => {
             let lx = signed_loword(lparam.0 as usize);
             let ly = signed_hiword(lparam.0 as usize);
-            let Ok((dpi, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
+            let Ok((eff_scale, cap_h_dip, buttons)) = inner.try_borrow().map(|st| {
                 (
-                    st.dpi,
+                    (sanitize_dpi(st.dpi) / DEFAULT_DPI) * st.palette.scale_factor(),
                     st.config.caption_height_dip,
                     CaptionButtonConfig::from_window_config(&st.config),
                 )
             }) else {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             };
-            let released_on =
-                hit_test_client_caption_button(hwnd, dpi, cap_h_dip, buttons, PointPx::new(lx, ly));
+            let released_on = hit_test_client_caption_button_scaled(
+                hwnd,
+                eff_scale,
+                cap_h_dip,
+                buttons,
+                PointPx::new(lx, ly),
+            );
             let down_btn = inner
                 .try_borrow_mut()
                 .ok()
@@ -1875,16 +2077,78 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_SYSKEYDOWN => {
+            const VK_CONTROL: i32 = 0x11;
+            const VK_SHIFT: i32 = 0x10;
+            const VK_MENU: i32 = 0x12;
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let alt_down = ((lparam.0 as usize) & (1 << 29)) != 0 || is_vk_down(VK_MENU);
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.pending_sys_keys.push(SysKeyEvent {
+                    vk,
+                    alt_down,
+                    ctrl_down: is_vk_down(VK_CONTROL),
+                    shift_down: is_vk_down(VK_SHIFT),
+                });
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_STARTCOMPOSITION_MSG => {
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.pending_ime_events.push(ImeEvent::StartComposition);
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_COMPOSITION_MSG => {
+            let (comp, result) = read_ime_composition_strings(hwnd, lparam);
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                if let Some(c) = comp {
+                    st.pending_ime_events.push(ImeEvent::Composition(c));
+                }
+                if let Some(r) = result {
+                    st.pending_ime_events.push(ImeEvent::Result(r));
+                }
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_ENDCOMPOSITION_MSG => {
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.pending_ime_events.push(ImeEvent::EndComposition);
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             let intercept = inner.try_borrow().is_ok_and(|st| st.config.intercept_close);
             if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                if let Ok(mut st) = inner.try_borrow_mut() {
+                    st.close_action_emitted = false;
+                }
                 return res;
             }
             if intercept {
                 if let Ok(mut st) = inner.try_borrow_mut() {
-                    st.pending_actions.push(ChromeAction::Close);
+                    if st.close_action_emitted {
+                        st.close_action_emitted = false;
+                    } else {
+                        st.pending_actions.push(ChromeAction::Close);
+                    }
                 }
                 return LRESULT(0);
+            }
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.close_action_emitted = false;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1912,16 +2176,16 @@ fn invoke_message_hook(
     hook.and_then(|h| h(hwnd, msg, wparam, lparam))
 }
 
-fn hit_test_client_caption_button(
+fn hit_test_client_caption_button_scaled(
     hwnd: HWND,
-    dpi: f32,
+    eff_scale: f32,
     caption_height_dip: f32,
     buttons: CaptionButtonConfig,
     local_pt: PointPx,
 ) -> Option<CaptionButton> {
     let win_rect = window_rect_px(hwnd)?;
     let local_rect = RectPx::new(0, 0, win_rect.width(), win_rect.height());
-    let layout = compute_caption_layout_with_buttons(local_rect, dpi, caption_height_dip, buttons);
+    let layout = compute_caption_layout_scaled(local_rect, eff_scale, caption_height_dip, buttons);
     if layout.close_btn.contains(local_pt) {
         Some(CaptionButton::Close)
     } else if buttons.maximize_enabled && layout.maximize_restore_btn.contains(local_pt) {
@@ -1934,6 +2198,80 @@ fn hit_test_client_caption_button(
     } else {
         None
     }
+}
+
+struct Imm32Fns {
+    get_context: unsafe extern "system" fn(HWND) -> isize,
+    release_context: unsafe extern "system" fn(HWND, isize) -> i32,
+    get_comp_str_w: unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void, u32) -> i32,
+}
+
+fn imm32_fns() -> Option<&'static Imm32Fns> {
+    static FNS: OnceLock<Option<Imm32Fns>> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let hmod = LoadLibraryExW(w!("imm32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let p_get = GetProcAddress(hmod, PCSTR(c"ImmGetContext".as_ptr().cast()))?;
+        let p_rel = GetProcAddress(hmod, PCSTR(c"ImmReleaseContext".as_ptr().cast()))?;
+        let p_str = GetProcAddress(hmod, PCSTR(c"ImmGetCompositionStringW".as_ptr().cast()))?;
+        Some(Imm32Fns {
+            get_context: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(HWND) -> isize,
+            >(p_get),
+            release_context: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(HWND, isize) -> i32,
+            >(p_rel),
+            get_comp_str_w: std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void, u32) -> i32,
+            >(p_str),
+        })
+    })
+    .as_ref()
+}
+
+/// Reads the current IME pre-edit (`GCS_COMPSTR`) and committed result (`GCS_RESULTSTR`) strings
+/// for a `WM_IME_COMPOSITION` message using `imm32.dll`.
+pub fn read_ime_composition_strings(
+    hwnd: HWND,
+    lparam: LPARAM,
+) -> (Option<String>, Option<String>) {
+    if hwnd.is_invalid() {
+        return (None, None);
+    }
+    let Some(fns) = imm32_fns() else {
+        return (None, None);
+    };
+    let flags = lparam.0 as u32;
+    let himc = unsafe { (fns.get_context)(hwnd) };
+    if himc == 0 {
+        return (None, None);
+    }
+    let read_flag = |flag: u32| -> Option<String> {
+        if (flags & flag) == 0 {
+            return None;
+        }
+        let byte_len = unsafe { (fns.get_comp_str_w)(himc, flag, std::ptr::null_mut(), 0) };
+        if byte_len <= 0 {
+            return Some(String::new());
+        }
+        let u16_len = (byte_len as usize) / 2;
+        let mut buf = vec![0u16; u16_len];
+        let written =
+            unsafe { (fns.get_comp_str_w)(himc, flag, buf.as_mut_ptr().cast(), byte_len as u32) };
+        if written <= 0 {
+            return Some(String::new());
+        }
+        let actual = ((written as usize) / 2).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..actual]))
+    };
+    let comp = read_flag(GCS_COMPSTR_FLAG);
+    let result = read_flag(GCS_RESULTSTR_FLAG);
+    unsafe {
+        let _ = (fns.release_context)(hwnd, himc);
+    }
+    (comp, result)
 }
 
 fn dispatch_caption_button_click(
@@ -1976,11 +2314,38 @@ fn dispatch_caption_button_click(
         }
         CaptionButton::Close => {
             if let Ok(mut st) = inner.try_borrow_mut() {
+                st.close_action_emitted = true;
                 st.pending_actions.push(ChromeAction::Close);
             }
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_tooltips_and_80_percent_scale_clamp() {
+        assert!(
+            CaptionButton::BackgroundMinimize
+                .tooltip_text(false)
+                .contains("Ctrl+Shift+B")
+        );
+        assert_eq!(CaptionButton::Minimize.tooltip_text(false), "Minimize");
+        assert_eq!(
+            CaptionButton::MaximizeRestore.tooltip_text(false),
+            "Maximize"
+        );
+        assert_eq!(
+            CaptionButton::MaximizeRestore.tooltip_text(true),
+            "Restore Down"
+        );
+        assert_eq!(CaptionButton::Close.tooltip_text(false), "Close");
+        assert_eq!(scale_dip_to_px_for_dpi(100.0, 96.0, 0.80), 80);
+        assert_eq!(scale_dip_to_px_for_dpi(100.0, 96.0, 0.50), 80);
     }
 }

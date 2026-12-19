@@ -102,6 +102,43 @@ impl RibbonActionId {
     }
 
     #[inline]
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::AddUrl => "btn_add_url",
+            Self::Resume => "btn_resume",
+            Self::Stop => "btn_stop",
+            Self::StopAll => "btn_stop_all",
+            Self::Delete => "btn_delete",
+            Self::DeleteCompleted => "btn_delete_completed",
+            Self::Options => "btn_options",
+            Self::Scheduler => "btn_scheduler",
+            Self::StartQueue => "btn_start_queue",
+            Self::StopQueue => "btn_stop_queue",
+            Self::TellAFriend => "btn_tell_friend",
+        }
+    }
+
+    /// Hover tooltip text matching `MHSdownloaD` `ShihabMainIdmWindow.LayoutAndInit.cs:958-1097`.
+    #[inline]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::AddUrl => "Add new download URL (Ctrl+N)",
+            Self::Resume => "Resume selected download(s)",
+            Self::Stop => "Pause/Stop selected download(s)",
+            Self::StopAll => "Pause/Stop all active downloads",
+            Self::Delete => {
+                "Delete selected download(s) (Shift+Click to also delete file from disk)"
+            }
+            Self::DeleteCompleted => "Remove all completed downloads from the list",
+            Self::Options => "Open MHS Download Manager Options & Settings",
+            Self::Scheduler => "Open Scheduler & Queue Manager",
+            Self::StartQueue => "Start Main Download Queue (click arrow to pick a queue)",
+            Self::StopQueue => "Stop all running queues (click arrow to pick a queue)",
+            Self::TellAFriend => "Share MHS Download Manager with a friend",
+        }
+    }
+
+    #[inline]
     pub const fn has_split_dropdown(self) -> bool {
         matches!(self, Self::StartQueue | Self::StopQueue)
     }
@@ -148,6 +185,8 @@ pub struct RibbonBar {
     enabled: [bool; 11],
     compact_mode: bool,
     visible: bool,
+    language_code: String,
+    rtl: bool,
     hovered: Option<RibbonHit>,
     pressed: Option<RibbonHit>,
     open_dropdown: Option<RibbonActionId>,
@@ -159,7 +198,7 @@ pub struct RibbonBar {
     button_rects: Vec<RectF>,
     dropdown_rect: Option<RectF>,
     hitboxes: Vec<Hitbox<RibbonHit>>,
-    last_layout_key: Option<(RectF, u32, bool, Option<RibbonActionId>, usize)>,
+    last_layout_key: Option<(RectF, u32, bool, bool, Option<RibbonActionId>, usize)>,
 }
 
 impl Default for RibbonBar {
@@ -174,6 +213,8 @@ impl RibbonBar {
             enabled: [true; 11],
             compact_mode: false,
             visible: true,
+            language_code: "en".to_string(),
+            rtl: false,
             hovered: None,
             pressed: None,
             open_dropdown: None,
@@ -187,6 +228,42 @@ impl RibbonBar {
             hitboxes: Vec::new(),
             last_layout_key: None,
         }
+    }
+
+    /// Updates UI localization language and RTL mirroring (`ar`, `ur`, `he`, `fa`).
+    pub fn set_language(&mut self, lang_code: &str) {
+        let next_rtl = crate::i18n::is_rtl(lang_code);
+        self.language_code = lang_code.to_string();
+        if self.rtl != next_rtl {
+            self.rtl = next_rtl;
+            self.last_layout_key = None;
+        }
+    }
+
+    /// Explicitly toggles right-to-left ribbon layout mirroring.
+    pub fn set_rtl(&mut self, rtl: bool) {
+        if self.rtl != rtl {
+            self.rtl = rtl;
+            self.last_layout_key = None;
+        }
+    }
+
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
+    }
+
+    /// Returns `(button_rect, tooltip_text)` when hovering a ribbon button (and no dropdown/press is active).
+    pub fn hovered_tooltip(&self) -> Option<(RectF, &'static str)> {
+        if self.open_dropdown.is_some() || self.pressed.is_some() {
+            return None;
+        }
+        let action = match self.hovered? {
+            RibbonHit::Primary(a) | RibbonHit::SplitDropdown(a) => a,
+            RibbonHit::DropdownItem(_) => return None,
+        };
+        let rect = self.button_rects.get(action as usize).copied()?;
+        Some((rect, action.tooltip()))
     }
 
     #[inline]
@@ -381,6 +458,7 @@ impl RibbonBar {
             bounds,
             scale_key,
             self.compact_mode,
+            self.rtl,
             self.open_dropdown,
             self.dropdown_rows.len(),
         );
@@ -399,12 +477,12 @@ impl RibbonBar {
             return Ok(());
         }
 
-        // Exact v1.2.4 slot distribution formula from `ShihabTopRibbonControl.RecalculateItemBounds`.
+        // Exact v1.2.4 slot distribution formula with 125% UI scale headroom for `Delete Completed`.
         let avail_w = (bounds.width - 16.0).max(320.0);
         let max_slot_w = 102.0f32;
         let min_slot_w = 62.0f32;
-        let wide_mode = avail_w >= 1140.0;
-        let long_label_extra = if wide_mode { 18.0 } else { 0.0 };
+        let wide_mode = avail_w >= 760.0;
+        let long_label_extra = if wide_mode { 26.0 } else { 0.0 };
         let split_extra = 12.0f32;
 
         let mut total_extra = 0.0f32;
@@ -469,16 +547,33 @@ impl RibbonBar {
         self.engine
             .collect_child_rects(root, bounds.x, bounds.y, scale, &mut self.button_rects)?;
 
+        if self.rtl {
+            for rect in &mut self.button_rects {
+                rect.x = bounds.x + (bounds.right() - rect.right());
+            }
+        }
+
         for (idx, action) in RibbonActionId::ALL.into_iter().enumerate() {
             let rect = self.button_rects[idx];
             if action.has_split_dropdown() && rect.width > SPLIT_CHEVRON_WIDTH + 8.0 {
-                let split_x = rect.right() - SPLIT_CHEVRON_WIDTH - 2.0;
-                let primary_rect = RectF::from_ltrb(rect.x, rect.y, split_x, rect.bottom());
-                let split_rect = RectF::from_ltrb(split_x, rect.y, rect.right(), rect.bottom());
-                self.hitboxes
-                    .push(Hitbox::new(primary_rect, RibbonHit::Primary(action)));
-                self.hitboxes
-                    .push(Hitbox::new(split_rect, RibbonHit::SplitDropdown(action)));
+                if self.rtl {
+                    let split_x = rect.x + SPLIT_CHEVRON_WIDTH + 2.0;
+                    let split_rect = RectF::from_ltrb(rect.x, rect.y, split_x, rect.bottom());
+                    let primary_rect =
+                        RectF::from_ltrb(split_x, rect.y, rect.right(), rect.bottom());
+                    self.hitboxes
+                        .push(Hitbox::new(split_rect, RibbonHit::SplitDropdown(action)));
+                    self.hitboxes
+                        .push(Hitbox::new(primary_rect, RibbonHit::Primary(action)));
+                } else {
+                    let split_x = rect.right() - SPLIT_CHEVRON_WIDTH - 2.0;
+                    let primary_rect = RectF::from_ltrb(rect.x, rect.y, split_x, rect.bottom());
+                    let split_rect = RectF::from_ltrb(split_x, rect.y, rect.right(), rect.bottom());
+                    self.hitboxes
+                        .push(Hitbox::new(primary_rect, RibbonHit::Primary(action)));
+                    self.hitboxes
+                        .push(Hitbox::new(split_rect, RibbonHit::SplitDropdown(action)));
+                }
             } else {
                 self.hitboxes
                     .push(Hitbox::new(rect, RibbonHit::Primary(action)));
@@ -563,7 +658,11 @@ impl RibbonBar {
                 draw_list.fill_rounded_rect(rect, 6.0, bg_token);
                 draw_list.stroke_rounded_rect(rect, 6.0, 1.0, ColorToken::RibbonButtonHoverBorder);
                 if action.has_split_dropdown() && rect.width > SPLIT_CHEVRON_WIDTH + 8.0 {
-                    let split_x = rect.right() - SPLIT_CHEVRON_WIDTH - 2.0;
+                    let split_x = if self.rtl {
+                        rect.x + SPLIT_CHEVRON_WIDTH + 2.0
+                    } else {
+                        rect.right() - SPLIT_CHEVRON_WIDTH - 2.0
+                    };
                     draw_list.draw_line(
                         PointF::new(split_x, rect.y + 6.0),
                         PointF::new(split_x, rect.bottom() - 6.0),
@@ -579,10 +678,15 @@ impl RibbonBar {
             } else {
                 rect.width
             };
+            let content_left = if has_split && self.rtl {
+                rect.x + SPLIT_CHEVRON_WIDTH
+            } else {
+                rect.x
+            };
             let max_icon_sz = (rect.height - 20.0).max(14.0);
             let effective_icon_sz = icon_sz.min(max_icon_sz);
             let icon_rect = RectF::new(
-                rect.x + (content_w - effective_icon_sz) * 0.5,
+                content_left + (content_w - effective_icon_sz) * 0.5,
                 rect.y + icon_top_pad,
                 effective_icon_sz,
                 effective_icon_sz,
@@ -592,8 +696,12 @@ impl RibbonBar {
             emit_v124_vector_icon(draw_list, icon_rect, action, grad_spec);
 
             if has_split {
-                let split_x = rect.right() - SPLIT_CHEVRON_WIDTH - 2.0;
-                let ax = split_x + (SPLIT_CHEVRON_WIDTH + 2.0) * 0.5;
+                let ax = if self.rtl {
+                    rect.x + (SPLIT_CHEVRON_WIDTH + 2.0) * 0.5
+                } else {
+                    let split_x = rect.right() - SPLIT_CHEVRON_WIDTH - 2.0;
+                    split_x + (SPLIT_CHEVRON_WIDTH + 2.0) * 0.5
+                };
                 let ay = icon_rect.y + icon_rect.height * 0.5 + 2.0;
                 let chev_col = if !enabled {
                     ColorToken::RibbonDisabledText
@@ -622,9 +730,11 @@ impl RibbonBar {
             } else {
                 ColorToken::RibbonDisabledText
             };
+            let label_txt =
+                crate::i18n::translate_key(&self.language_code, action.i18n_key(), action.label());
             draw_list.draw_text(
                 label_rect,
-                action.label(),
+                &label_txt,
                 TextDrawStyle::default()
                     .with_size(label_sz)
                     .with_weight(400)
@@ -1108,5 +1218,55 @@ fn emit_v124_vector_icon(
             path.push(sp.pt(23.2, 28.4));
             draw_list.stroke_polyline_gradient(&path, false, stroke_w, true, grad);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mhs_storage::ThemeRegistry;
+
+    #[test]
+    fn ribbon_tooltips_localization_and_rtl_mirroring() {
+        let palette =
+            ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+        let bounds = RectF::new(0.0, 0.0, 1200.0, 72.0);
+        let mut ribbon = RibbonBar::new();
+        ribbon.layout(bounds, 1.0).expect("ltr layout");
+        let add_ltr_x = ribbon.button_rects[RibbonActionId::AddUrl as usize].x;
+        let tell_ltr_x = ribbon.button_rects[RibbonActionId::TellAFriend as usize].x;
+        assert!(add_ltr_x < tell_ltr_x);
+
+        for action in RibbonActionId::ALL {
+            assert!(!action.tooltip().is_empty());
+        }
+        ribbon.set_hovered(Some(RibbonHit::Primary(RibbonActionId::AddUrl)));
+        let (_, tip) = ribbon.hovered_tooltip().expect("hovered tooltip");
+        assert!(tip.contains("Add"));
+
+        ribbon.set_language("ar - العربية");
+        assert!(ribbon.is_rtl());
+        let mut dl = DrawList::new();
+        ribbon
+            .build_draw_list(bounds, &palette, &mut dl)
+            .expect("rtl draw");
+        let add_rtl_x = ribbon.button_rects[RibbonActionId::AddUrl as usize].x;
+        let tell_rtl_x = ribbon.button_rects[RibbonActionId::TellAFriend as usize].x;
+        assert!(
+            add_rtl_x > tell_rtl_x,
+            "RTL must mirror ribbon buttons right-to-left"
+        );
+        assert!(dl.contains_text("إضافة رابط"));
+
+        // 125% UI scale (944 DIP viewport) gives `Delete Completed` enough width without truncation
+        ribbon.set_language("en");
+        ribbon
+            .layout(RectF::new(0.0, 0.0, 944.0, 72.0), 1.25)
+            .expect("125% scale layout");
+        let del_comp_w = ribbon.button_rects[RibbonActionId::DeleteCompleted as usize].width;
+        assert!(
+            del_comp_w >= 102.0,
+            "Delete Completed slot width must be >= 102 DIP at 125% scale, got {del_comp_w}"
+        );
     }
 }

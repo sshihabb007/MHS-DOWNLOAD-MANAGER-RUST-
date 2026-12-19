@@ -20,6 +20,8 @@ pub mod job_object;
 #[cfg(feature = "full")]
 pub mod power;
 #[cfg(feature = "full")]
+pub mod sound;
+#[cfg(feature = "full")]
 pub mod watchdog;
 
 pub use error::{Win32Error, Win32Result};
@@ -36,8 +38,9 @@ pub use mutex::{
 };
 pub use process::{
     attach_parent_console_if_not_redirected, build_windows_command_line,
-    disable_handle_inheritance, get_loopback_listener_pid, is_handle_inheritable,
-    query_process_image_path, quote_windows_arg, spawn_detached_shell_execute,
+    disable_handle_inheritance, get_file_major_version, get_loopback_listener_pid,
+    is_handle_inheritable, query_process_image_path, quote_windows_arg,
+    spawn_detached_shell_execute,
 };
 pub use registry::{
     CHROMIUM_NATIVE_HOST_KEYS, CLASSES_MAGNET_KEY, CLASSES_TORRENT_EXT_KEY, CLASSES_TORRENT_PROGID,
@@ -69,7 +72,13 @@ pub use fs_sparse::SparsePartFile;
 #[cfg(feature = "full")]
 pub use job_object::{ManagedChild, ScopedJobObject};
 #[cfg(feature = "full")]
-pub use power::{PowerAwakeGuard, WakeTimerHandle, schedule_wake_timer, suspend_system};
+pub use power::{
+    PowerAction, PowerAwakeGuard, WakeTimerHandle, execute_power_action, hang_up_dialup,
+    open_file_default, resolve_system32_tool_path, reveal_file_in_explorer, run_post_queue_command,
+    schedule_wake_timer, suspend_system,
+};
+#[cfg(feature = "full")]
+pub use sound::{SoundKind, play_system_beep, play_wav_or_system_sound, preview_sound};
 #[cfg(feature = "full")]
 pub use watchdog::{
     HEARTBEAT_MMF_SIZE_BYTES, HeartbeatMapping, current_utc_dotnet_ticks, heartbeat_mapping_name,

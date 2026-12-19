@@ -7,25 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use mhs_app::{
-    AddDownloadRequest, BatchCaptureRequest, DownloadRowView, EngineCommand, UiSnapshot,
-    try_validate_local_torrent_file_path,
+    AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry, DownloadRowView, EngineCommand,
+    UiSnapshot, try_validate_local_torrent_file_path,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::format::{SPEED_UNIT_BITS_PER_SEC, normalize_speed_unit};
 use mhs_core::models::{AppConfig, DownloadStatus};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SIZE,
+    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 
 use super::add_download::{
     AddDownloadDialog, FILE_INFO_WINDOW_HEIGHT_DIP, FILE_INFO_WINDOW_WIDTH_DIP,
@@ -34,6 +38,10 @@ use super::batch_grabber::{
     BATCH_LINKS_WINDOW_HEIGHT_DIP, BATCH_LINKS_WINDOW_WIDTH_DIP, BrowserBatchLinksDialog,
 };
 use super::main_window::{CompletionCoalescer, ShellActionRequest};
+use super::options_dialog::{
+    OPTIONS_DIALOG_HEIGHT_DIP, OPTIONS_DIALOG_TITLE, OPTIONS_DIALOG_WIDTH_DIP, OptionsDialog,
+    OptionsTab,
+};
 use super::progress_dialog::{PROGRESS_WINDOW_WIDTH_DIP, ProgressDialog};
 use super::properties_about::{
     COMPLETION_BATCH_HEIGHT_DIP, COMPLETION_BATCH_WIDTH_DIP, COMPLETION_SINGLE_HEIGHT_DIP,
@@ -44,6 +52,7 @@ use super::torrent_media::{
 };
 use super::{
     ActiveDialog, ModalInteractionOutcome, OleInitGuard, UiRouter, effective_downloads_root,
+    enumerate_live_adapter_names,
 };
 use crate::chrome_window::{ChromeAction, ChromeWindow, ChromeWindowConfig};
 use crate::d2d_device::{
@@ -61,6 +70,7 @@ pub enum StandalonePopupKind {
     Progress,
     Completion,
     BatchLinks,
+    Options,
 }
 
 impl StandalonePopupKind {
@@ -71,7 +81,10 @@ impl StandalonePopupKind {
 
     #[inline]
     pub const fn allows_interactive_browse(self) -> bool {
-        matches!(self, Self::FileInfo | Self::TorrentAdd)
+        matches!(
+            self,
+            Self::FileInfo | Self::TorrentAdd | Self::Options | Self::BatchLinks
+        )
     }
 }
 
@@ -112,6 +125,9 @@ struct StandalonePopupInner {
     pending_commands: Vec<EngineCommand>,
     pending_shell_actions: Vec<ShellActionRequest>,
     pending_browse_target: Option<&'static str>,
+    pending_browse_file: Option<(String, &'static str, &'static [&'static str])>,
+    pending_save_file: Option<(String, String, &'static str, &'static [&'static str])>,
+    pending_reload_themes: bool,
     pending_resize_dip: Option<(f32, f32)>,
     // Release swap chain & target bitmap BEFORE ChromeWindow::Drop calls DestroyWindow(hwnd).
     target: HwndRenderTarget,
@@ -124,6 +140,18 @@ impl StandalonePopupInner {
         let px_y = (((lparam.0 as usize >> 16) & 0xFFFF) as u16) as i16 as f32;
         let scale = (sanitize_dpi(self.target.dpi()) / DEFAULT_DPI) * self.palette.scale_factor();
         (px_x / scale.max(0.5), px_y / scale.max(0.5))
+    }
+
+    fn screen_lparam_to_client_dip(&self, hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+        let mut pt = POINT {
+            x: ((lparam.0 as usize & 0xFFFF) as u16) as i16 as i32,
+            y: (((lparam.0 as usize >> 16) & 0xFFFF) as u16) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        let scale = (sanitize_dpi(self.target.dpi()) / DEFAULT_DPI) * self.palette.scale_factor();
+        (pt.x as f32 / scale.max(0.5), pt.y as f32 / scale.max(0.5))
     }
 
     fn apply_outcome(&mut self, out: ModalInteractionOutcome) -> bool {
@@ -151,6 +179,20 @@ impl StandalonePopupInner {
             && self.allow_system_dialogs
         {
             self.pending_browse_target = Some(target_id);
+        }
+        if let Some(file_req) = out.browse_file_target
+            && self.allow_system_dialogs
+        {
+            self.pending_browse_file = Some(file_req);
+        }
+        if let Some(save_req) = out.save_file_target
+            && self.allow_system_dialogs
+        {
+            self.pending_save_file = Some(save_req);
+        }
+        if out.reload_themes_requested {
+            self.pending_reload_themes = true;
+            invalidate = true;
         }
         if let Some((w, h)) = out.resized_client {
             self.pending_resize_dip = Some((w, h));
@@ -204,6 +246,14 @@ impl StandalonePopupInner {
                 }
                 Some(LRESULT(0))
             }
+            WM_LBUTTONDBLCLK => {
+                let (dx, dy) = self.lparam_to_dip(lparam);
+                if self.router.handle_double_click(dx, dy) {
+                    self.needs_render = true;
+                    invalidate_hwnd(hwnd);
+                }
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP => {
                 let (dx, dy) = self.lparam_to_dip(lparam);
                 if self.router.handle_left_up(dx, dy) {
@@ -214,7 +264,11 @@ impl StandalonePopupInner {
             }
             WM_MOUSEWHEEL => {
                 let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
-                if self.router.handle_wheel(f32::from(delta) / 120.0) {
+                let (dx, dy) = self.screen_lparam_to_client_dip(hwnd, lparam);
+                if self
+                    .router
+                    .handle_wheel_at(f32::from(delta) / 120.0, dx, dy)
+                {
                     self.needs_render = true;
                     invalidate_hwnd(hwnd);
                 }
@@ -256,12 +310,13 @@ impl StandalonePopupInner {
         let w = width.max(1);
         let h = height.max(1);
         if !self.target.is_current(&self.d2d.borrow().device) {
-            if let Ok(next) = self
+            if let Ok(mut next) = self
                 .d2d
                 .borrow()
                 .device
                 .create_hwnd_target(self.hwnd, w, h, dpi)
             {
+                next.set_ui_scale(self.palette.scale_factor());
                 self.target = next;
                 self.needs_render = true;
             }
@@ -274,11 +329,13 @@ impl StandalonePopupInner {
             let _ = self.target.resize(w, h, dpi);
             self.needs_render = true;
         }
+        self.target.set_ui_scale(self.palette.scale_factor());
     }
 
     fn render_frame(&mut self, chrome: &ChromeWindow) -> MhsResult<()> {
         let (client_w, client_h, dpi) = chrome.client_size_and_dpi();
         self.resize_target(client_w, client_h, dpi);
+        self.target.set_ui_scale(self.palette.scale_factor());
 
         let scale = (sanitize_dpi(dpi) / DEFAULT_DPI) * self.palette.scale_factor();
         let dip_bounds = RectF::new(
@@ -317,6 +374,7 @@ impl StandalonePopupInner {
             brushes.clear();
             *fonts = FontCache::from_device(device);
             self.target = device.create_hwnd_target(self.hwnd, client_w, client_h, dpi)?;
+            self.target.set_ui_scale(self.palette.scale_factor());
         }
         self.needs_render = false;
         Ok(())
@@ -355,11 +413,12 @@ impl StandalonePopupWindow {
         let mut chrome = ChromeWindow::new(chrome_cfg, ctx.palette.clone())?;
         let hwnd = chrome.hwnd();
         let (w, h, dpi) = chrome.client_size_and_dpi();
-        let target = ctx
+        let mut target = ctx
             .d2d
             .borrow()
             .device
             .create_hwnd_target(hwnd, w, h, dpi)?;
+        target.set_ui_scale(ctx.palette.scale_factor());
 
         let router = UiRouter::from_standalone_dialog(
             dialog,
@@ -381,6 +440,9 @@ impl StandalonePopupWindow {
             pending_commands: Vec::new(),
             pending_shell_actions: Vec::new(),
             pending_browse_target: None,
+            pending_browse_file: None,
+            pending_save_file: None,
+            pending_reload_themes: false,
             pending_resize_dip: None,
             target,
             d2d: ctx.d2d,
@@ -430,11 +492,28 @@ impl StandalonePopupWindow {
     }
 
     pub fn apply_theme(&mut self, palette: ThemePaletteRuntime) {
+        let old_scale = self.inner.borrow().palette.scale_factor();
+        let new_scale = palette.scale_factor();
+        let (cw, ch, dpi) = self.chrome.client_size_and_dpi();
+        let old_eff = (sanitize_dpi(dpi) / DEFAULT_DPI) * old_scale;
+        let cur_w_dip = cw as f32 / old_eff.max(0.5);
+        let cur_h_dip = ch as f32 / old_eff.max(0.5);
+
         self.chrome.apply_theme(palette.clone());
-        let mut st = self.inner.borrow_mut();
-        st.palette = palette.clone();
-        st.router.set_palette(palette);
-        st.needs_render = true;
+        let visible = {
+            let mut st = self.inner.borrow_mut();
+            st.palette = palette.clone();
+            st.target.set_ui_scale(new_scale);
+            st.router.set_palette(palette);
+            st.needs_render = true;
+            st.visible
+        };
+        if visible && (old_scale - new_scale).abs() > 1e-3 && cur_w_dip > 100.0 && cur_h_dip > 100.0
+        {
+            self.chrome.resize_client_dip(cur_w_dip, cur_h_dip);
+            let (nw, nh, ndpi) = self.chrome.client_size_and_dpi();
+            self.inner.borrow_mut().resize_target(nw, nh, ndpi);
+        }
     }
 
     pub fn render_if_needed(&mut self) -> MhsResult<()> {
@@ -458,19 +537,30 @@ impl StandalonePopupWindow {
         cfg: &AppConfig,
         out_cmds: &mut Vec<EngineCommand>,
         out_shells: &mut Vec<ShellActionRequest>,
+        out_reload_themes: &mut bool,
     ) {
         let actions = self.chrome.take_actions();
+        let ime_events = self.chrome.take_ime_events();
         let (allow_bg_min, kind) = {
             let st = self.inner.borrow();
             (st.kind.allows_background_minimize(), st.kind)
         };
 
-        let (resize_dip, browse_target) = {
+        let (resize_dip, browse_target, browse_file, save_file) = {
             let mut st = self.inner.borrow_mut();
             st.latest_config = Arc::new(cfg.clone());
+            for ev in ime_events {
+                if st.router.handle_ime_event(&ev) {
+                    st.needs_render = true;
+                }
+            }
             for action in actions {
                 match action {
                     ChromeAction::Close => {
+                        let close_cmds = st.router.on_standalone_close_commands(cfg);
+                        if !close_cmds.is_empty() {
+                            st.pending_commands.extend(close_cmds);
+                        }
                         st.closed = true;
                     }
                     ChromeAction::BackgroundMinimize => {
@@ -486,6 +576,9 @@ impl StandalonePopupWindow {
                     }
                 }
             }
+            if std::mem::take(&mut st.pending_reload_themes) {
+                *out_reload_themes = true;
+            }
             out_cmds.extend(std::mem::take(&mut st.pending_commands));
             out_shells.extend(std::mem::take(&mut st.pending_shell_actions));
             if st.closed {
@@ -494,6 +587,8 @@ impl StandalonePopupWindow {
             (
                 st.pending_resize_dip.take(),
                 st.pending_browse_target.take(),
+                st.pending_browse_file.take(),
+                st.pending_save_file.take(),
             )
         };
 
@@ -508,20 +603,45 @@ impl StandalonePopupWindow {
         {
             let (owner_hwnd, current_dir) = {
                 let st = self.inner.borrow();
-                let dir = match st.router.active_dialog() {
-                    Some(ActiveDialog::AddDownload(d)) => {
-                        d.save_dir_input.text().trim().to_string()
-                    }
-                    Some(ActiveDialog::TorrentInspector(d)) => {
-                        d.save_dir_input.text().trim().to_string()
-                    }
-                    _ => String::new(),
-                };
-                (st.hwnd, dir)
+                (st.hwnd, st.router.current_browse_dir(target_id))
             };
             if let Some(chosen) = browse_folder_blocking(owner_hwnd, &current_dir) {
                 let mut st = self.inner.borrow_mut();
                 if st.router.apply_browse_result(target_id, &chosen) {
+                    st.needs_render = true;
+                }
+            }
+            self.chrome.show_and_activate();
+        }
+
+        if let Some((target_id, filter_label, extensions)) = browse_file
+            && kind.allows_interactive_browse()
+        {
+            let owner_hwnd = self.inner.borrow().hwnd;
+            if let Some(chosen) =
+                open_file_dialog(owner_hwnd, "Select File", filter_label, extensions)
+            {
+                let mut st = self.inner.borrow_mut();
+                if st.router.apply_browse_file_result(&target_id, &chosen) {
+                    st.needs_render = true;
+                }
+            }
+            self.chrome.show_and_activate();
+        }
+
+        if let Some((target_id, default_name, filter_label, extensions)) = save_file
+            && kind.allows_interactive_browse()
+        {
+            let owner_hwnd = self.inner.borrow().hwnd;
+            if let Some(chosen) = save_file_dialog(
+                owner_hwnd,
+                "Save File",
+                &default_name,
+                filter_label,
+                extensions,
+            ) {
+                let mut st = self.inner.borrow_mut();
+                if st.router.apply_save_file_result(&target_id, &chosen) {
                     st.needs_render = true;
                 }
             }
@@ -548,8 +668,10 @@ pub struct StandalonePopupManager {
     completion_coalescer: CompletionCoalescer,
     completion_popups: Vec<StandalonePopupWindow>,
     batch_popup: Option<StandalonePopupWindow>,
+    options_popup: Option<StandalonePopupWindow>,
     pending_commands: Vec<EngineCommand>,
     pending_shell_actions: Vec<ShellActionRequest>,
+    pending_reload_themes: bool,
     palette: ThemePaletteRuntime,
     downloads_root: PathBuf,
     base_dir: Option<PathBuf>,
@@ -585,8 +707,10 @@ impl StandalonePopupManager {
             completion_coalescer: CompletionCoalescer::default(),
             completion_popups: Vec::new(),
             batch_popup: None,
+            options_popup: None,
             pending_commands: Vec::new(),
             pending_shell_actions: Vec::new(),
+            pending_reload_themes: false,
             palette,
             downloads_root,
             base_dir,
@@ -616,6 +740,7 @@ impl StandalonePopupManager {
         self.progress_popups.clear();
         self.completion_popups.clear();
         self.batch_popup = None;
+        self.options_popup = None;
     }
 
     pub fn set_paths(&mut self, cfg: &AppConfig, base_dir: Option<PathBuf>) {
@@ -638,6 +763,9 @@ impl StandalonePopupManager {
             win.apply_theme(palette.clone());
         }
         if let Some(ref mut win) = self.batch_popup {
+            win.apply_theme(palette.clone());
+        }
+        if let Some(ref mut win) = self.options_popup {
             win.apply_theme(palette);
         }
     }
@@ -665,6 +793,211 @@ impl StandalonePopupManager {
     #[inline]
     pub fn has_batch_popup(&self) -> bool {
         self.batch_popup.is_some()
+    }
+
+    #[inline]
+    pub fn has_options_popup(&self) -> bool {
+        self.options_popup.as_ref().is_some_and(|w| !w.is_closed())
+    }
+
+    pub fn take_reload_themes_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_reload_themes)
+    }
+
+    pub fn open_options(&mut self, cfg: &AppConfig, initial_tab: Option<usize>) {
+        if let Some(ref mut existing) = self.options_popup
+            && !existing.is_closed()
+        {
+            {
+                let mut st = existing.inner.borrow_mut();
+                if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
+                    dlg.set_available_adapters(enumerate_live_adapter_names());
+                    if let Some(idx) = initial_tab {
+                        dlg.select_tab(OptionsTab::from_index(idx));
+                    }
+                    st.needs_render = true;
+                }
+            }
+            if self.visible_windows {
+                existing.show_and_activate();
+            }
+            return;
+        }
+        self.options_popup = None;
+
+        let mut dlg = OptionsDialog::new(cfg, self.base_dir.as_deref());
+        dlg.set_available_adapters(enumerate_live_adapter_names());
+        if let Some(idx) = initial_tab {
+            dlg.select_tab(OptionsTab::from_index(idx));
+        }
+        let chrome_cfg = ChromeWindowConfig {
+            title: OPTIONS_DIALOG_TITLE.to_string(),
+            width_dip: OPTIONS_DIALOG_WIDTH_DIP,
+            height_dip: OPTIONS_DIALOG_HEIGHT_DIP,
+            min_width_dip: OPTIONS_DIALOG_WIDTH_DIP,
+            min_height_dip: OPTIONS_DIALOG_HEIGHT_DIP,
+            resizable: false,
+            visible: self.visible_windows,
+            intercept_close: true,
+            intercept_minimize: false,
+            top_most: false,
+            center_on_screen: true,
+            show_background_minimize: false,
+            show_minimize_button: true,
+            show_disabled_maximize_slot: true,
+            show_in_taskbar: true,
+            ..Default::default()
+        };
+        if let Ok(win) = self.create_popup_window(
+            StandalonePopupKind::Options,
+            chrome_cfg,
+            ActiveDialog::Options(Box::new(dlg)),
+            cfg,
+            self.allow_system_dialogs,
+        ) {
+            self.options_popup = Some(win);
+        }
+    }
+
+    pub fn open_file_info(&mut self, req: AddDownloadRequest, cfg: &AppConfig) {
+        self.enqueue_capture(req, cfg);
+    }
+
+    pub fn open_torrent_source(&mut self, source: &str, cfg: &AppConfig) {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.enqueue_capture(
+            AddDownloadRequest {
+                url: trimmed.to_string(),
+                kind: Some("torrent".to_string()),
+                start_immediately: true,
+                ..Default::default()
+            },
+            cfg,
+        );
+    }
+
+    pub fn open_batch_urls(&mut self, urls: Vec<String>, cfg: &AppConfig) {
+        let links: Vec<BatchLinkEntry> = urls
+            .into_iter()
+            .filter_map(|u| {
+                let trimmed = u.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(BatchLinkEntry {
+                        url: trimmed,
+                        ..Default::default()
+                    })
+                }
+            })
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        self.open_batch_capture(
+            BatchCaptureRequest {
+                links,
+                start_immediately: true,
+                ..Default::default()
+            },
+            cfg,
+        );
+    }
+
+    pub fn apply_debrid_verify_result(&mut self, provider: &str, status: &str, ok: bool) {
+        let Some(ref mut win) = self.options_popup else {
+            return;
+        };
+        if win.is_closed() {
+            return;
+        }
+        {
+            let mut st = win.inner.borrow_mut();
+            if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
+                dlg.apply_debrid_verify_result(provider, status.to_string(), ok);
+                st.needs_render = true;
+            }
+        }
+        invalidate_hwnd(win.hwnd());
+    }
+
+    pub fn apply_side_effect_status(&mut self, message: &str, is_error: bool) {
+        let Some(ref mut win) = self.options_popup else {
+            return;
+        };
+        if win.is_closed() {
+            return;
+        }
+        {
+            let mut st = win.inner.borrow_mut();
+            if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
+                dlg.apply_side_effect_status(message.to_string(), is_error);
+                st.needs_render = true;
+            }
+        }
+        invalidate_hwnd(win.hwnd());
+    }
+
+    pub fn update_options_adapters(&mut self, adapters: Vec<String>) {
+        let Some(ref mut win) = self.options_popup else {
+            return;
+        };
+        if win.is_closed() {
+            return;
+        }
+        {
+            let mut st = win.inner.borrow_mut();
+            if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
+                dlg.set_available_adapters(adapters);
+                st.needs_render = true;
+            }
+        }
+        invalidate_hwnd(win.hwnd());
+    }
+
+    pub fn update_options_quota_used(&mut self, used_bytes: u64) {
+        let Some(ref mut win) = self.options_popup else {
+            return;
+        };
+        if win.is_closed() {
+            return;
+        }
+        {
+            let mut st = win.inner.borrow_mut();
+            if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
+                dlg.set_quota_used_bytes(used_bytes);
+                st.needs_render = true;
+            }
+        }
+        invalidate_hwnd(win.hwnd());
+    }
+
+    pub fn apply_batch_sizes_probed(&mut self, request_id: u64, sizes: &[(String, i64)]) {
+        let Some(ref mut win) = self.batch_popup else {
+            return;
+        };
+        if win.is_closed() {
+            return;
+        }
+        let updated = {
+            let mut st = win.inner.borrow_mut();
+            let changed =
+                if let Some(ActiveDialog::BrowserBatchLinks(dlg)) = st.router.active_dialog_mut() {
+                    dlg.apply_probed_sizes(request_id, sizes)
+                } else {
+                    false
+                };
+            if changed {
+                st.needs_render = true;
+            }
+            changed
+        };
+        if updated {
+            invalidate_hwnd(win.hwnd());
+        }
     }
 
     fn create_popup_window(
@@ -796,6 +1129,43 @@ impl StandalonePopupManager {
         if req.links.is_empty() {
             return;
         }
+        if let Some(ref mut existing) = self.batch_popup
+            && !existing.is_closed()
+        {
+            let added = {
+                let mut st = existing.inner.borrow_mut();
+                let mut count = 0usize;
+                if let Some(ActiveDialog::BrowserBatchLinks(dlg)) = st.router.active_dialog_mut() {
+                    for link in req.links {
+                        let candidate = link.url.trim();
+                        if candidate.is_empty() {
+                            continue;
+                        }
+                        if !dlg
+                            .links
+                            .iter()
+                            .any(|(e, _)| e.url.trim().eq_ignore_ascii_case(candidate))
+                        {
+                            dlg.links.push((link, true));
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        st.needs_render = true;
+                    }
+                }
+                count
+            };
+            if added > 0 {
+                invalidate_hwnd(existing.hwnd());
+            }
+            if self.visible_windows {
+                existing.show_and_activate();
+            }
+            return;
+        }
+        self.batch_popup = None;
+
         let dlg = BrowserBatchLinksDialog::from_capture_request(&req);
         let chrome_cfg = ChromeWindowConfig {
             title: "Download All Links".to_string(),
@@ -820,7 +1190,7 @@ impl StandalonePopupManager {
             chrome_cfg,
             ActiveDialog::BrowserBatchLinks(Box::new(dlg)),
             cfg,
-            false,
+            self.allow_system_dialogs,
         ) {
             self.batch_popup = Some(win);
         }
@@ -935,7 +1305,29 @@ impl StandalonePopupManager {
     }
 
     pub fn on_download_completed(&mut self, row: DownloadRowView, cfg: &AppConfig, now: Instant) {
-        self.progress_popups.remove(&row.id);
+        let should_remove = self.progress_popups.get_mut(&row.id).is_some_and(|win| {
+            let mut st = win.inner.borrow_mut();
+            if let Some(ActiveDialog::Progress(dlg)) = st.router.active_dialog_mut() {
+                let pieces: Vec<PieceState> = row
+                    .torrent_pieces
+                    .iter()
+                    .copied()
+                    .map(PieceState::from)
+                    .collect();
+                dlg.update_from_row(&row, (!pieces.is_empty()).then_some(pieces.as_slice()));
+                if dlg.should_auto_close_on_complete() {
+                    true
+                } else {
+                    st.needs_render = true;
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        if should_remove {
+            self.progress_popups.remove(&row.id);
+        }
         let _ = cfg;
         self.completion_coalescer.push(row, now);
     }
@@ -990,14 +1382,9 @@ impl StandalonePopupManager {
                 to_remove.push(id.clone());
                 continue;
             };
-            if row.status == DownloadStatus::Completed {
-                to_remove.push(id.clone());
-                continue;
-            }
-            let next_title = {
+            let (close_it, next_title) = {
                 let mut st = win.inner.borrow_mut();
-                let next = if let Some(ActiveDialog::Progress(dlg)) = st.router.active_dialog_mut()
-                {
+                if let Some(ActiveDialog::Progress(dlg)) = st.router.active_dialog_mut() {
                     let pieces: Vec<PieceState> = row
                         .torrent_pieces
                         .iter()
@@ -1005,15 +1392,23 @@ impl StandalonePopupManager {
                         .map(PieceState::from)
                         .collect();
                     dlg.update_from_row(row, (!pieces.is_empty()).then_some(pieces.as_slice()));
-                    Some(dlg.window_title())
+                    if row.status == DownloadStatus::Completed
+                        && dlg.should_auto_close_on_complete()
+                    {
+                        (true, None)
+                    } else {
+                        let title = dlg.window_title();
+                        st.needs_render = true;
+                        (false, Some(title))
+                    }
                 } else {
-                    None
-                };
-                if next.is_some() {
-                    st.needs_render = true;
+                    (true, None)
                 }
-                next
             };
+            if close_it {
+                to_remove.push(id.clone());
+                continue;
+            }
             if let Some(title) = next_title {
                 win.chrome.set_title(&title);
             }
@@ -1030,9 +1425,10 @@ impl StandalonePopupManager {
     ) -> (Vec<EngineCommand>, Vec<ShellActionRequest>) {
         let mut cmds = std::mem::take(&mut self.pending_commands);
         let mut shells = std::mem::take(&mut self.pending_shell_actions);
+        let mut reload_themes = false;
 
         if let Some(ref mut win) = self.active_capture {
-            win.handle_actions_and_render(cfg, &mut cmds, &mut shells);
+            win.handle_actions_and_render(cfg, &mut cmds, &mut shells, &mut reload_themes);
             if win.is_closed() {
                 self.active_capture = None;
             }
@@ -1043,7 +1439,7 @@ impl StandalonePopupManager {
 
         let mut closed_prog = Vec::new();
         for (id, win) in &mut self.progress_popups {
-            win.handle_actions_and_render(cfg, &mut cmds, &mut shells);
+            win.handle_actions_and_render(cfg, &mut cmds, &mut shells, &mut reload_themes);
             if win.is_closed() {
                 closed_prog.push(id.clone());
             }
@@ -1053,15 +1449,26 @@ impl StandalonePopupManager {
         }
 
         for win in &mut self.completion_popups {
-            win.handle_actions_and_render(cfg, &mut cmds, &mut shells);
+            win.handle_actions_and_render(cfg, &mut cmds, &mut shells, &mut reload_themes);
         }
         self.completion_popups.retain(|w| !w.is_closed());
 
         if let Some(ref mut win) = self.batch_popup {
-            win.handle_actions_and_render(cfg, &mut cmds, &mut shells);
+            win.handle_actions_and_render(cfg, &mut cmds, &mut shells, &mut reload_themes);
             if win.is_closed() {
                 self.batch_popup = None;
             }
+        }
+
+        if let Some(ref mut win) = self.options_popup {
+            win.handle_actions_and_render(cfg, &mut cmds, &mut shells, &mut reload_themes);
+            if win.is_closed() {
+                self.options_popup = None;
+            }
+        }
+
+        if reload_themes {
+            self.pending_reload_themes = true;
         }
 
         (cmds, shells)
@@ -1079,6 +1486,9 @@ impl StandalonePopupManager {
             w.force_render()?;
         }
         if let Some(ref mut w) = self.batch_popup {
+            w.force_render()?;
+        }
+        if let Some(ref mut w) = self.options_popup {
             w.force_render()?;
         }
         Ok(())
@@ -1109,13 +1519,13 @@ fn is_torrent_capture(req: &AddDownloadRequest) -> bool {
             .is_some_and(|m| m.to_ascii_lowercase().contains("x-bittorrent"))
 }
 
-fn browse_folder_blocking(owner_hwnd: HWND, initial_dir: &str) -> Option<String> {
+pub(crate) fn browse_folder_blocking(owner_hwnd: HWND, initial_dir: &str) -> Option<String> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let mut opts = dialog.GetOptions().ok()?;
         opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
         let _ = dialog.SetOptions(opts);
-        let _ = dialog.SetTitle(&HSTRING::from("Select Download Folder"));
+        let _ = dialog.SetTitle(&HSTRING::from("Select Folder"));
 
         let trimmed = initial_dir.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
@@ -1126,6 +1536,162 @@ fn browse_folder_blocking(owner_hwnd: HWND, initial_dir: &str) -> Option<String>
                 let _ = dialog.SetFolder(&folder_item);
             }
         }
+
+        if dialog.Show(Some(owner_hwnd)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = display.to_string().ok();
+        CoTaskMemFree(Some(display.0 as *const _));
+        path_str
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn build_filter_spec_pattern(extensions: &[&str]) -> String {
+    let mut parts = Vec::new();
+    for raw in extensions {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('*') {
+            parts.push(trimmed.to_string());
+        } else if let Some(ext) = trimmed.strip_prefix('.') {
+            if !ext.is_empty() {
+                parts.push(format!("*.{ext}"));
+            }
+        } else {
+            parts.push(format!("*.{trimmed}"));
+        }
+    }
+    if parts.is_empty() {
+        "*.*".to_string()
+    } else {
+        parts.join(";")
+    }
+}
+
+pub(crate) fn open_file_dialog(
+    owner_hwnd: HWND,
+    title: &str,
+    filter_label: &str,
+    extensions: &[&str],
+) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let mut opts = dialog.GetOptions().ok()?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST;
+        let _ = dialog.SetOptions(opts);
+        if !title.trim().is_empty() {
+            let _ = dialog.SetTitle(&HSTRING::from(title));
+        }
+
+        let primary_pattern = build_filter_spec_pattern(extensions);
+        let primary_label = if filter_label.trim().is_empty() {
+            format!("Files ({primary_pattern})")
+        } else {
+            filter_label.trim().to_string()
+        };
+        let label_w = to_wide_nul(&primary_label);
+        let spec_w = to_wide_nul(&primary_pattern);
+        let all_label_w = to_wide_nul("All Files (*.*)");
+        let all_spec_w = to_wide_nul("*.*");
+
+        let specs = if primary_pattern == "*.*" {
+            vec![COMDLG_FILTERSPEC {
+                pszName: PCWSTR(label_w.as_ptr()),
+                pszSpec: PCWSTR(spec_w.as_ptr()),
+            }]
+        } else {
+            vec![
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(label_w.as_ptr()),
+                    pszSpec: PCWSTR(spec_w.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(all_label_w.as_ptr()),
+                    pszSpec: PCWSTR(all_spec_w.as_ptr()),
+                },
+            ]
+        };
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetFileTypeIndex(1);
+
+        if dialog.Show(Some(owner_hwnd)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let display = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = display.to_string().ok();
+        CoTaskMemFree(Some(display.0 as *const _));
+        path_str
+    }
+}
+
+pub(crate) fn save_file_dialog(
+    owner_hwnd: HWND,
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    extensions: &[&str],
+) -> Option<String> {
+    unsafe {
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+        let mut opts = dialog.GetOptions().ok()?;
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT;
+        let _ = dialog.SetOptions(opts);
+        if !title.trim().is_empty() {
+            let _ = dialog.SetTitle(&HSTRING::from(title));
+        }
+        if !default_name.trim().is_empty() {
+            let _ = dialog.SetFileName(&HSTRING::from(default_name.trim()));
+        }
+        if let Some(first_ext) = extensions.first().map(|e| {
+            e.trim()
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .trim()
+        }) && !first_ext.is_empty()
+            && first_ext != "*"
+        {
+            let _ = dialog.SetDefaultExtension(&HSTRING::from(first_ext));
+        }
+
+        let primary_pattern = build_filter_spec_pattern(extensions);
+        let primary_label = if filter_label.trim().is_empty() {
+            format!("Files ({primary_pattern})")
+        } else {
+            filter_label.trim().to_string()
+        };
+        let label_w = to_wide_nul(&primary_label);
+        let spec_w = to_wide_nul(&primary_pattern);
+        let all_label_w = to_wide_nul("All Files (*.*)");
+        let all_spec_w = to_wide_nul("*.*");
+
+        let specs = if primary_pattern == "*.*" {
+            vec![COMDLG_FILTERSPEC {
+                pszName: PCWSTR(label_w.as_ptr()),
+                pszSpec: PCWSTR(spec_w.as_ptr()),
+            }]
+        } else {
+            vec![
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(label_w.as_ptr()),
+                    pszSpec: PCWSTR(spec_w.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(all_label_w.as_ptr()),
+                    pszSpec: PCWSTR(all_spec_w.as_ptr()),
+                },
+            ]
+        };
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetFileTypeIndex(1);
 
         if dialog.Show(Some(owner_hwnd)).is_err() {
             return None;

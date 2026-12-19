@@ -1,12 +1,43 @@
+use std::path::Path;
+
 use mhs_core::error::MhsResult;
 use mhs_storage::{RgbColor, ThemePreset, ThemeRegistry, parse_custom_theme_toml};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-/// Minimum allowed UI scale percentage (`90%`).
-pub const MIN_UI_SCALE_PERCENT: i32 = 90;
+/// Minimum allowed UI scale percentage (`80%`, matching `ShihabThemeManager`).
+pub const MIN_UI_SCALE_PERCENT: i32 = 80;
 
 /// Maximum allowed UI scale percentage (`200%`).
 pub const MAX_UI_SCALE_PERCENT: i32 = 200;
+
+/// Extension trait adding live custom-theme reloading to [`ThemeRegistry`] without restarting.
+pub trait ThemeRegistryExt {
+    /// Re-binds and re-scans custom `*.toml` themes under `themes_dir` (accepting either
+    /// `<base_dir>/themes` or `<base_dir>`) and returns all available theme names.
+    fn reload_custom_themes(&mut self, themes_dir: &Path) -> Vec<String>;
+}
+
+impl ThemeRegistryExt for ThemeRegistry {
+    fn reload_custom_themes(&mut self, themes_dir: &Path) -> Vec<String> {
+        reload_custom_themes(self, themes_dir)
+    }
+}
+
+/// Re-binds `registry` to `themes_dir` (accepting either `<base_dir>/themes` or `<base_dir>`)
+/// and returns the refreshed list of built-in + custom `*.toml` theme names.
+pub fn reload_custom_themes(registry: &mut ThemeRegistry, themes_dir: &Path) -> Vec<String> {
+    let base_dir = if themes_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("themes"))
+    {
+        themes_dir.parent().unwrap_or(themes_dir)
+    } else {
+        themes_dir
+    };
+    *registry = ThemeRegistry::new(Some(base_dir));
+    registry.list_available_theme_names()
+}
 
 /// Semantic color token identifiers resolved exclusively through [`ThemePaletteRuntime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,10 +174,11 @@ pub enum ColorToken {
     SegmentMapFill = 119,
     SegmentMapMarker = 120,
     ProgressBarLabelText = 121,
+    ScrollbarThumb = 122,
 }
 
 impl ColorToken {
-    const COUNT: usize = 122;
+    const COUNT: usize = 123;
 
     #[inline]
     const fn index(self) -> usize {
@@ -983,6 +1015,11 @@ fn derive_token_rgbs(preset: &ThemePreset, is_dark: bool) -> [RgbColor; ColorTok
         RgbColor::new(0xFF, 0xFF, 0xFF),
         RgbColor::new(0x0F, 0x17, 0x2A),
     );
+    out[ColorToken::ScrollbarThumb.index()] = pick_dl(
+        is_dark,
+        RgbColor::new(0x4A, 0x52, 0x64),
+        RgbColor::new(0x94, 0xA3, 0xB8),
+    );
 
     out
 }
@@ -999,4 +1036,65 @@ pub fn blend_rgb(a: RgbColor, b: RgbColor, weight_b: f64) -> RgbColor {
         g.clamp(0.0, 255.0) as u8,
         bl.clamp(0.0, 255.0) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_clamps_to_80_through_200_percent() {
+        let base = ThemeRegistry::default().resolve("Obsidian Dark");
+        assert_eq!(MIN_UI_SCALE_PERCENT, 80);
+        assert_eq!(MAX_UI_SCALE_PERCENT, 200);
+        assert_eq!(
+            ThemePaletteRuntime::from_preset(base.clone(), 50).scale_percent(),
+            80
+        );
+        assert_eq!(
+            ThemePaletteRuntime::from_preset(base.clone(), 80).scale_percent(),
+            80
+        );
+        assert_eq!(
+            ThemePaletteRuntime::from_preset(base.clone(), 125).scale_percent(),
+            125
+        );
+        assert_eq!(
+            ThemePaletteRuntime::from_preset(base, 250).scale_percent(),
+            200
+        );
+    }
+
+    #[test]
+    fn reload_custom_themes_discovers_new_toml_dynamically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mhs_theme_reload_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let themes_dir = tmp.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+
+        let mut reg = ThemeRegistry::new(Some(&tmp));
+        assert!(
+            !reg.list_available_theme_names()
+                .iter()
+                .any(|n| n == "NeonCustom")
+        );
+
+        std::fs::write(
+            themes_dir.join("NeonCustom.toml"),
+            "name = \"NeonCustom\"\nbg_main = \"#10141C\"\nbg_card = \"#181F2C\"\nbg_sidebar = \"#0C1018\"\naccent = \"#38BDF8\"\ntext_primary = \"#F8FAFC\"\ntext_secondary = \"#94A3B8\"\ngrid_alt = \"#141A26\"\n",
+        )
+        .expect("write custom theme toml");
+
+        let reloaded = reg.reload_custom_themes(&themes_dir);
+        assert!(reloaded.iter().any(|n| n == "NeonCustom"));
+        let resolved = reg.resolve("NeonCustom");
+        assert_eq!(resolved.name, "NeonCustom");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

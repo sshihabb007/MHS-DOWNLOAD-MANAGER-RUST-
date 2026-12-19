@@ -1,4 +1,9 @@
-use mhs_app::{BatchCaptureRequest, BatchLinkEntry, DownloadRowView, EngineCommand};
+use std::collections::HashSet;
+use std::path::Path;
+
+use mhs_app::{
+    BatchCaptureRequest, BatchLinkEntry, DownloadRowView, EngineCommand, GrabbedUrlView,
+};
 use mhs_core::error::MhsResult;
 use mhs_storage::{Ef2Entry, export_ef2, parse_ef2};
 
@@ -10,10 +15,12 @@ use crate::widgets::{
     TextDrawStyle, TextInput,
 };
 
+use super::progress_dialog::draw_vertical_scrollbar;
 use super::{
     DialogHit, DialogHitTarget, draw_field_label, draw_kv_row, draw_validation_banner,
-    record_action_hit, record_hit, render_action_button, render_checkbox, render_dropdown,
-    render_modal_frame_with_hits, render_text_input, validate_download_url, validate_http_only_url,
+    format_bytes_compact, record_action_hit, record_hit, render_action_button, render_checkbox,
+    render_dropdown, render_modal_frame_with_hits, render_text_input, validate_download_url,
+    validate_http_only_url,
 };
 
 pub const MAX_BATCH_URLS: usize = 5_000;
@@ -26,6 +33,7 @@ pub struct BatchDownloadDialog {
     pub from_input: TextInput,
     pub to_input: TextInput,
     pub pad_width: usize,
+    pub wildcard_numeric: Checkbox,
     pub save_folder_input: TextInput,
     pub start_immediately: Checkbox,
     pub preview_urls: Vec<String>,
@@ -40,12 +48,12 @@ impl Default for BatchDownloadDialog {
 
 impl BatchDownloadDialog {
     pub fn new() -> Self {
-        let mut pattern_input =
-            TextInput::new("batch_pat").with_placeholder("https://example.com/archive_[01-10].zip");
+        let mut pattern_input = TextInput::new("batch_pat")
+            .with_placeholder("https://example.com/archive_[01-10].zip or .../file_*.zip");
         pattern_input.set_text("https://example.com/archive_[01-10].zip");
-        let mut from_input = TextInput::new("batch_from");
+        let mut from_input = TextInput::new("batch_from").with_placeholder("1 or a");
         from_input.set_text("1");
-        let mut to_input = TextInput::new("batch_to");
+        let mut to_input = TextInput::new("batch_to").with_placeholder("10 or z");
         to_input.set_text("10");
 
         let mut dlg = Self {
@@ -53,6 +61,11 @@ impl BatchDownloadDialog {
             from_input,
             to_input,
             pad_width: 2,
+            wildcard_numeric: Checkbox::new(
+                "batch_wild_num",
+                "Wildcard * uses numbers (uncheck for letters a-z)",
+                true,
+            ),
             save_folder_input: TextInput::new("batch_folder")
                 .with_placeholder("Optional save directory"),
             start_immediately: Checkbox::new("batch_start", "Download now", false),
@@ -64,7 +77,19 @@ impl BatchDownloadDialog {
     }
 
     pub fn refresh_preview(&mut self) {
-        match Self::expand_pattern(self.pattern_input.text()) {
+        let pat = self.pattern_input.text().trim();
+        let res = if pat.contains('*') {
+            Self::expand_wildcard_asterisk(
+                pat,
+                self.wildcard_numeric.checked,
+                self.from_input.text(),
+                self.to_input.text(),
+                self.pad_width,
+            )
+        } else {
+            Self::expand_pattern(pat)
+        };
+        match res {
             Ok(urls) => {
                 self.preview_urls = urls;
                 self.validation_error = None;
@@ -86,7 +111,7 @@ impl BatchDownloadDialog {
 
         let Some(open) = pat.find('[') else {
             return Err(
-                "Pattern must contain a range expression like [01-05] or [a-c]".to_string(),
+                "Pattern must contain '*' or a range expression like [01-05] or [a-c]".to_string(),
             );
         };
         let Some(rel_close) = pat[open + 1..].find(']') else {
@@ -198,20 +223,37 @@ impl BatchDownloadDialog {
     }
 
     pub fn to_engine_command(&mut self) -> Result<EngineCommand, String> {
-        let urls = Self::expand_pattern(self.pattern_input.text()).inspect_err(|e| {
-            self.validation_error = Some(e.clone());
-        })?;
-        self.validation_error = None;
-        let links = urls
-            .into_iter()
+        self.to_engine_command_with_mode(None)
+    }
+
+    pub fn to_engine_command_with_mode(
+        &mut self,
+        override_start: Option<bool>,
+    ) -> Result<EngineCommand, String> {
+        self.refresh_preview();
+        if let Some(ref err) = self.validation_error {
+            return Err(err.clone());
+        }
+        if self.preview_urls.is_empty() {
+            let err = "Batch pattern expanded to 0 URLs".to_string();
+            self.validation_error = Some(err.clone());
+            return Err(err);
+        }
+        let links = self
+            .preview_urls
+            .iter()
+            .cloned()
             .map(|url| BatchLinkEntry {
                 url,
                 ..Default::default()
             })
             .collect();
+        let save_directory = non_empty_trimmed(self.save_folder_input.text());
+        let start_immediately = override_start.unwrap_or(self.start_immediately.checked);
         Ok(EngineCommand::add_batch(BatchCaptureRequest {
             links,
-            start_immediately: self.start_immediately.checked,
+            start_immediately,
+            save_directory,
             ..Default::default()
         }))
     }
@@ -236,7 +278,7 @@ impl BatchDownloadDialog {
             "Add Batch Download",
             vec![
                 Button::new("batch_queue", "Add to Queue", ButtonVariant::Secondary),
-                Button::new("batch_start_btn", "Download Now", ButtonVariant::Success),
+                Button::new("batch_start_btn", "Add Batch", ButtonVariant::Success),
                 Button::new("batch_cancel", "Cancel", ButtonVariant::Secondary),
             ],
         );
@@ -244,12 +286,12 @@ impl BatchDownloadDialog {
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        let mut y = content.y + 12.0;
+        let mut y = content.y + 10.0;
 
         draw_field_label(
             draw_list,
             RectF::new(x, y, w, 20.0),
-            "URL Pattern ([01-10], [a-f]):",
+            "URL Pattern (use * wildcard or [01-10] / [a-f]):",
         );
         y += 22.0;
         render_text_input(
@@ -260,7 +302,83 @@ impl BatchDownloadDialog {
             draw_list,
             &mut hits,
         );
-        y += 34.0;
+        y += 32.0;
+
+        render_checkbox(
+            &self.wildcard_numeric,
+            "batch_wild_num",
+            RectF::new(x, y, w, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 26.0;
+
+        draw_field_label(draw_list, RectF::new(x, y, 44.0, 24.0), "From:");
+        render_text_input(
+            &self.from_input,
+            "batch_from",
+            RectF::new(x + 48.0, y, 80.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        draw_field_label(draw_list, RectF::new(x + 138.0, y, 30.0, 24.0), "To:");
+        render_text_input(
+            &self.to_input,
+            "batch_to",
+            RectF::new(x + 170.0, y, 80.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        draw_list.draw_text(
+            RectF::new(x + 262.0, y, 108.0, 24.0),
+            &format!("Zero Pad: {}", self.pad_width),
+            TextDrawStyle::default().with_size(12.0).with_weight(600),
+            ColorToken::TextSecondary,
+        );
+        render_action_button(
+            "batch_pad_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(x + 372.0, y + 1.0, 26.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "batch_pad_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(x + 402.0, y + 1.0, 26.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 32.0;
+
+        draw_field_label(draw_list, RectF::new(x, y, 92.0, 24.0), "Save Folder:");
+        let browse_w = 84.0;
+        let dir_w = (w - 96.0 - browse_w - 6.0).max(120.0);
+        render_text_input(
+            &self.save_folder_input,
+            "batch_folder",
+            RectF::new(x + 96.0, y, dir_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "batch_browse",
+            "Browse...",
+            ButtonVariant::Secondary,
+            RectF::new(x + 96.0 + dir_w + 6.0, y, browse_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 32.0;
 
         if let Some(first) = self.preview_urls.first() {
             draw_kv_row(draw_list, x, y, w, "First URL:", first);
@@ -281,7 +399,7 @@ impl BatchDownloadDialog {
         render_checkbox(
             &self.start_immediately,
             "batch_start",
-            RectF::new(x, y + 6.0, w, 22.0),
+            RectF::new(x, y + 4.0, w, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -339,6 +457,12 @@ pub struct SiteGrabberDialog {
     pub filter_dropdown: Dropdown,
     pub custom_regex_input: TextInput,
     pub discovered_urls: Vec<(String, String, bool)>,
+    pub crawling: bool,
+    pub active_request_id: Option<u64>,
+    pub pages_visited: usize,
+    pub status_message: String,
+    pub scroll_offset: usize,
+    pub last_visible_rows: usize,
     pub validation_error: Option<String>,
 }
 
@@ -361,8 +485,15 @@ impl SiteGrabberDialog {
             ),
             filter_dropdown: Dropdown::new("grab_filter", filter_names),
             custom_regex_input: TextInput::new("grab_regex")
-                .with_placeholder("Optional regex filter"),
+                .with_placeholder("Optional regex filter (e.g. \\.pdf$)"),
             discovered_urls: Vec::new(),
+            crawling: false,
+            active_request_id: None,
+            pages_visited: 0,
+            status_message: "Enter a start URL and click Explore to discover downloadable files."
+                .to_string(),
+            scroll_offset: 0,
+            last_visible_rows: 10,
             validation_error: None,
         }
     }
@@ -371,13 +502,123 @@ impl SiteGrabberDialog {
         let u = validate_http_only_url(self.start_url_input.text()).inspect_err(|e| {
             self.validation_error = Some(e.clone());
         })?;
-        if !(1..=5).contains(&self.depth) {
-            let err = "Crawl depth must be in 1..=5".to_string();
+        if !(1..=3).contains(&self.depth) {
+            let err = "Crawl depth must be in 1..=3".to_string();
             self.validation_error = Some(err.clone());
             return Err(err);
         }
         self.validation_error = None;
         Ok(u)
+    }
+
+    pub fn start_crawl_command(&mut self, request_id: u64) -> Result<EngineCommand, String> {
+        let start_url = self.validate()?;
+        let custom_regex = non_empty_trimmed(self.custom_regex_input.text());
+        self.crawling = true;
+        self.active_request_id = Some(request_id);
+        self.pages_visited = 0;
+        self.discovered_urls.clear();
+        self.scroll_offset = 0;
+        self.status_message = format!("Crawling {start_url} (depth {})...", self.depth);
+        Ok(EngineCommand::CrawlSite {
+            request_id,
+            start_url,
+            max_depth: self.depth.clamp(1, 3) as u8,
+            same_domain_only: self.same_domain_only.checked,
+            preset_index: self.filter_dropdown.selected_index().unwrap_or(0),
+            custom_regex,
+        })
+    }
+
+    pub fn cancel_crawl_command(&mut self) -> Option<EngineCommand> {
+        let req_id = self.active_request_id?;
+        self.crawling = false;
+        self.status_message = "Cancelling site crawl...".to_string();
+        Some(EngineCommand::CancelSiteCrawl { request_id: req_id })
+    }
+
+    pub fn apply_crawl_completed(
+        &mut self,
+        request_id: u64,
+        pages_visited: usize,
+        items: &[GrabbedUrlView],
+        cancelled: bool,
+        error: Option<&str>,
+    ) -> bool {
+        if self.active_request_id != Some(request_id) {
+            return false;
+        }
+        self.crawling = false;
+        self.active_request_id = None;
+        self.pages_visited = pages_visited;
+        self.discovered_urls = items
+            .iter()
+            .map(|it| {
+                let ext = if it.extension.trim().is_empty() {
+                    url_path_extension_lower(&it.url)
+                } else {
+                    it.extension.clone()
+                };
+                (it.url.clone(), ext, true)
+            })
+            .collect();
+        self.scroll_offset = 0;
+        if let Some(err) = error {
+            self.validation_error = Some(err.to_string());
+            self.status_message = format!("Crawl failed after {pages_visited} page(s).");
+        } else if cancelled {
+            self.validation_error = None;
+            self.status_message = format!(
+                "Crawl cancelled: {} file(s) found across {pages_visited} page(s).",
+                self.discovered_urls.len()
+            );
+        } else {
+            self.validation_error = None;
+            self.status_message = format!(
+                "Found {} file(s) across {pages_visited} page(s).",
+                self.discovered_urls.len()
+            );
+        }
+        true
+    }
+
+    pub fn toggle_discovered(&mut self, idx: usize) {
+        if let Some((_, _, checked)) = self.discovered_urls.get_mut(idx) {
+            *checked = !*checked;
+        }
+    }
+
+    pub fn check_all(&mut self) {
+        for (_, _, checked) in &mut self.discovered_urls {
+            *checked = true;
+        }
+    }
+
+    pub fn uncheck_all(&mut self) {
+        for (_, _, checked) in &mut self.discovered_urls {
+            *checked = false;
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) -> bool {
+        let vis = self.last_visible_rows.max(1);
+        if self.discovered_urls.len() <= vis {
+            self.scroll_offset = 0;
+            return false;
+        }
+        let max_off = self.discovered_urls.len().saturating_sub(vis);
+        let next = if delta < 0 {
+            self.scroll_offset
+                .saturating_sub(delta.unsigned_abs())
+                .min(max_off)
+        } else {
+            self.scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_off)
+        };
+        let changed = next != self.scroll_offset;
+        self.scroll_offset = next;
+        changed
     }
 
     pub fn to_engine_command(&mut self, start_immediately: bool) -> Result<EngineCommand, String> {
@@ -425,8 +666,27 @@ impl SiteGrabberDialog {
         let frame = ModalDialogFrame::new(
             "Site Grabber",
             vec![
-                Button::new("grab_explore", "Explore", ButtonVariant::Secondary),
-                Button::new("grab_download", "Download Checked", ButtonVariant::Success),
+                Button::new(
+                    "grab_explore",
+                    if self.crawling {
+                        "Cancel Crawl"
+                    } else {
+                        "Explore"
+                    },
+                    if self.crawling {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                ),
+                Button::new(
+                    "grab_add_queue",
+                    "Add Checked to Main List",
+                    ButtonVariant::Secondary,
+                )
+                .with_width(176.0),
+                Button::new("grab_download", "Download Checked", ButtonVariant::Success)
+                    .with_width(142.0),
                 Button::new("grab_close", "Close", ButtonVariant::Secondary),
             ],
         );
@@ -434,47 +694,53 @@ impl SiteGrabberDialog {
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        let mut y = content.y + 12.0;
+        let mut y = content.y + 10.0;
 
-        draw_field_label(draw_list, RectF::new(x, y, 100.0, 24.0), "Start URL:");
+        draw_field_label(draw_list, RectF::new(x, y, 96.0, 24.0), "Start URL:");
         render_text_input(
             &self.start_url_input,
             "grab_url",
-            RectF::new(x + 106.0, y, w - 106.0, 24.0),
-            palette,
-            draw_list,
-            &mut hits,
-        );
-        y += 32.0;
-
-        let filter_rect = RectF::new(x, y, 250.0, 24.0);
-        render_checkbox(
-            &self.same_domain_only,
-            "grab_same_host",
-            RectF::new(x + 264.0, y, w - 264.0, 24.0),
+            RectF::new(x + 100.0, y, w - 100.0, 24.0),
             palette,
             draw_list,
             &mut hits,
         );
         y += 30.0;
 
-        draw_kv_row(
+        let filter_rect = RectF::new(x, y, 236.0, 24.0);
+        render_checkbox(
+            &self.same_domain_only,
+            "grab_same_host",
+            RectF::new(x + 246.0, y, (w - 246.0).max(140.0), 24.0),
+            palette,
             draw_list,
-            x,
-            y,
-            w - 80.0,
-            "Crawl Depth:",
-            &format!(
-                "Depth {} (discovered: {} files)",
-                self.depth,
-                self.discovered_urls.len()
-            ),
+            &mut hits,
+        );
+        y += 30.0;
+
+        draw_field_label(draw_list, RectF::new(x, y, 96.0, 24.0), "Regex Filter:");
+        let depth_ctrl_w = 186.0;
+        let regex_w = (w - 100.0 - depth_ctrl_w - 8.0).max(120.0);
+        render_text_input(
+            &self.custom_regex_input,
+            "grab_regex",
+            RectF::new(x + 100.0, y, regex_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        let dx = x + 100.0 + regex_w + 8.0;
+        draw_list.draw_text(
+            RectF::new(dx, y, 118.0, 24.0),
+            &format!("Depth: {} (1..3)", self.depth),
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::TextSecondary,
         );
         render_action_button(
             "grab_depth_dec",
             "-",
             ButtonVariant::Secondary,
-            RectF::new(x + w - 64.0, y, 28.0, 22.0),
+            RectF::new(dx + 120.0, y + 1.0, 28.0, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -483,11 +749,89 @@ impl SiteGrabberDialog {
             "grab_depth_inc",
             "+",
             ButtonVariant::Secondary,
-            RectF::new(x + w - 30.0, y, 28.0, 22.0),
+            RectF::new(dx + 152.0, y + 1.0, 28.0, 22.0),
             palette,
             draw_list,
             &mut hits,
         );
+        y += 30.0;
+
+        let checked_cnt = self.discovered_urls.iter().filter(|(_, _, c)| *c).count();
+        draw_list.draw_text(
+            RectF::new(x, y, (w - 186.0).max(120.0), 22.0),
+            &format!("{} ({checked_cnt} checked)", self.status_message),
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            if self.crawling {
+                ColorToken::AccentCyan
+            } else {
+                ColorToken::TextSecondary
+            },
+        );
+        render_action_button(
+            "grab_check_all",
+            "Check All",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 180.0, y, 86.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "grab_uncheck_all",
+            "Uncheck All",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 88.0, y, 88.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 26.0;
+
+        let list_bottom = if self.validation_error.is_some() {
+            content.bottom() - 32.0
+        } else {
+            content.bottom() - 8.0
+        };
+        let list_rect = RectF::from_ltrb(x, y, x + w, list_bottom.max(y + 50.0));
+        draw_list.fill_rect(list_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(list_rect, 1.0, ColorToken::Border);
+
+        let row_h = 20.0;
+        let vis = ((list_rect.height - 4.0).max(0.0) / row_h).floor().max(1.0) as usize;
+        let max_off = self.discovered_urls.len().saturating_sub(vis);
+        let off = self.scroll_offset.min(max_off);
+        let has_scroll = self.discovered_urls.len() > vis;
+        let sb_w = if has_scroll { 8.0 } else { 0.0 };
+        let inner_w = (list_rect.width - sb_w - 12.0).max(80.0);
+
+        draw_list.push_clip(list_rect.inset(1.0, 1.0));
+        for (i, (url, ext, checked)) in self.discovered_urls.iter().skip(off).take(vis).enumerate()
+        {
+            let actual_idx = off + i;
+            let ry = list_rect.y + 2.0 + (i as f32) * row_h;
+            let row_rect = RectF::new(list_rect.x + 2.0, ry, inner_w + 6.0, row_h);
+            if *checked {
+                draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+            }
+            let key = format!("{} {}", if *checked { "[x]" } else { "[ ]" }, ext);
+            draw_kv_row(draw_list, list_rect.x + 6.0, ry, inner_w, &key, url);
+            record_action_hit(&mut hits, row_rect, format!("grab_row:{actual_idx}"));
+        }
+        draw_list.pop_clip();
+        if has_scroll {
+            draw_vertical_scrollbar(
+                draw_list,
+                RectF::from_ltrb(
+                    list_rect.right() - sb_w,
+                    list_rect.y + 1.0,
+                    list_rect.right() - 1.0,
+                    list_rect.bottom() - 1.0,
+                ),
+                self.discovered_urls.len(),
+                vis,
+                off,
+            );
+        }
 
         render_dropdown(
             &self.filter_dropdown,
@@ -516,32 +860,133 @@ pub struct ImportExportDialog {
     pub hide_html: Checkbox,
     pub hide_images: Checkbox,
     pub filter_input: TextInput,
+    pub scroll_offset: usize,
+    pub last_visible_rows: usize,
+    pub status_message: Option<String>,
+    pub error: Option<String>,
+    existing_urls: HashSet<String>,
 }
 
 impl ImportExportDialog {
     pub fn new(rows: &[DownloadRowView]) -> Self {
-        let entries = rows
-            .iter()
-            .map(|r| {
-                (
-                    Ef2Entry {
-                        url: r.url.clone(),
-                        ..Default::default()
-                    },
-                    true,
-                )
-            })
-            .collect();
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for r in rows {
+            if r.is_private {
+                continue;
+            }
+            let key = r.url.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            entries.push((
+                Ef2Entry {
+                    url: r.url.clone(),
+                    referer: r.referer.clone(),
+                    ..Default::default()
+                },
+                true,
+            ));
+        }
         Self {
             entries,
             hide_html: Checkbox::new("ie_hide_html", "Hide HTML pages", true),
             hide_images: Checkbox::new("ie_hide_img", "Hide images", false),
             filter_input: TextInput::new("ie_filter").with_placeholder("Filter URLs..."),
+            scroll_offset: 0,
+            last_visible_rows: 10,
+            status_message: None,
+            error: None,
+            existing_urls: seen,
         }
     }
 
     pub fn import_text(raw: &str) -> MhsResult<Vec<Ef2Entry>> {
         parse_ef2(raw.as_bytes())
+    }
+
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let needle = self.filter_input.text().trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for (idx, (entry, _)) in self.entries.iter().enumerate() {
+            let synthetic = BatchLinkEntry {
+                url: entry.url.clone(),
+                text: String::new(),
+                file_type: url_path_extension_lower(&entry.url),
+                referer: entry.referer.clone(),
+            };
+            if self.hide_html.checked && is_html_link(&synthetic) {
+                continue;
+            }
+            if self.hide_images.checked && is_image_link(&synthetic) {
+                continue;
+            }
+            if !needle.is_empty()
+                && !entry.url.to_ascii_lowercase().contains(&needle)
+                && !entry.referer.to_ascii_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+        out
+    }
+
+    pub fn load_file(&mut self, path: &Path) -> Result<usize, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let parsed = parse_ef2_or_plain_lines(&raw);
+        let mut added = 0usize;
+        let mut current_keys: HashSet<String> = self
+            .entries
+            .iter()
+            .map(|(e, _)| e.url.trim().to_ascii_lowercase())
+            .collect();
+        for entry in parsed {
+            let trimmed = entry.url.trim();
+            if validate_download_url(trimmed).is_err() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if self.existing_urls.contains(&key) || !current_keys.insert(key) {
+                continue;
+            }
+            self.entries.push((entry, true));
+            added += 1;
+        }
+        self.scroll_offset = 0;
+        self.error = None;
+        self.status_message = Some(format!(
+            "Loaded {added} new unique link(s) from {}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        ));
+        Ok(added)
+    }
+
+    pub fn save_ef2_file(&mut self, path: &Path) -> Result<usize, String> {
+        let count = self.entries.iter().filter(|(_, sel)| *sel).count();
+        let text = self.export_ef2_text();
+        std::fs::write(path, text)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.error = None;
+        self.status_message = Some(format!(
+            "Exported {count} link(s) as EF2 to {}",
+            path.display()
+        ));
+        Ok(count)
+    }
+
+    pub fn save_txt_file(&mut self, path: &Path) -> Result<usize, String> {
+        let count = self.entries.iter().filter(|(_, sel)| *sel).count();
+        let text = self.export_plain_text();
+        std::fs::write(path, text)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.error = None;
+        self.status_message = Some(format!(
+            "Exported {count} link(s) as TXT to {}",
+            path.display()
+        ));
+        Ok(count)
     }
 
     pub fn export_ef2_text(&self) -> String {
@@ -563,15 +1008,39 @@ impl ImportExportDialog {
             .join("\r\n")
     }
 
+    pub fn scroll_by(&mut self, delta: isize) -> bool {
+        let total = self.filtered_indices().len();
+        let vis = self.last_visible_rows.max(1);
+        if total <= vis {
+            self.scroll_offset = 0;
+            return false;
+        }
+        let max_off = total.saturating_sub(vis);
+        let next = if delta < 0 {
+            self.scroll_offset
+                .saturating_sub(delta.unsigned_abs())
+                .min(max_off)
+        } else {
+            self.scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_off)
+        };
+        let changed = next != self.scroll_offset;
+        self.scroll_offset = next;
+        changed
+    }
+
     pub fn to_engine_command(&self, start_immediately: bool) -> Result<EngineCommand, String> {
         let links: Vec<BatchLinkEntry> = self
-            .entries
-            .iter()
-            .filter(|(_, selected)| *selected)
-            .map(|(entry, _)| BatchLinkEntry {
-                url: entry.url.clone(),
-                referer: entry.referer.clone(),
-                ..Default::default()
+            .filtered_indices()
+            .into_iter()
+            .filter_map(|idx| {
+                let (entry, selected) = self.entries.get(idx)?;
+                selected.then(|| BatchLinkEntry {
+                    url: entry.url.clone(),
+                    referer: entry.referer.clone(),
+                    ..Default::default()
+                })
             })
             .collect();
         if links.is_empty() {
@@ -601,9 +1070,9 @@ impl ImportExportDialog {
         mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
-            "Import / Export & Download All Links",
+            "Import / Export (.ef2 / .txt)",
             vec![
-                Button::new("ie_export", "Export EF2", ButtonVariant::Secondary),
+                Button::new("ie_export", "Copy EF2", ButtonVariant::Secondary),
                 Button::new("ie_import", "Import Checked", ButtonVariant::Success),
                 Button::new("ie_cancel", "Close", ButtonVariant::Secondary),
             ],
@@ -612,12 +1081,41 @@ impl ImportExportDialog {
             render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        let mut y = content.y + 12.0;
+        let mut y = content.y + 10.0;
+
+        render_action_button(
+            "ie_open_file",
+            "Open .ef2/.txt...",
+            ButtonVariant::Primary,
+            RectF::new(x, y, 134.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "ie_export_ef2",
+            "Export .ef2 File...",
+            ButtonVariant::Secondary,
+            RectF::new(x + 142.0, y, 134.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "ie_export_txt",
+            "Export .txt File...",
+            ButtonVariant::Secondary,
+            RectF::new(x + 284.0, y, 134.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
         render_checkbox(
             &self.hide_html,
             "ie_hide_html",
-            RectF::new(x, y, 160.0, 22.0),
+            RectF::new(x, y, 152.0, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -625,7 +1123,7 @@ impl ImportExportDialog {
         render_checkbox(
             &self.hide_images,
             "ie_hide_img",
-            RectF::new(x + 170.0, y, 140.0, 22.0),
+            RectF::new(x + 158.0, y, 128.0, 22.0),
             palette,
             draw_list,
             &mut hits,
@@ -633,32 +1131,98 @@ impl ImportExportDialog {
         render_text_input(
             &self.filter_input,
             "ie_filter",
-            RectF::new(x + 320.0, y, (w - 320.0).max(120.0), 24.0),
+            RectF::new(x + 292.0, y, (w - 292.0).max(120.0), 24.0),
             palette,
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
 
+        let visible = self.filtered_indices();
+        let selected_cnt = visible
+            .iter()
+            .filter(|&&i| self.entries.get(i).is_some_and(|(_, c)| *c))
+            .count();
         draw_list.draw_text(
             RectF::new(x, y, w, 20.0),
-            &format!("{} links ready for import/export", self.entries.len()),
-            TextDrawStyle::default().with_size(12.0),
+            &format!(
+                "{selected_cnt} / {} visible link(s) ({} total; private rows excluded)",
+                visible.len(),
+                self.entries.len()
+            ),
+            TextDrawStyle::default().with_size(11.5),
             ColorToken::TextSecondary,
         );
-        y += 24.0;
-        for (idx, (entry, checked)) in self.entries.iter().take(8).enumerate() {
-            let row_rect = RectF::new(x, y, w, 20.0);
+        y += 22.0;
+
+        let has_banner = self.error.is_some() || self.status_message.is_some();
+        let list_bottom = if has_banner {
+            content.bottom() - 32.0
+        } else {
+            content.bottom() - 8.0
+        };
+        let list_rect = RectF::from_ltrb(x, y, x + w, list_bottom.max(y + 50.0));
+        draw_list.fill_rect(list_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(list_rect, 1.0, ColorToken::Border);
+
+        let row_h = 20.0;
+        let vis = ((list_rect.height - 4.0).max(0.0) / row_h).floor().max(1.0) as usize;
+        let max_off = visible.len().saturating_sub(vis);
+        let off = self.scroll_offset.min(max_off);
+        let has_scroll = visible.len() > vis;
+        let sb_w = if has_scroll { 8.0 } else { 0.0 };
+        let inner_w = (list_rect.width - sb_w - 12.0).max(80.0);
+
+        draw_list.push_clip(list_rect.inset(1.0, 1.0));
+        for (i, &data_idx) in visible.iter().skip(off).take(vis).enumerate() {
+            let Some((entry, checked)) = self.entries.get(data_idx) else {
+                continue;
+            };
+            let ry = list_rect.y + 2.0 + (i as f32) * row_h;
+            let row_rect = RectF::new(list_rect.x + 2.0, ry, inner_w + 6.0, row_h);
+            if *checked {
+                draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+            }
             draw_kv_row(
                 draw_list,
-                x,
-                y,
-                w,
+                list_rect.x + 6.0,
+                ry,
+                inner_w,
                 if *checked { "[x]" } else { "[ ]" },
                 &entry.url,
             );
-            super::record_action_hit(&mut hits, row_rect, format!("ie_row:{idx}"));
-            y += 20.0;
+            super::record_action_hit(&mut hits, row_rect, format!("ie_row:{data_idx}"));
+        }
+        draw_list.pop_clip();
+        if has_scroll {
+            draw_vertical_scrollbar(
+                draw_list,
+                RectF::from_ltrb(
+                    list_rect.right() - sb_w,
+                    list_rect.y + 1.0,
+                    list_rect.right() - 1.0,
+                    list_rect.bottom() - 1.0,
+                ),
+                visible.len(),
+                vis,
+                off,
+            );
+        }
+
+        if let Some(ref err) = self.error {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                err,
+                true,
+            );
+        } else if let Some(ref st) = self.status_message {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                st,
+                false,
+            );
         }
         Ok(())
     }
@@ -674,18 +1238,39 @@ pub struct BrowserBatchLinksDialog {
     pub user_agent: String,
     pub incognito: bool,
     pub links: Vec<(BatchLinkEntry, bool)>,
+    pub link_sizes: Vec<Option<i64>>,
+    pub save_dir_input: TextInput,
     pub hide_html: Checkbox,
     pub hide_images: Checkbox,
     pub queue_only: Checkbox,
     pub filter_input: TextInput,
     pub scroll_offset: usize,
     pub last_visible_rows: usize,
+    pub probe_request_id: Option<u64>,
+    pub probing_sizes: bool,
+    pub status_message: Option<String>,
     pub validation_error: Option<String>,
 }
 
 impl BrowserBatchLinksDialog {
     pub fn from_capture_request(req: &BatchCaptureRequest) -> Self {
-        let links = req.links.iter().cloned().map(|l| (l, true)).collect();
+        let mut seen = HashSet::new();
+        let mut links = Vec::new();
+        for l in &req.links {
+            let key = l.url.trim().to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            links.push((l.clone(), true));
+        }
+        let link_sizes = vec![None; links.len()];
+        let mut save_dir_input =
+            TextInput::new("blinks_savedir").with_placeholder("Default category folder");
+        if let Some(ref dir) = req.save_directory
+            && !dir.trim().is_empty()
+        {
+            save_dir_input.set_text(dir.trim());
+        }
         Self {
             page_url: req.page_url.clone(),
             page_title: req.page_title.clone(),
@@ -693,6 +1278,8 @@ impl BrowserBatchLinksDialog {
             user_agent: req.user_agent.clone(),
             incognito: req.incognito,
             links,
+            link_sizes,
+            save_dir_input,
             hide_html: Checkbox::new("blinks_hide_html", "Hide HTML pages", true),
             hide_images: Checkbox::new("blinks_hide_img", "Hide images", false),
             queue_only: Checkbox::new(
@@ -704,8 +1291,88 @@ impl BrowserBatchLinksDialog {
                 .with_placeholder("Filter URLs or text..."),
             scroll_offset: 0,
             last_visible_rows: 12,
+            probe_request_id: None,
+            probing_sizes: false,
+            status_message: None,
             validation_error: None,
         }
+    }
+
+    pub fn probe_sizes_command(&mut self, request_id: u64) -> Option<EngineCommand> {
+        let urls: Vec<String> = self
+            .filtered_indices()
+            .into_iter()
+            .filter_map(|idx| self.links.get(idx).map(|(e, _)| e.url.clone()))
+            .take(64)
+            .collect();
+        if urls.is_empty() {
+            return None;
+        }
+        self.probe_request_id = Some(request_id);
+        self.probing_sizes = true;
+        self.status_message = Some(format!("Probing {} link size(s)...", urls.len()));
+        Some(EngineCommand::ProbeBatchSizes { request_id, urls })
+    }
+
+    pub fn apply_probed_sizes(&mut self, request_id: u64, sizes: &[(String, i64)]) -> bool {
+        if self.probe_request_id != Some(request_id) {
+            return false;
+        }
+        self.probing_sizes = false;
+        self.probe_request_id = None;
+        if self.link_sizes.len() < self.links.len() {
+            self.link_sizes.resize(self.links.len(), None);
+        }
+        let mut known = 0usize;
+        for (url, sz) in sizes {
+            for (idx, (entry, _)) in self.links.iter().enumerate() {
+                if entry.url.eq_ignore_ascii_case(url) {
+                    self.link_sizes[idx] = (*sz >= 0).then_some(*sz);
+                    if *sz >= 0 {
+                        known += 1;
+                    }
+                }
+            }
+        }
+        self.status_message = Some(format!("Probed sizes: {known} known."));
+        true
+    }
+
+    pub fn import_from_file_path(&mut self, path: &Path) -> Result<usize, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        let parsed = parse_ef2_or_plain_lines(&raw);
+        let mut seen: HashSet<String> = self
+            .links
+            .iter()
+            .map(|(l, _)| l.url.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0usize;
+        for entry in parsed {
+            let trimmed = entry.url.trim();
+            if validate_download_url(trimmed).is_err() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let file_type = url_path_extension_lower(trimmed);
+            self.links.push((
+                BatchLinkEntry {
+                    url: entry.url,
+                    text: String::new(),
+                    file_type,
+                    referer: entry.referer,
+                },
+                true,
+            ));
+            self.link_sizes.push(None);
+            added += 1;
+        }
+        self.validation_error = None;
+        self.status_message = Some(format!("Imported {added} new link(s)."));
+        Ok(added)
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
@@ -804,6 +1471,7 @@ impl BrowserBatchLinksDialog {
             links,
             start_immediately: !self.queue_only.checked,
             incognito: self.incognito,
+            save_directory: non_empty_trimmed(self.save_dir_input.text()),
         }))
     }
 
@@ -831,7 +1499,7 @@ impl BrowserBatchLinksDialog {
         );
         let x = content.x + 14.0;
         let w = (content.width - 28.0).max(200.0);
-        let mut y = content.y + 10.0;
+        let mut y = content.y + 8.0;
 
         let visible = self.filtered_indices();
         let selected_count = visible
@@ -864,7 +1532,52 @@ impl BrowserBatchLinksDialog {
                 .with_alignment(TextAlignment::Trailing),
             ColorToken::AccentCyan,
         );
-        y += 28.0;
+        y += 26.0;
+
+        draw_field_label(draw_list, RectF::new(x, y, 56.0, 24.0), "Save to:");
+        let right_tools_w = 304.0;
+        let dir_w = (w - 60.0 - right_tools_w).max(120.0);
+        render_text_input(
+            &self.save_dir_input,
+            "blinks_savedir",
+            RectF::new(x + 60.0, y, dir_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        let bx = x + 60.0 + dir_w + 6.0;
+        render_action_button(
+            "blinks_browse",
+            "Browse...",
+            ButtonVariant::Secondary,
+            RectF::new(bx, y, 82.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "blinks_probe",
+            if self.probing_sizes {
+                "Probing..."
+            } else {
+                "Probe Sizes"
+            },
+            ButtonVariant::Secondary,
+            RectF::new(bx + 88.0, y, 96.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "blinks_import",
+            "Import .ef2/.txt",
+            ButtonVariant::Secondary,
+            RectF::new(bx + 190.0, y, 108.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
 
         render_checkbox(
             &self.hide_html,
@@ -909,13 +1622,14 @@ impl BrowserBatchLinksDialog {
             draw_list,
             &mut hits,
         );
-        y += 32.0;
+        y += 30.0;
 
         let footer_y = content.bottom() - 44.0;
-        let list_bottom = if self.validation_error.is_some() {
+        let has_banner = self.validation_error.is_some() || self.status_message.is_some();
+        let list_bottom = if has_banner {
             footer_y - 28.0
         } else {
-            footer_y - 10.0
+            footer_y - 8.0
         };
         let list_rect = RectF::from_ltrb(x, y, x + w, list_bottom.max(y + 60.0));
         draw_list.fill_rect(list_rect, ColorToken::BackgroundCard);
@@ -929,53 +1643,6 @@ impl BrowserBatchLinksDialog {
             1.0,
             ColorToken::GridHeaderBorder,
         );
-        let hdr_style = TextDrawStyle::default()
-            .with_size(11.5)
-            .with_weight(600)
-            .with_alignment(TextAlignment::Leading);
-        let col_chk_w = 34.0;
-        let col_type_w = 78.0;
-        let col_name_w = (list_rect.width * 0.28).clamp(110.0, 220.0);
-        let col_url_w = (list_rect.width - col_chk_w - col_type_w - col_name_w - 16.0).max(100.0);
-        draw_list.draw_text(
-            RectF::new(list_rect.x + 8.0, hdr_rect.y, col_chk_w, hdr_rect.height),
-            "Sel",
-            hdr_style,
-            ColorToken::GridHeaderText,
-        );
-        draw_list.draw_text(
-            RectF::new(
-                list_rect.x + 8.0 + col_chk_w,
-                hdr_rect.y,
-                col_type_w,
-                hdr_rect.height,
-            ),
-            "Type",
-            hdr_style,
-            ColorToken::GridHeaderText,
-        );
-        draw_list.draw_text(
-            RectF::new(
-                list_rect.x + 8.0 + col_chk_w + col_type_w,
-                hdr_rect.y,
-                col_name_w,
-                hdr_rect.height,
-            ),
-            "Description",
-            hdr_style,
-            ColorToken::GridHeaderText,
-        );
-        draw_list.draw_text(
-            RectF::new(
-                list_rect.x + 8.0 + col_chk_w + col_type_w + col_name_w,
-                hdr_rect.y,
-                col_url_w,
-                hdr_rect.height,
-            ),
-            "URL",
-            hdr_style,
-            ColorToken::GridHeaderText,
-        );
 
         let row_h = 22.0;
         let rows_fit =
@@ -985,11 +1652,41 @@ impl BrowserBatchLinksDialog {
         if self.scroll_offset > max_off {
             self.scroll_offset = max_off;
         }
+        let has_scroll = visible.len() > self.last_visible_rows;
+        let sb_w = if has_scroll { 8.0 } else { 0.0 };
+        let table_w = (list_rect.width - sb_w).max(200.0);
+
+        let hdr_style = TextDrawStyle::default()
+            .with_size(11.5)
+            .with_weight(600)
+            .with_alignment(TextAlignment::Leading);
+        let col_chk_w = 34.0;
+        let col_type_w = 64.0;
+        let col_size_w = 78.0;
+        let col_name_w = (table_w * 0.24).clamp(100.0, 200.0);
+        let col_url_w =
+            (table_w - col_chk_w - col_type_w - col_size_w - col_name_w - 16.0).max(100.0);
+        let mut hx = list_rect.x + 8.0;
+        for (cw, lbl) in [
+            (col_chk_w, "Sel"),
+            (col_type_w, "Type"),
+            (col_size_w, "Size"),
+            (col_name_w, "Description"),
+            (col_url_w, "URL"),
+        ] {
+            draw_list.draw_text(
+                RectF::new(hx, hdr_rect.y, cw, hdr_rect.height),
+                lbl,
+                hdr_style,
+                ColorToken::GridHeaderText,
+            );
+            hx += cw;
+        }
 
         let body_rect = RectF::from_ltrb(
             list_rect.x + 1.0,
             hdr_rect.bottom(),
-            list_rect.right() - 1.0,
+            list_rect.right() - 1.0 - sb_w,
             list_rect.bottom() - 1.0,
         );
         draw_list.push_clip(body_rect);
@@ -1006,7 +1703,7 @@ impl BrowserBatchLinksDialog {
                 continue;
             };
             let ry = hdr_rect.bottom() + (vis_idx as f32) * row_h;
-            let row_rect = RectF::new(list_rect.x + 1.0, ry, list_rect.width - 2.0, row_h);
+            let row_rect = RectF::new(list_rect.x + 1.0, ry, table_w - 2.0, row_h);
             if *checked {
                 draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
             } else if vis_idx % 2 == 1 {
@@ -1017,13 +1714,21 @@ impl BrowserBatchLinksDialog {
             } else {
                 "link"
             };
+            let size_label = self
+                .link_sizes
+                .get(data_idx)
+                .and_then(|s| *s)
+                .map(format_bytes_compact)
+                .unwrap_or_else(|| "--".to_string());
             let desc_label = if !entry.text.trim().is_empty() {
                 entry.text.trim()
             } else {
                 type_label
             };
+
+            let mut rx = list_rect.x + 8.0;
             draw_list.draw_text(
-                RectF::new(list_rect.x + 8.0, ry, col_chk_w, row_h),
+                RectF::new(rx, ry, col_chk_w, row_h),
                 if *checked { "[x]" } else { "[ ]" },
                 row_style,
                 if *checked {
@@ -1032,30 +1737,30 @@ impl BrowserBatchLinksDialog {
                     ColorToken::TextSecondary
                 },
             );
+            rx += col_chk_w;
             draw_list.draw_text(
-                RectF::new(list_rect.x + 8.0 + col_chk_w, ry, col_type_w - 6.0, row_h),
+                RectF::new(rx, ry, col_type_w - 4.0, row_h),
                 type_label,
                 row_style,
                 ColorToken::TextSecondary,
             );
+            rx += col_type_w;
             draw_list.draw_text(
-                RectF::new(
-                    list_rect.x + 8.0 + col_chk_w + col_type_w,
-                    ry,
-                    col_name_w - 8.0,
-                    row_h,
-                ),
+                RectF::new(rx, ry, col_size_w - 4.0, row_h),
+                &size_label,
+                row_style,
+                ColorToken::TextSecondary,
+            );
+            rx += col_size_w;
+            draw_list.draw_text(
+                RectF::new(rx, ry, col_name_w - 6.0, row_h),
                 desc_label,
                 row_style,
                 ColorToken::TextPrimary,
             );
+            rx += col_name_w;
             draw_list.draw_text(
-                RectF::new(
-                    list_rect.x + 8.0 + col_chk_w + col_type_w + col_name_w,
-                    ry,
-                    col_url_w,
-                    row_h,
-                ),
+                RectF::new(rx, ry, col_url_w, row_h),
                 &entry.url,
                 row_style,
                 ColorToken::AccentCyan,
@@ -1064,12 +1769,34 @@ impl BrowserBatchLinksDialog {
         }
         draw_list.pop_clip();
 
+        if has_scroll {
+            draw_vertical_scrollbar(
+                draw_list,
+                RectF::from_ltrb(
+                    list_rect.right() - sb_w,
+                    hdr_rect.bottom(),
+                    list_rect.right() - 1.0,
+                    list_rect.bottom() - 1.0,
+                ),
+                visible.len(),
+                self.last_visible_rows,
+                self.scroll_offset,
+            );
+        }
+
         if let Some(ref err) = self.validation_error {
             draw_validation_banner(
                 draw_list,
                 RectF::new(x, footer_y - 24.0, w, 20.0),
                 err,
                 true,
+            );
+        } else if let Some(ref st) = self.status_message {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, footer_y - 24.0, w, 20.0),
+                st,
+                false,
             );
         }
 
@@ -1116,6 +1843,22 @@ impl BrowserBatchLinksDialog {
     }
 }
 
+fn parse_ef2_or_plain_lines(raw: &str) -> Vec<Ef2Entry> {
+    if let Ok(entries) = parse_ef2(raw.as_bytes())
+        && !entries.is_empty()
+    {
+        return entries;
+    }
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('<'))
+        .map(|line| Ef2Entry {
+            url: line.to_string(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn url_path_extension_lower(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
@@ -1128,11 +1871,23 @@ fn url_path_extension_lower(raw_url: &str) -> String {
 
 fn is_html_link(entry: &BatchLinkEntry) -> bool {
     let ft = entry.file_type.trim().to_ascii_lowercase();
-    if matches!(ft.as_str(), "html" | "htm" | "xhtml" | "page") {
+    if matches!(
+        ft.as_str(),
+        "html" | "htm" | "xhtml" | "shtml" | "php" | "asp" | "aspx" | "jsp" | "page"
+    ) {
         return true;
     }
-    let ext = url_path_extension_lower(&entry.url);
-    matches!(ext.as_str(), "html" | "htm" | "xhtml" | "shtml")
+    let trimmed = entry.url.trim();
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    if no_query.ends_with('/') {
+        return true;
+    }
+    let ext = url_path_extension_lower(trimmed);
+    matches!(
+        ext.as_str(),
+        "html" | "htm" | "xhtml" | "shtml" | "php" | "asp" | "aspx" | "jsp" | "cfm" | "cgi"
+    )
 }
 
 fn is_image_link(entry: &BatchLinkEntry) -> bool {
@@ -1145,4 +1900,13 @@ fn is_image_link(entry: &BatchLinkEntry) -> bool {
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
     )
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }

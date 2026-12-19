@@ -14,6 +14,7 @@ use mhs_core::path_safety::{
     is_unc_or_device_path, resolve_path_strictly_under_root, sanitize_file_name,
     validate_relative_path_segments,
 };
+use mhs_core::rate_limit::GcraLimiter;
 use mhs_core::ssrf::is_disallowed_internal_ip;
 use mhs_net::{
     IpFamily, LoopbackPolicy, NetworkEvent, NetworkPolicyManager, NicBindingManager,
@@ -174,6 +175,7 @@ pub struct AddTorrentRequest {
     pub force_recheck: bool,
     pub item_id: Option<String>,
     pub direct_peers: Vec<SocketAddr>,
+    pub speed_limit_kbps: u64,
 }
 
 impl Default for AddTorrentRequest {
@@ -194,6 +196,7 @@ impl Default for AddTorrentRequest {
             force_recheck: false,
             item_id: None,
             direct_peers: Vec::new(),
+            speed_limit_kbps: 0,
         }
     }
 }
@@ -251,6 +254,7 @@ struct SessionEntry {
     privacy_policy: RwLock<SwarmPrivacyPolicy>,
     root_save_dir: RwLock<PathBuf>,
     snapshot: RwLock<TorrentTelemetrySnapshot>,
+    item_limiter: Arc<GcraLimiter>,
     cancel: Mutex<CancellationToken>,
     task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     op_lock: tokio::sync::Mutex<()>,
@@ -278,6 +282,7 @@ struct TorrentServiceInner {
     config: RwLock<AppConfig>,
     config_tx: watch::Sender<u64>,
     policy: Arc<NetworkPolicyManager>,
+    global_limiter: Arc<GcraLimiter>,
     blocklist: RwLock<Arc<PeerBlocklist>>,
     piece_mem_semaphore: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
@@ -322,11 +327,27 @@ impl TorrentService {
 
     /// Creates a [`TorrentService`] backed by an explicit [`NetworkPolicyManager`].
     pub fn with_policy(config: AppConfig, policy: Arc<NetworkPolicyManager>) -> Self {
+        let initial_bps = if config.global_speed_limiter_enabled && config.global_speed_limit_kb > 0
+        {
+            (config.global_speed_limit_kb as u64).saturating_mul(1024)
+        } else {
+            0
+        };
+        let limiter = Arc::new(GcraLimiter::new(initial_bps, 8_192));
+        Self::with_policy_and_limiter(config, policy, limiter)
+    }
+
+    pub fn with_policy_and_limiter(
+        config: AppConfig,
+        policy: Arc<NetworkPolicyManager>,
+        global_limiter: Arc<GcraLimiter>,
+    ) -> Self {
         let (config_tx, _) = watch::channel(0u64);
         let inner = Arc::new(TorrentServiceInner {
             config: RwLock::new(config),
             config_tx,
             policy,
+            global_limiter,
             blocklist: RwLock::new(Arc::new(PeerBlocklist::new())),
             piece_mem_semaphore: Arc::new(Semaphore::new(MAX_GLOBAL_PIECE_MEMORY_BYTES)),
             sessions: Mutex::new(HashMap::new()),
@@ -337,6 +358,40 @@ impl TorrentService {
         Self {
             lifecycle: Arc::new(TorrentServiceLifecycle { inner }),
         }
+    }
+
+    pub fn set_global_speed_limit_kb(&self, enabled: bool, limit_kb: i32) {
+        let bps = if enabled && limit_kb > 0 {
+            (limit_kb as u64).saturating_mul(1024)
+        } else {
+            0
+        };
+        self.inner().global_limiter.set_rate(bps);
+    }
+
+    pub fn set_session_speed_limit_kbps(&self, item_id: &str, limit_kbps: u64) {
+        let map = self
+            .inner()
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            if entry.item_id == item_id {
+                entry.item_limiter.set_rate(limit_kbps.saturating_mul(1024));
+                break;
+            }
+        }
+    }
+
+    pub fn telemetry_by_item_id(&self, item_id: &str) -> Option<TorrentTelemetrySnapshot> {
+        let map = self
+            .inner()
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .find(|e| e.item_id == item_id)
+            .map(|e| e.snapshot.read().unwrap_or_else(|p| p.into_inner()).clone())
     }
 
     /// Creates a [`TorrentService`] with explicit [`NicBindingManager`] and [`LoopbackPolicy`].
@@ -353,6 +408,10 @@ impl TorrentService {
     /// Updates the runtime [`AppConfig`], propagates changes to [`NetworkPolicyManager`],
     /// and signals active sessions to tear down affected listeners/streams and re-evaluate policy.
     pub fn update_config(&self, config: AppConfig) {
+        self.set_global_speed_limit_kb(
+            config.global_speed_limiter_enabled,
+            config.global_speed_limit_kb,
+        );
         *self
             .inner()
             .config
@@ -630,6 +689,7 @@ impl TorrentService {
         };
 
         let initial_snap = build_initial_snapshot(&item_id, &meta, &privacy, listen_port);
+        let item_bps = req.speed_limit_kbps.saturating_mul(1024);
         let entry = Arc::new(SessionEntry {
             item_id: item_id.clone(),
             metadata: RwLock::new(meta.clone()),
@@ -637,6 +697,7 @@ impl TorrentService {
             privacy_policy: RwLock::new(privacy),
             root_save_dir: RwLock::new(root_save_dir),
             snapshot: RwLock::new(initial_snap),
+            item_limiter: Arc::new(GcraLimiter::new(item_bps, 4_096)),
             cancel: Mutex::new(CancellationToken::new()),
             task_handle: Mutex::new(None),
             op_lock: tokio::sync::Mutex::new(()),
@@ -4058,6 +4119,27 @@ impl SessionRuntime {
         }
     }
 
+    async fn throttle_bytes(&self, bytes: u64, cancel: &CancellationToken) -> MhsResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        for limiter in [&self.inner.global_limiter, &self.entry.item_limiter] {
+            if limiter.rate_bps() == 0 {
+                continue;
+            }
+            let mut delay = limiter.acquire_delay(bytes);
+            while !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(MhsError::Cancelled),
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = limiter.pending_delay();
+            }
+        }
+        Ok(())
+    }
+
     async fn flush_btstate(self: &Arc<Self>, force: bool, seeding_elapsed_secs: u64) {
         let Some(path) = self.state_file_path.clone() else {
             return;
@@ -5271,6 +5353,7 @@ async fn run_webseed_worker(
                     Ok(Ok(())) => {
                         rt.tracker.mark_piece_done(p_idx);
                         rt.record_downloaded_bytes(byte_len);
+                        rt.throttle_bytes(byte_len, &cancel).await?;
                         rt.flush_btstate(false, 0).await;
                         rt.publish_snapshot();
                     }
@@ -5795,6 +5878,12 @@ async fn run_peer_wire_loop(
                                         parse_err = Some(e);
                                         break;
                                     }
+                                    if let Err(e) =
+                                        rt.throttle_bytes(slice.len() as u64, cancel).await
+                                    {
+                                        parse_err = Some(e);
+                                        break;
+                                    }
                                     peer_up_bytes =
                                         peer_up_bytes.saturating_add(slice.len() as u64);
                                     rt.record_uploaded_bytes(slice.len() as u64);
@@ -5840,6 +5929,12 @@ async fn run_peer_wire_loop(
                                     peer_down_bytes =
                                         peer_down_bytes.saturating_add(expected_len as u64);
                                     rt.record_downloaded_bytes(expected_len as u64);
+                                    if let Err(e) =
+                                        rt.throttle_bytes(expected_len as u64, cancel).await
+                                    {
+                                        parse_err = Some(e);
+                                        break;
+                                    }
 
                                     if blocks_done >= block_count {
                                         claimed_piece = None;

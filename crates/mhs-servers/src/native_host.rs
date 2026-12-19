@@ -9,11 +9,14 @@ use mhs_core::models::BridgeStatusReply;
 use mhs_core::serde_compat::strip_utf8_bom;
 use mhs_storage::StateStore;
 use mhs_win32::{
+    CHROMIUM_NATIVE_HOST_KEYS, FIREFOX_EXTENSION_ID, GECKO_NATIVE_HOST_KEYS,
+    NATIVE_MESSAGING_HOST_NAME, apply_restricted_file_acl, has_reparse_point_in_path,
     instance_mutex_name, is_installer_mutex_active, is_named_mutex_active,
-    spawn_detached_shell_execute,
+    spawn_detached_shell_execute, write_native_host_keys,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::bridge_http::YouTubeStreamsReply;
 
@@ -760,6 +763,219 @@ fn read_exact_payload<R: Read>(reader: &mut R, dst: &mut [u8]) -> MhsResult<bool
         }
     }
     Ok(true)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeHostRegistrationReport {
+    pub chromium_manifest_path: PathBuf,
+    pub firefox_manifest_path: PathBuf,
+    pub launcher_cmd_path: PathBuf,
+    pub allowed_extension_ids: Vec<String>,
+    pub summary: String,
+}
+
+fn is_valid_chromium_extension_id(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+fn normalize_chromium_extension_id(raw: &str) -> Option<String> {
+    let mut clean = raw.trim();
+    if let Some(rest) = clean.strip_prefix("chrome-extension://") {
+        clean = rest;
+    } else if clean.len() >= 19 && clean[..19].eq_ignore_ascii_case("chrome-extension://") {
+        clean = &clean[19..];
+    }
+    let clean = clean.trim_end_matches('/').to_ascii_lowercase();
+    is_valid_chromium_extension_id(&clean).then_some(clean)
+}
+
+pub fn compute_chromium_unpacked_extension_id(ext_dir: &Path) -> Option<String> {
+    let full = std::fs::canonicalize(ext_dir).ok()?;
+    let mut s = mhs_win32::strip_verbatim_prefix(&full)
+        .to_string_lossy()
+        .replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    if let Some(first) = s.chars().next()
+        && first.is_ascii_alphabetic()
+        && s.as_bytes().get(1) == Some(&b':')
+    {
+        let mut chars = s.chars();
+        let drive = chars.next().unwrap().to_ascii_uppercase();
+        s = format!("{drive}{}", chars.as_str());
+    }
+    let mut utf16_le = Vec::with_capacity(s.len() * 2);
+    for unit in s.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let digest = Sha256::digest(&utf16_le);
+    let mut out = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        out.push((b'a' + (byte >> 4)) as char);
+        out.push((b'a' + (byte & 0x0F)) as char);
+    }
+    Some(out)
+}
+
+fn collect_existing_chromium_ids(manifest_path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(strip_utf8_bom(raw.as_bytes()))
+    else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("allowed_origins").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str()
+            && let Some(id) = normalize_chromium_extension_id(s)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+pub fn register_native_messaging_host_for_current_user(
+    exe_path: &Path,
+    extension_id: Option<&str>,
+    data_dir: &Path,
+) -> MhsResult<NativeHostRegistrationReport> {
+    if data_dir.as_os_str().is_empty() || has_reparse_point_in_path(data_dir) {
+        return Err(MhsError::PathUnsafe(format!(
+            "unsafe native host data directory: {}",
+            data_dir.display()
+        )));
+    }
+    std::fs::create_dir_all(data_dir)?;
+    if has_reparse_point_in_path(data_dir) {
+        return Err(MhsError::PathUnsafe(format!(
+            "unsafe NTFS reparse point in data directory: {}",
+            data_dir.display()
+        )));
+    }
+
+    let mut allowed_ids: Vec<String> = Vec::new();
+    if let Some(raw_id) = extension_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = normalize_chromium_extension_id(raw_id).ok_or_else(|| {
+            MhsError::Internal(
+                "Please enter a valid Chromium Extension ID (32 lowercase letters a-p)."
+                    .to_string(),
+            )
+        })?;
+        allowed_ids.push(clean);
+    }
+
+    if let Some(exe_dir) = exe_path.parent() {
+        let bundled_ext = exe_dir.join("extension");
+        if bundled_ext.is_dir()
+            && let Some(bundled_id) = compute_chromium_unpacked_extension_id(&bundled_ext)
+            && !allowed_ids.contains(&bundled_id)
+        {
+            allowed_ids.push(bundled_id);
+        }
+    }
+
+    let chromium_manifest_path = data_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+    for prev_id in collect_existing_chromium_ids(&chromium_manifest_path) {
+        if !allowed_ids.contains(&prev_id) {
+            allowed_ids.push(prev_id);
+        }
+    }
+
+    if allowed_ids.is_empty() {
+        return Err(MhsError::Internal(
+            "Please enter a valid Chromium Extension ID (32 lowercase letters a-p) or keep the bundled extension/ folder beside mdm.exe."
+                .to_string(),
+        ));
+    }
+
+    let exe_str = exe_path
+        .to_string_lossy()
+        .replace('"', "")
+        .replace('%', "%%");
+    let launcher_cmd_path = data_dir.join("shihab_native_host_launcher.cmd");
+    let launcher_content = format!("@echo off\r\n\"{exe_str}\" --shihab-native-messaging-host\r\n");
+    std::fs::write(&launcher_cmd_path, launcher_content.as_bytes())?;
+    let _ = apply_restricted_file_acl(&launcher_cmd_path);
+
+    let origins: Vec<String> = allowed_ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
+    let chromium_manifest = serde_json::to_string_pretty(&json!({
+        "name": NATIVE_MESSAGING_HOST_NAME,
+        "description": "MHS Download Manager Native Messaging Host (mdm.exe)",
+        "path": launcher_cmd_path.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": origins,
+    }))?;
+    std::fs::write(&chromium_manifest_path, chromium_manifest.as_bytes())?;
+    let _ = apply_restricted_file_acl(&chromium_manifest_path);
+
+    let firefox_manifest_path = data_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.firefox.json"));
+    let firefox_manifest = serde_json::to_string_pretty(&json!({
+        "name": NATIVE_MESSAGING_HOST_NAME,
+        "description": "MHS Download Manager Native Messaging Host (mdm.exe)",
+        "path": launcher_cmd_path.to_string_lossy(),
+        "type": "stdio",
+        "allowed_extensions": [FIREFOX_EXTENSION_ID],
+    }))?;
+    std::fs::write(&firefox_manifest_path, firefox_manifest.as_bytes())?;
+    let _ = apply_restricted_file_acl(&firefox_manifest_path);
+
+    write_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, &chromium_manifest_path, false)
+        .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
+    write_native_host_keys(&GECKO_NATIVE_HOST_KEYS, &firefox_manifest_path, false)
+        .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
+
+    let summary = format!(
+        "Native Messaging Host registered in HKCU for {} Chromium extension ID(s) + Firefox ({}).",
+        allowed_ids.len(),
+        chromium_manifest_path.display()
+    );
+    Ok(NativeHostRegistrationReport {
+        chromium_manifest_path,
+        firefox_manifest_path,
+        launcher_cmd_path,
+        allowed_extension_ids: allowed_ids,
+        summary,
+    })
+}
+
+pub fn ensure_current_user_native_messaging_host_registered_if_needed(
+    exe_path: &Path,
+    data_dir: &Path,
+) -> Option<NativeHostRegistrationReport> {
+    if data_dir.as_os_str().is_empty() || !exe_path.is_file() {
+        return None;
+    }
+    if let Some(exe_dir) = exe_path.parent() {
+        let hklm_manifest = exe_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+        if hklm_manifest.is_file() {
+            return None;
+        }
+    }
+    let existing_manifest = data_dir.join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+    let launcher_path = data_dir.join("shihab_native_host_launcher.cmd");
+    let exe_str = exe_path.to_string_lossy();
+    let needs_write = !existing_manifest.is_file()
+        || !launcher_path.is_file()
+        || std::fs::read_to_string(&launcher_path)
+            .map(|cmd| {
+                !cmd.to_ascii_lowercase()
+                    .contains(&exe_str.to_ascii_lowercase())
+            })
+            .unwrap_or(true);
+    if !needs_write {
+        return None;
+    }
+    register_native_messaging_host_for_current_user(exe_path, None, data_dir).ok()
 }
 
 #[cfg(test)]

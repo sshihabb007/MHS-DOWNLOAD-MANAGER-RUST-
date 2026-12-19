@@ -404,11 +404,15 @@ grid_alt = "#162A40"
     let base = ThemeRegistry::default().resolve("Obsidian Dark");
     assert_eq!(
         ThemePaletteRuntime::from_preset(base.clone(), 10).scale_percent(),
-        90
+        80
     );
     assert_eq!(
-        ThemePaletteRuntime::from_preset(base.clone(), 89).scale_percent(),
-        90
+        ThemePaletteRuntime::from_preset(base.clone(), 79).scale_percent(),
+        80
+    );
+    assert_eq!(
+        ThemePaletteRuntime::from_preset(base.clone(), 80).scale_percent(),
+        80
     );
     assert_eq!(
         ThemePaletteRuntime::from_preset(base.clone(), 90).scale_percent(),

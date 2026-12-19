@@ -117,6 +117,26 @@ pub(crate) fn global_limiter_from_config(cfg: &AppConfig) -> Arc<GcraLimiter> {
     Arc::new(GcraLimiter::new(initial_bps, GLOBAL_LIMITER_MIN_FLOOR_BPS))
 }
 
+pub fn create_shared_global_limiter(cfg: &AppConfig) -> Arc<GcraLimiter> {
+    global_limiter_from_config(cfg)
+}
+
+pub(crate) fn resolve_staging_dir(cfg: &AppConfig, save_dir: &Path) -> PathBuf {
+    let raw = cfg.temporary_directory.trim();
+    if raw.is_empty() || raw.starts_with(r"\\") || raw.contains('\0') {
+        return save_dir.to_path_buf();
+    }
+    let cand = PathBuf::from(raw);
+    if !cand.is_absolute() || has_reparse_point_in_path(&cand) {
+        return save_dir.to_path_buf();
+    }
+    if std::fs::create_dir_all(&cand).is_ok() && !has_reparse_point_in_path(&cand) {
+        cand
+    } else {
+        save_dir.to_path_buf()
+    }
+}
+
 pub(crate) fn sync_global_limiter_from_config(limiter: &GcraLimiter, cfg: &AppConfig) {
     let bps = if cfg.global_speed_limiter_enabled && cfg.global_speed_limit_kb > 0 {
         (cfg.global_speed_limit_kb as u64).saturating_mul(1024)

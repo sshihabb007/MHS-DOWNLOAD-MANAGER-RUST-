@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use mhs_app::UiSnapshot;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::format_speed;
@@ -18,6 +20,19 @@ use crate::font_cache::to_wide_null;
 use crate::widgets::SpeedUnit;
 
 use super::WM_APP_TRAY;
+
+/// Win32 Shell notification `lParam` value fired when the user clicks a tray balloon toast.
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+/// Semantic action associated with the most recently shown tray balloon notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayBalloonAction {
+    RestoreMainWindow,
+    OpenUpdater,
+    OpenCrashRecovery,
+    OpenQueueCountdown,
+    OpenDownloadFolder(PathBuf),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -56,12 +71,15 @@ pub struct TrayIconState {
     pub main_window_visible: bool,
     pub drop_target_visible: bool,
     pub speed_limit_enabled: bool,
+    pub speed_limit_kbps: i32,
     pub active_count: usize,
+    pub active_socket_count: usize,
     pub global_speed_bps: f64,
     pub tooltip: String,
     pub notification_count: u64,
     pub last_balloon_title: String,
     pub last_balloon_body: String,
+    pub last_balloon_action: Option<TrayBalloonAction>,
 }
 
 impl TrayIconState {
@@ -71,26 +89,54 @@ impl TrayIconState {
             main_window_visible,
             drop_target_visible: false,
             speed_limit_enabled: false,
+            speed_limit_kbps: 0,
             active_count: 0,
+            active_socket_count: 0,
             global_speed_bps: 0.0,
             tooltip: "MHS Download Manager".to_string(),
             notification_count: 0,
             last_balloon_title: String::new(),
             last_balloon_body: String::new(),
+            last_balloon_action: None,
         }
+    }
+
+    pub fn set_drop_target_visible(&mut self, visible: bool) {
+        self.drop_target_visible = visible;
     }
 
     pub fn update_from_snapshot(&mut self, snapshot: &UiSnapshot, unit: SpeedUnit) -> bool {
         self.active_count = snapshot.active_count;
+        self.active_socket_count = snapshot.active_socket_count;
         self.global_speed_bps = snapshot.global_speed_bps;
         self.speed_limit_enabled = snapshot.speed_limit_enabled;
+        self.speed_limit_kbps = snapshot.speed_limit_kbps;
+
+        let lim_suffix = if snapshot.speed_limit_enabled && snapshot.speed_limit_kbps > 0 {
+            let cap = if unit == SpeedUnit::MegaBitsPerSec {
+                let kbps_bits = f64::from(snapshot.speed_limit_kbps) * 8.0;
+                if kbps_bits >= 1000.0 {
+                    format!("{:.1} Mbps", kbps_bits / 1000.0)
+                } else {
+                    format!("{:.0} Kbps", kbps_bits)
+                }
+            } else {
+                format!("{} KB/s", snapshot.speed_limit_kbps)
+            };
+            format!(" (Lim: {cap})")
+        } else {
+            String::new()
+        };
 
         let next_tip = if snapshot.active_count > 0 {
             let spd = format_speed(snapshot.global_speed_bps, unit.as_mhs_unit_str());
             let spd_str = if spd.is_empty() { "0 B/s" } else { &spd };
-            format!("MHS DM — {} active ({})", snapshot.active_count, spd_str)
+            format!(
+                "MHS DM — {} active ({}, {} sock){}",
+                snapshot.active_count, spd_str, snapshot.active_socket_count, lim_suffix
+            )
         } else {
-            "MHS Download Manager — Idle".to_string()
+            format!("MHS Download Manager — Idle{lim_suffix}")
         };
 
         let clamped: String = next_tip.chars().take(120).collect();
@@ -103,9 +149,23 @@ impl TrayIconState {
     }
 
     pub fn record_balloon(&mut self, title: &str, body: &str) {
+        self.record_balloon_with_action(title, body, Some(TrayBalloonAction::RestoreMainWindow));
+    }
+
+    pub fn record_balloon_with_action(
+        &mut self,
+        title: &str,
+        body: &str,
+        action: Option<TrayBalloonAction>,
+    ) {
         self.notification_count = self.notification_count.saturating_add(1);
         self.last_balloon_title = title.to_string();
         self.last_balloon_body = body.to_string();
+        self.last_balloon_action = action;
+    }
+
+    pub fn take_last_balloon_action(&mut self) -> Option<TrayBalloonAction> {
+        self.last_balloon_action.take()
     }
 
     pub fn menu_entries(&self) -> Vec<(TrayMenuCommand, String, bool)> {
@@ -266,14 +326,91 @@ impl TrayIconController {
     }
 
     pub fn prepare_balloon(&mut self, title: &str, body: &str) -> Option<TrayIconSnapshot> {
-        self.state.record_balloon(title, body);
+        self.prepare_balloon_with_action(title, body, Some(TrayBalloonAction::RestoreMainWindow))
+    }
+
+    pub fn prepare_balloon_with_action(
+        &mut self,
+        title: &str,
+        body: &str,
+        action: Option<TrayBalloonAction>,
+    ) -> Option<TrayIconSnapshot> {
+        self.state.record_balloon_with_action(title, body, action);
         self.added.then(|| self.snapshot())
     }
 
     pub fn show_balloon(&mut self, title: &str, body: &str, is_error: bool) {
-        if let Some(snap) = self.prepare_balloon(title, body) {
+        self.show_balloon_with_action(
+            title,
+            body,
+            is_error,
+            Some(TrayBalloonAction::RestoreMainWindow),
+        );
+    }
+
+    pub fn show_balloon_with_action(
+        &mut self,
+        title: &str,
+        body: &str,
+        is_error: bool,
+        action: Option<TrayBalloonAction>,
+    ) {
+        if let Some(snap) = self.prepare_balloon_with_action(title, body, action) {
             show_tray_balloon_unlocked(&snap, title, body, is_error);
         }
+    }
+
+    pub fn show_update_available_balloon(&mut self, latest_version: &str) {
+        let title = "MHS Download Manager Update Available";
+        let body = format!(
+            "Version v{latest_version} is ready to install. Click here to view release notes and update."
+        );
+        self.show_balloon_with_action(title, &body, false, Some(TrayBalloonAction::OpenUpdater));
+    }
+
+    pub fn show_post_update_welcome_balloon(&mut self, from_version: &str, to_version: &str) {
+        let title = "MHS Download Manager Updated";
+        let body = if from_version.trim().is_empty() {
+            format!("Successfully updated to v{to_version}.")
+        } else {
+            format!("Updated from v{from_version} to v{to_version}.")
+        };
+        self.show_balloon_with_action(
+            title,
+            &body,
+            false,
+            Some(TrayBalloonAction::RestoreMainWindow),
+        );
+    }
+
+    pub fn show_prior_crash_balloon(&mut self, summary: &str) {
+        let title = "Previous Session Interrupted";
+        let body = if summary.trim().is_empty() {
+            "Click here to review and resume unfinished downloads."
+        } else {
+            summary
+        };
+        self.show_balloon_with_action(
+            title,
+            body,
+            false,
+            Some(TrayBalloonAction::OpenCrashRecovery),
+        );
+    }
+
+    pub fn show_queue_countdown_balloon(&mut self, action_label: &str, secs: u32) {
+        let title = "Queue Completed — Scheduled Power Action";
+        let body = format!("{action_label} in {secs}s. Click here to review or cancel.");
+        self.show_balloon_with_action(
+            title,
+            &body,
+            false,
+            Some(TrayBalloonAction::OpenQueueCountdown),
+        );
+    }
+
+    pub fn take_last_balloon_action(&mut self) -> Option<TrayBalloonAction> {
+        self.state.take_last_balloon_action()
     }
 
     pub fn show_context_menu(&self, pt: Option<POINT>) -> Option<TrayMenuCommand> {
@@ -391,5 +528,46 @@ fn write_wide_buf(text: &str, buf: &mut [u16]) {
     let max_chars = buf.len() - 1;
     for (dst, ch) in buf.iter_mut().take(max_chars).zip(text.encode_utf16()) {
         *dst = ch;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_shows_sockets_and_speed_cap_and_tracks_balloon_actions() {
+        let mut st = TrayIconState::new(true);
+        let snap = UiSnapshot {
+            active_count: 2,
+            active_socket_count: 8,
+            global_speed_bps: 1_048_576.0,
+            speed_limit_enabled: true,
+            speed_limit_kbps: 512,
+            ..Default::default()
+        };
+        st.update_from_snapshot(&snap, SpeedUnit::MegaBytesPerSec);
+        assert!(st.tooltip.contains("2 active"), "tooltip={}", st.tooltip);
+        assert!(st.tooltip.contains("8 sock"), "tooltip={}", st.tooltip);
+        assert!(
+            st.tooltip.contains("Lim: 512 KB/s"),
+            "tooltip={}",
+            st.tooltip
+        );
+
+        st.set_drop_target_visible(true);
+        assert!(st.drop_target_visible);
+
+        st.record_balloon_with_action(
+            "Update Ready",
+            "v2.1.0",
+            Some(TrayBalloonAction::OpenUpdater),
+        );
+        assert_eq!(
+            st.take_last_balloon_action(),
+            Some(TrayBalloonAction::OpenUpdater)
+        );
+        assert_eq!(st.take_last_balloon_action(), None);
+        assert_eq!(NIN_BALLOONUSERCLICK, 0x0405);
     }
 }

@@ -474,6 +474,7 @@ async fn kernel_command_dispatch_prefix_matching_delete_all_guard_and_filtering(
             ],
             start_immediately: false,
             incognito: false,
+            save_directory: None,
         })
         .expect("add_batch");
     assert_eq!(batch.len(), 1);
@@ -1704,6 +1705,7 @@ async fn kernel_browser_capture_flow_dedup_progress_popup_and_url_probe() {
         }],
         start_immediately: false,
         incognito: false,
+        save_directory: None,
     });
     let mut saw_manual_prog = false;
     let mut saw_batch_req = false;
@@ -2024,6 +2026,7 @@ async fn batch_cookie_scoping_incognito_and_audio_url_validation() {
             ],
             start_immediately: false,
             incognito: true,
+            save_directory: None,
         })
         .expect("add_batch");
     assert_eq!(added.len(), 4);
@@ -2072,6 +2075,7 @@ async fn batch_cookie_scoping_incognito_and_audio_url_validation() {
             }],
             start_immediately: false,
             incognito: false,
+            save_directory: None,
         })
         .expect("tenant batch");
     assert_eq!(tenant_added.len(), 1);
@@ -2364,6 +2368,155 @@ async fn two_tier_network_policy_allows_routable_lan_for_downloads_only_and_trac
             .resolver()
             .validate_target_host("172.16.172.166")
             .is_ok()
+    );
+
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn wave1_backend_parity_commands_and_fail_closed_debrid_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(StateStore::new(Some(dir.path())).expect("store"));
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::Deny).expect("kernel");
+
+    assert!(mhs_core::models::DEFAULT_BROWSERS_CSV.contains("Helium Browser"));
+    assert!(mhs_core::models::DEFAULT_BROWSERS_CSV.contains("Thorium Browser"));
+    assert!(mhs_core::models::DEFAULT_BROWSERS_CSV.contains("Arc Browser"));
+
+    let save_tmp = tempfile::tempdir().expect("save tempdir");
+    let save_dir = save_tmp.path().join("dl");
+    std::fs::create_dir_all(&save_dir).expect("mkdir");
+    let existing = save_dir.join("dup.bin");
+    std::fs::write(&existing, b"hello").expect("write existing");
+
+    let r1 = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/dup.bin".into(),
+            file_name: Some("dup.bin".into()),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            description: Some("Initial desc".into()),
+            bypass_debrid: true,
+            subtitle_languages: Some("en,bn".into()),
+            embed_subtitles: true,
+            embed_chapters: true,
+            audio_extract_format: Some("mp3".into()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add r1");
+    assert_ne!(r1.file_name, "dup.bin", "mode 0 should auto-rename");
+    assert_eq!(r1.description, "Initial desc");
+    assert!(r1.bypass_debrid);
+
+    kernel
+        .modify_config(|c| c.duplicate_file_mode = 1)
+        .expect("set dup mode 1");
+    let r2 = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/dup.bin".into(),
+            file_name: Some("dup.bin".into()),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add r2");
+    assert_eq!(
+        r2.file_name, "dup.bin",
+        "mode 1 should preserve filename for overwrite"
+    );
+
+    kernel
+        .dispatch(EngineCommand::UpdateDownloadProperties {
+            id: r1.id.clone(),
+            url: None,
+            file_name: None,
+            save_directory: None,
+            category_name: Some("Programs".into()),
+            queue_name: Some("Main Download Queue".into()),
+            referer: Some("https://ref.example.com".into()),
+            description: Some("Updated desc".into()),
+            auth_user: Some("alice".into()),
+            auth_password: Some("s3cr3t".into()),
+            archive_password: None,
+            expected_checksum: None,
+            deferred_rename_target: Some("renamed.bin".into()),
+            max_connections: Some(16),
+            auto_extract: Some(true),
+            bypass_debrid: Some(false),
+            open_when_complete: Some(true),
+            exit_app_on_complete: Some(false),
+        })
+        .expect("UpdateDownloadProperties");
+    kernel
+        .dispatch(EngineCommand::SetItemSpeedLimit {
+            id: r1.id.clone(),
+            enabled: true,
+            limit_kbps: 256,
+        })
+        .expect("SetItemSpeedLimit");
+    kernel
+        .dispatch(EngineCommand::AssignQueue {
+            id: r2.id.clone(),
+            queue_name: "Main Download Queue".into(),
+        })
+        .expect("AssignQueue");
+    kernel
+        .dispatch(EngineCommand::MoveQueueItemOrder {
+            id: r1.id.clone(),
+            delta: -1,
+        })
+        .expect("MoveQueueItemOrder");
+
+    let snap = kernel.snapshot();
+    let updated_r1 = snap
+        .items
+        .iter()
+        .find(|it| it.id == r1.id)
+        .expect("r1 in snap");
+    assert_eq!(updated_r1.description, "Updated desc");
+    assert_eq!(updated_r1.referer, "https://ref.example.com");
+    assert_eq!(updated_r1.auth_user, "alice");
+    assert_eq!(updated_r1.deferred_rename_target, "renamed.bin");
+    assert_eq!(updated_r1.speed_limit_kbps, 256);
+    assert!(updated_r1.open_when_complete);
+
+    kernel
+        .modify_config(|c| c.skipped_update_version = "9.9.9".into())
+        .expect("set skipped");
+    kernel
+        .dispatch(EngineCommand::ResetSkippedVersion)
+        .expect("ResetSkippedVersion");
+    assert!(kernel.config_snapshot().skipped_update_version.is_empty());
+
+    let mut ev_rx = kernel.subscribe_events();
+    let tor_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test".into(),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            use_debrid_for_torrent: true,
+            bypass_debrid: false,
+            start_immediately: true,
+            ..Default::default()
+        })
+        .expect("add debrid torrent");
+    let mut saw_privacy_fail = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::DownloadFailed { id, error, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            && id == tor_row.id
+        {
+            assert!(
+                error.contains("refusing silent fallback to direct P2P"),
+                "expected fail-closed privacy error, got: {error}"
+            );
+            saw_privacy_fail = true;
+            break;
+        }
+    }
+    assert!(
+        saw_privacy_fail,
+        "Debrid torrent unlock failure must fail closed"
     );
 
     kernel.shutdown_cleanly_async().await.expect("shutdown");

@@ -84,6 +84,134 @@ pub(crate) fn to_d2d_vec2<V: Copy>(x: f32, y: f32) -> V {
     unsafe { std::mem::transmute_copy(&raw) }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RawMatrix3x2 {
+    pub(crate) m11: f32,
+    pub(crate) m12: f32,
+    pub(crate) m21: f32,
+    pub(crate) m22: f32,
+    pub(crate) m31: f32,
+    pub(crate) m32: f32,
+}
+
+impl RawMatrix3x2 {
+    pub(crate) const IDENTITY: Self = Self {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        m31: 0.0,
+        m32: 0.0,
+    };
+
+    #[inline]
+    pub(crate) const fn scale(s: f32) -> Self {
+        Self {
+            m11: s,
+            m12: 0.0,
+            m21: 0.0,
+            m22: s,
+            m31: 0.0,
+            m32: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_identity(self) -> bool {
+        (self.m11 - 1.0).abs() < 1e-4
+            && self.m12.abs() < 1e-4
+            && self.m21.abs() < 1e-4
+            && (self.m22 - 1.0).abs() < 1e-4
+            && self.m31.abs() < 1e-4
+            && self.m32.abs() < 1e-4
+    }
+}
+
+#[inline]
+pub(crate) fn sanitize_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.80, 2.00)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn call_set_transform<M: Copy>(set_fn: impl FnOnce(*const M), raw: RawMatrix3x2) {
+    assert_eq!(
+        std::mem::size_of::<RawMatrix3x2>(),
+        std::mem::size_of::<M>()
+    );
+    assert_eq!(
+        std::mem::align_of::<RawMatrix3x2>(),
+        std::mem::align_of::<M>()
+    );
+    // SAFETY: `D2D_MATRIX_3X2_F` / `windows_numerics::Matrix3x2` is `#[repr(C)]` 6 `f32`s.
+    let typed: M = unsafe { std::mem::transmute_copy(&raw) };
+    set_fn(&raw const typed);
+}
+
+#[inline]
+fn call_get_transform<M: Copy>(get_fn: impl FnOnce(*mut M)) -> RawMatrix3x2 {
+    assert_eq!(
+        std::mem::size_of::<RawMatrix3x2>(),
+        std::mem::size_of::<M>()
+    );
+    assert_eq!(
+        std::mem::align_of::<RawMatrix3x2>(),
+        std::mem::align_of::<M>()
+    );
+    let mut typed = std::mem::MaybeUninit::<M>::zeroed();
+    get_fn(typed.as_mut_ptr());
+    // SAFETY: `GetTransform` initializes all 6 `f32` fields of the matrix.
+    unsafe { std::mem::transmute_copy(&typed.assume_init()) }
+}
+
+#[inline]
+pub(crate) fn set_dc_transform(dc: &ID2D1DeviceContext, m: RawMatrix3x2) {
+    call_set_transform(|ptr| unsafe { dc.SetTransform(ptr) }, m);
+}
+
+#[inline]
+pub(crate) fn get_dc_transform(dc: &ID2D1DeviceContext) -> RawMatrix3x2 {
+    call_get_transform(|ptr| unsafe { dc.GetTransform(ptr) })
+}
+
+/// RAII guard applying a uniform UI scale transform only when the device context currently holds
+/// the identity matrix (avoiding double-scaling when `HwndRenderTarget::set_ui_scale` already set it).
+pub(crate) struct UiScaleTransformGuard<'a> {
+    dc: &'a ID2D1DeviceContext,
+    prev: Option<RawMatrix3x2>,
+}
+
+impl<'a> UiScaleTransformGuard<'a> {
+    pub(crate) fn push_if_identity(dc: &'a ID2D1DeviceContext, ui_scale: f32) -> Self {
+        let safe = sanitize_ui_scale(ui_scale);
+        if (safe - 1.0).abs() < 1e-4 {
+            return Self { dc, prev: None };
+        }
+        let prev = get_dc_transform(dc);
+        if prev.is_identity() {
+            set_dc_transform(dc, RawMatrix3x2::scale(safe));
+            Self {
+                dc,
+                prev: Some(prev),
+            }
+        } else {
+            Self { dc, prev: None }
+        }
+    }
+}
+
+impl Drop for UiScaleTransformGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev {
+            set_dc_transform(self.dc, prev);
+        }
+    }
+}
+
 /// Converts a `D2D1_COLOR_F` into a packed `0xRRGGBBAA` key for [`BrushCache`].
 #[inline]
 pub fn color_to_rgba_u32(color: D2D1_COLOR_F) -> u32 {
@@ -1257,6 +1385,7 @@ pub struct HwndRenderTarget {
     width: u32,
     height: u32,
     dpi: f32,
+    ui_scale: f32,
     device_epoch: u64,
 }
 
@@ -1276,6 +1405,17 @@ impl HwndRenderTarget {
         self.dpi
     }
 
+    /// Returns the active user UI scale multiplier (`0.80..=2.00`).
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    /// Sets the user UI scale multiplier (`0.80..=2.00`) applied via Direct2D `SetTransform` inside
+    /// [`HwndRenderTarget::begin_draw`].
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = sanitize_ui_scale(scale);
+    }
+
     /// Returns the [`D2dDeviceManager::device_epoch`] this target was created on.
     pub fn device_epoch(&self) -> u64 {
         self.device_epoch
@@ -1286,7 +1426,8 @@ impl HwndRenderTarget {
         self.device_epoch == manager.device_epoch()
     }
 
-    /// Binds this target bitmap to the `ID2D1DeviceContext` and begins a Direct2D draw pass.
+    /// Binds this target bitmap to the `ID2D1DeviceContext`, applies monitor DPI and `ui_scale`
+    /// transform, and begins a Direct2D draw pass.
     pub fn begin_draw(&self) {
         unsafe {
             if let Some(ref bmp) = self.target_bitmap {
@@ -1297,6 +1438,7 @@ impl HwndRenderTarget {
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             self.device_context.BeginDraw();
         }
+        set_dc_transform(&self.device_context, RawMatrix3x2::scale(self.ui_scale));
     }
 
     /// Clears the target with `color` inside an active `begin_draw` / `end_draw_and_present` pair.
@@ -1564,6 +1706,7 @@ impl D2dDeviceManager {
             width: clamped_w,
             height: clamped_h,
             dpi: safe_dpi,
+            ui_scale: 1.0,
             device_epoch: self.device_epoch,
         })
     }
@@ -1680,11 +1823,43 @@ impl D2dDeviceManager {
         }
     }
 
+    /// Applies a uniform UI scale matrix (`0.80..=2.00`) to `device_context`.
+    pub fn set_ui_scale(&self, scale: f32) {
+        set_dc_transform(
+            &self.device_context,
+            RawMatrix3x2::scale(sanitize_ui_scale(scale)),
+        );
+    }
+
+    /// Resets `device_context` transform back to identity.
+    pub fn reset_transform(&self) {
+        set_dc_transform(&self.device_context, RawMatrix3x2::IDENTITY);
+    }
+
+    /// Returns the current horizontal scale factor (`M11`) configured on `device_context`.
+    pub fn current_ui_scale(&self) -> f32 {
+        get_dc_transform(&self.device_context).m11
+    }
+
     /// Fills a rounded rectangle in DIP coordinates.
     pub fn fill_rounded_rect(&self, rect: D2D1_ROUNDED_RECT, brush: &ID2D1SolidColorBrush) {
         let base_brush: &ID2D1Brush = brush.into();
         unsafe {
             self.device_context.FillRoundedRectangle(&rect, base_brush);
+        }
+    }
+
+    /// Strokes a rounded rectangle in DIP coordinates.
+    pub fn draw_rounded_rect(
+        &self,
+        rect: D2D1_ROUNDED_RECT,
+        brush: &ID2D1SolidColorBrush,
+        stroke_width: f32,
+    ) {
+        let base_brush: &ID2D1Brush = brush.into();
+        unsafe {
+            self.device_context
+                .DrawRoundedRectangle(&rect, base_brush, stroke_width, None);
         }
     }
 

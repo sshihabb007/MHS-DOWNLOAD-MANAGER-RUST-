@@ -13,7 +13,8 @@ use mhs_win32::Win32Error;
 pub use archive::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, ExtractRequest, ExtractResult, MAX_COMPRESSION_RATIO,
     MAX_DIRECTORY_DEPTH, MAX_EXTRACTED_ENTRIES, RATIO_GRACE_BYTES, SafeArchiveExtractor,
-    SubfolderMode, extract_archive, is_incomplete_split_volume,
+    SubfolderMode, extract_archive, find_hatchzip_executable, find_seven_zip_executable,
+    is_incomplete_split_volume,
 };
 pub use detect::{ContainerKind, MediaInspection, inspect_media_file};
 pub use ebml::{

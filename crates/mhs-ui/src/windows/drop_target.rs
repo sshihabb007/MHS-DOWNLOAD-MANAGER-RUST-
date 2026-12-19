@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,31 +8,91 @@ use mhs_app::UiSnapshot;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::format_speed;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, IDC_ARROW, LWA_ALPHA, LoadCursorW, RegisterClassExW, SW_HIDE,
-    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IDC_ARROW,
+    LWA_ALPHA, LoadCursorW, MF_STRING, PostMessageW, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::chrome_window::RectPx;
 use crate::d2d_device::{BrushCache, D2dDeviceManager, DEFAULT_DPI, HwndRenderTarget};
-use crate::font_cache::{FontCache, TextAlignment};
+use crate::font_cache::{FontCache, TextAlignment, to_wide_null};
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{
-    DrawList, DroppedTarget, GridDropTarget, PointF, RectF, SpeedUnit, TextDrawStyle, ThemeColor,
-    render_draw_list,
+    DrawList, DroppedTarget, GridDropTarget, RectF, SpeedUnit, TextDrawStyle, render_draw_list,
 };
 
 pub const DROP_TARGET_SIZE_DIP: f32 = 88.0;
 const DROP_CLASS_NAME: PCWSTR = w!("MhsFloatingDropTargetClass");
+const DROP_MENU_HIDE: usize = 1;
+const DROP_MENU_RESTORE: usize = 2;
+
+/// Queries the real primary monitor work area via `SPI_GETWORKAREA` (falling back to 1920x1040).
+pub fn primary_work_area() -> RectPx {
+    let mut rc = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut rc).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if ok && rc.right > rc.left && rc.bottom > rc.top {
+        RectPx::from(rc)
+    } else {
+        RectPx::new(0, 0, 1920, 1040)
+    }
+}
+
+fn work_area_for_hwnd(hwnd: HWND) -> RectPx {
+    if !hwnd.is_invalid() {
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !mon.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(mon, &mut info).as_bool() } {
+                let r = RectPx::from(info.rcWork);
+                if r.width() > 0 && r.height() > 0 {
+                    return r;
+                }
+            }
+        }
+    }
+    primary_work_area()
+}
+
+fn wake_owner_hwnd(owner_hwnd: &Arc<Mutex<usize>>) {
+    if let Ok(guard) = owner_hwnd.lock()
+        && *guard != 0
+    {
+        let hwnd = HWND(*guard as *mut c_void);
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), super::WM_APP_SNAPSHOT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DropTargetState {
@@ -116,23 +177,11 @@ impl DropTargetState {
         );
 
         let cx = bounds.width * 0.5;
-        let arrow_col = ThemeColor::solid(ColorToken::AccentCyan);
-        draw_list.draw_line(PointF::new(cx, 18.0), PointF::new(cx, 36.0), 2.2, arrow_col);
-        draw_list.draw_line(
-            PointF::new(cx - 7.0, 29.0),
-            PointF::new(cx, 36.5),
-            2.2,
-            arrow_col,
-        );
-        draw_list.draw_line(
-            PointF::new(cx + 7.0, 29.0),
-            PointF::new(cx, 36.5),
-            2.2,
-            arrow_col,
-        );
+        let logo_sz = 28.0;
+        draw_list.draw_app_logo(RectF::new(cx - logo_sz * 0.5, 10.0, logo_sz, logo_sz));
 
         draw_list.draw_text(
-            RectF::new(6.0, 44.0, bounds.width - 12.0, 16.0),
+            RectF::new(6.0, 42.0, bounds.width - 12.0, 16.0),
             "MHS DM",
             TextDrawStyle::default()
                 .with_size(11.0)
@@ -141,7 +190,7 @@ impl DropTargetState {
             ColorToken::AccentPrimary,
         );
         draw_list.draw_text(
-            RectF::new(4.0, 62.0, bounds.width - 8.0, 18.0),
+            RectF::new(4.0, 60.0, bounds.width - 8.0, 18.0),
             &self.speed_label,
             TextDrawStyle::default()
                 .with_size(10.5)
@@ -158,11 +207,18 @@ struct DropWndInner {
     destroyed: bool,
     attached: AtomicBool,
     drop_registered: bool,
+    tracking_leave: bool,
+    needs_paint: bool,
+    position_dirty: bool,
+    hide_requested: bool,
+    restore_requested: bool,
+    owner_hwnd: Arc<Mutex<usize>>,
 }
 
 pub struct FloatingDropTarget {
     inner: Rc<RefCell<DropWndInner>>,
     pending_drops: Arc<Mutex<Vec<DroppedTarget>>>,
+    owner_hwnd: Arc<Mutex<usize>>,
     draw_list: RefCell<DrawList>,
     brushes: RefCell<BrushCache>,
     fonts: RefCell<FontCache>,
@@ -210,14 +266,21 @@ impl FloatingDropTarget {
         let hinstance = HINSTANCE::from(hmod);
         register_drop_window_class(hinstance)?;
 
-        let work_area = RectPx::new(0, 0, 1920, 1040);
+        let work_area = primary_work_area();
         let state = DropTargetState::new(initial_x, initial_y, work_area);
+        let owner_hwnd = Arc::new(Mutex::new(0usize));
         let inner = Rc::new(RefCell::new(DropWndInner {
             hwnd: HWND::default(),
             state: state.clone(),
             destroyed: false,
             attached: AtomicBool::new(false),
             drop_registered: false,
+            tracking_leave: false,
+            needs_paint: false,
+            position_dirty: false,
+            hide_requested: false,
+            restore_requested: false,
+            owner_hwnd: Arc::clone(&owner_hwnd),
         }));
 
         let raw_param = Rc::into_raw(Rc::clone(&inner));
@@ -260,11 +323,13 @@ impl FloatingDropTarget {
 
         let pending_drops = Arc::new(Mutex::new(Vec::new()));
         let queue_ref = Arc::clone(&pending_drops);
+        let owner_ref = Arc::clone(&owner_hwnd);
         let drop_target: IDropTarget = GridDropTarget::new(Arc::new(move |targets| {
             queue_ref
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(targets);
+            wake_owner_hwnd(&owner_ref);
         }))
         .into();
         if unsafe { RegisterDragDrop(hwnd, &drop_target) }.is_ok() {
@@ -280,6 +345,7 @@ impl FloatingDropTarget {
         let me = Self {
             inner,
             pending_drops,
+            owner_hwnd,
             draw_list: RefCell::new(DrawList::new()),
             brushes: RefCell::new(BrushCache::new()),
             fonts: RefCell::new(fonts),
@@ -289,6 +355,51 @@ impl FloatingDropTarget {
         };
         let _ = me.render_frame(&palette);
         Ok(me)
+    }
+
+    /// Registers the owner `MainWindow` HWND so OLE drops, position drags, paint requests, and
+    /// right-click menu actions immediately wake the main event loop (even when hidden in tray).
+    pub fn set_owner_hwnd(&self, hwnd: HWND) {
+        if let Ok(mut guard) = self.owner_hwnd.lock() {
+            *guard = hwnd.0 as usize;
+        }
+    }
+
+    pub fn take_position_changed(&self) -> Option<(i32, i32)> {
+        let mut st = self.inner.borrow_mut();
+        if st.position_dirty {
+            st.position_dirty = false;
+            Some((st.state.x, st.state.y))
+        } else {
+            None
+        }
+    }
+
+    pub fn take_hide_requested(&self) -> bool {
+        let mut st = self.inner.borrow_mut();
+        let req = st.hide_requested;
+        st.hide_requested = false;
+        req
+    }
+
+    pub fn take_restore_requested(&self) -> bool {
+        let mut st = self.inner.borrow_mut();
+        let req = st.restore_requested;
+        st.restore_requested = false;
+        req
+    }
+
+    pub fn render_if_needed(&self, palette: &ThemePaletteRuntime) -> MhsResult<()> {
+        let needed = {
+            let mut st = self.inner.borrow_mut();
+            let n = st.needs_paint;
+            st.needs_paint = false;
+            n
+        };
+        if needed {
+            self.render_frame(palette)?;
+        }
+        Ok(())
     }
 
     pub fn is_ole_drop_registered(&self) -> bool {
@@ -474,6 +585,12 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 let _ = BeginPaint(hwnd, &mut ps);
                 let _ = EndPaint(hwnd, &ps);
             }
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.needs_paint = true;
+                let owner = Arc::clone(&st.owner_hwnd);
+                drop(st);
+                wake_owner_hwnd(&owner);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -490,7 +607,20 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let move_pos = inner.try_borrow().ok().and_then(|st| {
+            let mut need_track = false;
+            let mut hover_changed = false;
+            let mut owner_to_wake: Option<Arc<Mutex<usize>>> = None;
+            let move_pos = inner.try_borrow_mut().ok().and_then(|mut st| {
+                if !st.state.hovering_drop {
+                    st.state.hovering_drop = true;
+                    st.needs_paint = true;
+                    hover_changed = true;
+                    owner_to_wake = Some(Arc::clone(&st.owner_hwnd));
+                }
+                if !st.tracking_leave {
+                    st.tracking_leave = true;
+                    need_track = true;
+                }
                 if st.state.dragging {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
@@ -504,6 +634,23 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     None
                 }
             });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+            }
+            if hover_changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if let Some(ref owner) = owner_to_wake {
+                    wake_owner_hwnd(owner);
+                }
+            }
             if let Some((nx, ny)) = move_pos {
                 if let Ok(mut st) = inner.try_borrow_mut() {
                     st.state.x = nx;
@@ -525,17 +672,130 @@ unsafe fn drop_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             let _ = unsafe { ScreenToClient(hwnd, &mut cpt) };
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let was_dragging = inner.try_borrow_mut().ok().is_some_and(|mut st| {
-                let d = st.state.dragging;
-                st.state.dragging = false;
-                d
+        WM_MOUSELEAVE => {
+            let mut owner_to_wake: Option<Arc<Mutex<usize>>> = None;
+            let changed = inner.try_borrow_mut().ok().is_some_and(|mut st| {
+                st.tracking_leave = false;
+                if st.state.hovering_drop {
+                    st.state.hovering_drop = false;
+                    st.needs_paint = true;
+                    owner_to_wake = Some(Arc::clone(&st.owner_hwnd));
+                    true
+                } else {
+                    false
+                }
             });
-            if was_dragging {
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if let Some(ref owner) = owner_to_wake {
+                    wake_owner_hwnd(owner);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut owner_to_wake: Option<Arc<Mutex<usize>>> = None;
+            let clamped = inner.try_borrow_mut().ok().and_then(|mut st| {
+                let was_dragging = st.state.dragging;
+                st.state.dragging = false;
+                if was_dragging {
+                    let wa = work_area_for_hwnd(hwnd);
+                    let (cx, cy) = DropTargetState::clamp_position(st.state.x, st.state.y, wa);
+                    st.state.x = cx;
+                    st.state.y = cy;
+                    st.position_dirty = true;
+                    owner_to_wake = Some(Arc::clone(&st.owner_hwnd));
+                    Some((cx, cy))
+                } else {
+                    None
+                }
+            });
+            if let Some((cx, cy)) = clamped {
                 let _ = unsafe { ReleaseCapture() };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        cx,
+                        cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if let Some(ref owner) = owner_to_wake {
+                    wake_owner_hwnd(owner);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            if let Ok(hmenu) = unsafe { CreatePopupMenu() } {
+                let hide_w = to_wide_null("Hide Drop Target");
+                let restore_w = to_wide_null("Restore MHS Download Manager");
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_STRING, DROP_MENU_HIDE, PCWSTR(hide_w.as_ptr()));
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING,
+                        DROP_MENU_RESTORE,
+                        PCWSTR(restore_w.as_ptr()),
+                    );
+                }
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let cmd = unsafe {
+                    TrackPopupMenuEx(
+                        hmenu,
+                        (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
+                        pt.x,
+                        pt.y,
+                        hwnd,
+                        None,
+                    )
+                };
+                let _ = unsafe { DestroyMenu(hmenu) };
+                if cmd.0 as usize == DROP_MENU_HIDE {
+                    show_drop_target_unlocked(hwnd, false);
+                    if let Ok(mut st) = inner.try_borrow_mut() {
+                        st.state.visible = false;
+                        st.hide_requested = true;
+                        let owner = Arc::clone(&st.owner_hwnd);
+                        drop(st);
+                        wake_owner_hwnd(&owner);
+                    }
+                } else if cmd.0 as usize == DROP_MENU_RESTORE
+                    && let Ok(mut st) = inner.try_borrow_mut()
+                {
+                    st.restore_requested = true;
+                    let owner = Arc::clone(&st.owner_hwnd);
+                    drop(st);
+                    wake_owner_hwnd(&owner);
+                }
             }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_work_area_and_drop_target_clamping_work() {
+        let work = primary_work_area();
+        assert!(work.width() >= 320 && work.height() >= 240);
+        let st = DropTargetState::new(99_999, 99_999, work);
+        let size = DROP_TARGET_SIZE_DIP as i32;
+        assert!(st.x <= work.right - size);
+        assert!(st.y <= work.bottom - size);
+        assert!(st.x >= work.left && st.y >= work.top);
     }
 }

@@ -130,6 +130,23 @@ fn make_row(idx: usize) -> DownloadRowView {
         },
         segments: Vec::new(),
         torrent_pieces: Vec::new(),
+        referer: String::new(),
+        description: String::new(),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        archive_password: String::new(),
+        etag: String::new(),
+        etag_host: String::new(),
+        auto_extract: false,
+        bypass_debrid: false,
+        show_complete_dialog: true,
+        open_when_complete: false,
+        exit_app_on_complete: false,
+        deferred_rename_target: String::new(),
+        speed_limit_kbps: 0,
+        torrent_files: Vec::new(),
+        torrent_peers: Vec::new(),
+        torrent_trackers: Vec::new(),
     }
 }
 

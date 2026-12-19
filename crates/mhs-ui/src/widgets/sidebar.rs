@@ -179,9 +179,14 @@ pub struct TransfersSidebar {
     storage: LocalStorageCard,
     engine: TaffyLayoutEngine,
     header_rect: RectF,
+    list_viewport_rect: RectF,
+    scroll_offset_y: f32,
+    max_scroll_y: f32,
+    language_code: String,
+    rtl: bool,
     pill_rects: Vec<(SidebarFilterId, RectF)>,
     hitboxes: Vec<Hitbox<SidebarHit>>,
-    last_layout_key: Option<(RectF, u32)>,
+    last_layout_key: Option<(RectF, u32, u32)>,
 }
 
 impl Default for TransfersSidebar {
@@ -199,10 +204,55 @@ impl TransfersSidebar {
             storage: LocalStorageCard::default(),
             engine: TaffyLayoutEngine::new(),
             header_rect: RectF::default(),
+            list_viewport_rect: RectF::default(),
+            scroll_offset_y: 0.0,
+            max_scroll_y: 0.0,
+            language_code: "en".to_string(),
+            rtl: false,
             pill_rects: Vec::with_capacity(11),
             hitboxes: Vec::with_capacity(12),
             last_layout_key: None,
         }
+    }
+
+    pub fn set_language(&mut self, lang_code: &str) {
+        self.language_code = lang_code.to_string();
+        self.rtl = crate::i18n::is_rtl(lang_code);
+    }
+
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
+    }
+
+    #[inline]
+    pub fn scroll_offset_y(&self) -> f32 {
+        self.scroll_offset_y
+    }
+
+    #[inline]
+    pub fn max_scroll_y(&self) -> f32 {
+        self.max_scroll_y
+    }
+
+    /// Scrolls the sidebar filter pill list vertically by `delta_px` (positive = scroll down).
+    pub fn scroll_by(&mut self, delta_px: f32) -> bool {
+        if !delta_px.is_finite() || self.max_scroll_y <= 0.0 {
+            return false;
+        }
+        let next = (self.scroll_offset_y + delta_px).clamp(0.0, self.max_scroll_y);
+        if (next - self.scroll_offset_y).abs() > 0.01 {
+            self.scroll_offset_y = next;
+            self.last_layout_key = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles mouse-wheel scroll (`delta_lines > 0` scrolls down).
+    pub fn handle_wheel(&mut self, delta_lines: f32) -> bool {
+        self.scroll_by(delta_lines * (PILL_HEIGHT + PILL_GAP))
     }
 
     #[inline]
@@ -310,7 +360,10 @@ impl TransfersSidebar {
 
     pub fn layout(&mut self, bounds: RectF, scale: f32) -> MhsResult<()> {
         let scale_key = (scale * 1000.0).round() as u32;
-        if self.last_layout_key == Some((bounds, scale_key)) && self.pill_rects.len() == 11 {
+        let scroll_key = (self.scroll_offset_y * 10.0).round() as u32;
+        if self.last_layout_key == Some((bounds, scale_key, scroll_key))
+            && self.pill_rects.len() == 11
+        {
             return Ok(());
         }
 
@@ -320,11 +373,14 @@ impl TransfersSidebar {
 
         if bounds.width < 16.0 || bounds.height < 40.0 {
             self.header_rect = RectF::default();
+            self.list_viewport_rect = RectF::default();
+            self.max_scroll_y = 0.0;
+            self.scroll_offset_y = 0.0;
             self.storage.outer_rect = RectF::default();
             self.storage.card_rect = RectF::default();
             self.storage.progress_rect = RectF::default();
             self.storage.speed_toggle_rect = RectF::default();
-            self.last_layout_key = Some((bounds, scale_key));
+            self.last_layout_key = Some((bounds, scale_key, 0));
             return Ok(());
         }
 
@@ -399,27 +455,41 @@ impl TransfersSidebar {
             .engine
             .node_rect_at(header_node, bounds.x, bounds.y, scale)?;
 
-        let outer_card_rect = self
-            .engine
-            .node_rect_at(card_node, bounds.x, bounds.y, scale)?;
+        let card_y = (bounds.bottom() - STORAGE_CARD_OUTER_HEIGHT).max(bounds.y + 38.0);
         let storage_outer = RectF::new(
-            outer_card_rect.x,
-            outer_card_rect.y,
-            (outer_card_rect.width - 1.0).max(0.0),
-            outer_card_rect.height,
+            bounds.x,
+            card_y,
+            (bounds.width - 1.0).max(0.0),
+            (bounds.bottom() - card_y).max(0.0),
         );
         self.storage.outer_rect = storage_outer;
 
+        let list_top = bounds.y + 38.0;
+        let list_bottom = (storage_outer.y - 2.0).max(list_top);
+        self.list_viewport_rect = RectF::from_ltrb(
+            bounds.x,
+            list_top,
+            (bounds.right() - 1.0).max(bounds.x),
+            list_bottom,
+        );
+
+        let total_pills_h =
+            (SidebarFilterId::ALL.len() as f32) * (PILL_HEIGHT + PILL_GAP) - PILL_GAP;
+        self.max_scroll_y = (total_pills_h - self.list_viewport_rect.height).max(0.0);
+        self.scroll_offset_y = self.scroll_offset_y.clamp(0.0, self.max_scroll_y);
+
+        let sb_pad = if self.max_scroll_y > 0.5 { 6.0 } else { 0.0 };
+        let clamped_w = (bounds.width - 21.0 - sb_pad).max(24.0);
         for (idx, filter) in SidebarFilterId::ALL.into_iter().enumerate() {
-            let rect = self
-                .engine
-                .node_rect_at(pill_nodes[idx], bounds.x, bounds.y, scale)?;
-            let clamped_w = (bounds.width - 21.0).max(24.0);
-            let pill_rect = RectF::new(bounds.x + 10.0, rect.y, clamped_w, PILL_HEIGHT);
+            let y = list_top + (idx as f32) * (PILL_HEIGHT + PILL_GAP) - self.scroll_offset_y;
+            let pill_rect = RectF::new(bounds.x + 10.0, y, clamped_w, PILL_HEIGHT);
             self.pill_rects.push((filter, pill_rect));
-            if pill_rect.bottom() <= storage_outer.y {
+            let vis_top = pill_rect.y.max(self.list_viewport_rect.y);
+            let vis_bot = pill_rect.bottom().min(self.list_viewport_rect.bottom());
+            if vis_bot > vis_top + 1.0 {
+                let hit_rect = RectF::from_ltrb(pill_rect.x, vis_top, pill_rect.right(), vis_bot);
                 self.hitboxes
-                    .push(Hitbox::new(pill_rect, SidebarHit::Filter(filter)));
+                    .push(Hitbox::new(hit_rect, SidebarHit::Filter(filter)));
             }
         }
 
@@ -450,7 +520,8 @@ impl TransfersSidebar {
             SidebarHit::StorageSpeedToggle,
         ));
 
-        self.last_layout_key = Some((bounds, scale_key));
+        let final_scroll_key = (self.scroll_offset_y * 10.0).round() as u32;
+        self.last_layout_key = Some((bounds, scale_key, final_scroll_key));
         Ok(())
     }
 
@@ -473,6 +544,12 @@ impl TransfersSidebar {
             ColorToken::SidebarDivider,
         );
 
+        let text_align = if self.rtl {
+            TextAlignment::Trailing
+        } else {
+            TextAlignment::Leading
+        };
+        let heading = crate::i18n::translate_ui(&self.language_code, "TRANSFERS");
         draw_list.draw_text(
             RectF::new(
                 bounds.x + 16.0,
@@ -480,51 +557,74 @@ impl TransfersSidebar {
                 (bounds.width - 25.0).max(16.0),
                 20.0,
             ),
-            "TRANSFERS",
+            &heading,
             TextDrawStyle::default()
                 .with_size(10.4)
                 .with_weight(700)
-                .with_alignment(TextAlignment::Leading),
+                .with_alignment(text_align),
             ColorToken::SidebarHeadingText,
         );
 
-        for (filter, rect) in &self.pill_rects {
-            if rect.bottom() > self.storage.outer_rect.y {
-                continue;
+        if self.list_viewport_rect.height > 4.0 {
+            draw_list.push_clip(self.list_viewport_rect);
+            for (filter, rect) in &self.pill_rects {
+                if rect.bottom() < self.list_viewport_rect.y
+                    || rect.y > self.list_viewport_rect.bottom()
+                {
+                    continue;
+                }
+                let active = *filter == self.active_filter;
+                let hovered = self.hovered == Some(SidebarHit::Filter(*filter)) && !active;
+
+                if active {
+                    draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::AccentPrimary);
+                } else if hovered {
+                    draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::BackgroundCard);
+                }
+
+                let fg = if active {
+                    ColorToken::CloseTextHot
+                } else if hovered {
+                    ColorToken::TextPrimary
+                } else {
+                    ColorToken::TextSecondary
+                };
+
+                let title_rect = RectF::from_ltrb(
+                    rect.x + 12.0,
+                    rect.y,
+                    (rect.right() - 8.0).max(rect.x + 14.0),
+                    rect.bottom(),
+                );
+                let pill_label = crate::i18n::translate_ui(&self.language_code, filter.label());
+                draw_list.draw_text_fmt(
+                    title_rect,
+                    TextDrawStyle::default()
+                        .with_size(12.1)
+                        .with_weight(if active { 700 } else { 400 })
+                        .with_alignment(text_align),
+                    fg,
+                    format_args!("{} ({})", pill_label, self.count(*filter)),
+                );
             }
-            let active = *filter == self.active_filter;
-            let hovered = self.hovered == Some(SidebarHit::Filter(*filter)) && !active;
 
-            if active {
-                draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::AccentPrimary);
-            } else if hovered {
-                draw_list.fill_rounded_rect(*rect, 7.0, ColorToken::BackgroundCard);
+            if self.max_scroll_y > 0.5 && self.list_viewport_rect.height > 20.0 {
+                let total_h =
+                    (SidebarFilterId::ALL.len() as f32) * (PILL_HEIGHT + PILL_GAP) - PILL_GAP;
+                let thumb_h = ((self.list_viewport_rect.height / total_h.max(1.0))
+                    * self.list_viewport_rect.height)
+                    .clamp(18.0, self.list_viewport_rect.height - 4.0);
+                let travel = (self.list_viewport_rect.height - thumb_h - 4.0).max(0.0);
+                let frac = (self.scroll_offset_y / self.max_scroll_y).clamp(0.0, 1.0);
+                let thumb = RectF::new(
+                    self.list_viewport_rect.right() - 6.0,
+                    self.list_viewport_rect.y + 2.0 + frac * travel,
+                    4.0,
+                    thumb_h,
+                );
+                draw_list.fill_rounded_rect(thumb, 2.0, ColorToken::SectionDivider);
             }
-
-            let fg = if active {
-                ColorToken::CloseTextHot
-            } else if hovered {
-                ColorToken::TextPrimary
-            } else {
-                ColorToken::TextSecondary
-            };
-
-            let title_rect = RectF::from_ltrb(
-                rect.x + 12.0,
-                rect.y,
-                (rect.right() - 8.0).max(rect.x + 14.0),
-                rect.bottom(),
-            );
-
-            draw_list.draw_text_fmt(
-                title_rect,
-                TextDrawStyle::default()
-                    .with_size(12.1)
-                    .with_weight(if active { 700 } else { 400 })
-                    .with_alignment(TextAlignment::Leading),
-                fg,
-                format_args!("{} ({})", filter.label(), self.count(*filter)),
-            );
+            draw_list.pop_clip();
         }
 
         // LocalStorageCard (92 DIP outer card at bottom of sidebar)
@@ -548,9 +648,10 @@ impl TransfersSidebar {
                 card.card_rect.y + 26.0,
             );
 
+            let storage_title = crate::i18n::translate_ui(&self.language_code, "Local Storage");
             draw_list.draw_text(
                 title_rect,
-                "Local Storage",
+                &storage_title,
                 TextDrawStyle::default()
                     .with_size(10.8)
                     .with_weight(700)
@@ -687,5 +788,46 @@ pub(crate) fn format_sidebar_speed_cap(enabled: bool, limit_kbps: i32, use_bits:
         }
     } else {
         format!("Speed: {} KB/s", limit_kbps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mhs_storage::ThemeRegistry;
+
+    #[test]
+    fn sidebar_scrolls_bottom_pills_into_view_on_short_viewport() {
+        let palette =
+            ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+        let mut sb = TransfersSidebar::new();
+        let short_bounds = RectF::new(0.0, 0.0, 224.0, 300.0);
+        let mut dl = DrawList::new();
+        sb.build_draw_list(short_bounds, &palette, &mut dl)
+            .expect("sidebar short draw");
+        assert!(sb.max_scroll_y() > 50.0);
+        assert!(sb.handle_wheel(8.0));
+        assert!(sb.scroll_offset_y() > 0.0);
+        sb.layout(short_bounds, 1.0).expect("relayout");
+        assert!(
+            sb.hitboxes()
+                .iter()
+                .any(|h| h.tag == SidebarHit::Filter(SidebarFilterId::Torrents)),
+            "Torrents pill must become clickable after scrolling down"
+        );
+    }
+
+    #[test]
+    fn sidebar_supports_rtl_and_localized_labels() {
+        let palette =
+            ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+        let mut sb = TransfersSidebar::new();
+        sb.set_language("ar - العربية");
+        assert!(sb.is_rtl());
+        let mut dl = DrawList::new();
+        sb.build_draw_list(RectF::new(0.0, 0.0, 224.0, 600.0), &palette, &mut dl)
+            .expect("rtl draw");
+        assert!(dl.contains_text("التحويلات"));
+        assert!(dl.contains_text("كل التحميلات"));
     }
 }

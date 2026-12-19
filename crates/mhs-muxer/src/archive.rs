@@ -70,6 +70,7 @@ pub struct ExtractRequest {
     pub referrer_url: String,
     pub delete_archive_on_success: bool,
     pub max_decompressed_bytes: u64,
+    pub use_hatch_zip_in_place: bool,
 }
 
 impl Default for ExtractRequest {
@@ -84,6 +85,7 @@ impl Default for ExtractRequest {
             referrer_url: String::new(),
             delete_archive_on_success: false,
             max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            use_hatch_zip_in_place: false,
         }
     }
 }
@@ -136,6 +138,7 @@ enum ArchiveFormat {
     Tar,
     TarGz,
     Gz,
+    SevenZipExternal,
 }
 
 struct StagingDirGuard {
@@ -548,37 +551,78 @@ pub fn extract_archive(req: ExtractRequest) -> MhsResult<ExtractResult> {
     let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
     ensure_safe_path(&staging_dir)?;
 
-    let outcome = match format {
-        ArchiveFormat::Zip => extract_zip_to_staging(
+    let outcome = if req.use_hatch_zip_in_place
+        && let Some(hatch_exe) = find_hatchzip_executable()
+        && let Ok(hz_out) = try_extract_with_hatchzip_in_place(
+            &hatch_exe,
             &req,
             &staging_dir,
-            &stem,
             archive_file_len,
             effective_budget,
-        )?,
-        ArchiveFormat::Tar => extract_tar_to_staging(
-            &req,
-            &staging_dir,
-            &stem,
-            archive_file_len,
-            effective_budget,
-            false,
-        )?,
-        ArchiveFormat::TarGz => extract_tar_to_staging(
-            &req,
-            &staging_dir,
-            &stem,
-            archive_file_len,
-            effective_budget,
-            true,
-        )?,
-        ArchiveFormat::Gz => extract_gz_to_staging(
-            &req,
-            &staging_dir,
-            &stem,
-            archive_file_len,
-            effective_budget,
-        )?,
+        ) {
+        hz_out
+    } else {
+        match format {
+            ArchiveFormat::Zip => match extract_zip_to_staging(
+                &req,
+                &staging_dir,
+                &stem,
+                archive_file_len,
+                effective_budget,
+            ) {
+                Ok(ok) => ok,
+                Err(zip_err) => {
+                    let is_unsupported_compression = matches!(
+                        &zip_err,
+                        MhsError::ArchiveUnsafe(msg)
+                            if msg.starts_with("unsupported Zip archive:")
+                    );
+                    if is_unsupported_compression && find_seven_zip_executable().is_some() {
+                        reset_staging_dir(&staging_dir)?;
+                        extract_with_seven_zip_candidates(
+                            &req,
+                            &staging_dir,
+                            &stem,
+                            archive_file_len,
+                            effective_budget,
+                        )
+                        .map_err(|_| zip_err)?
+                    } else {
+                        return Err(zip_err);
+                    }
+                }
+            },
+            ArchiveFormat::Tar => extract_tar_to_staging(
+                &req,
+                &staging_dir,
+                &stem,
+                archive_file_len,
+                effective_budget,
+                false,
+            )?,
+            ArchiveFormat::TarGz => extract_tar_to_staging(
+                &req,
+                &staging_dir,
+                &stem,
+                archive_file_len,
+                effective_budget,
+                true,
+            )?,
+            ArchiveFormat::Gz => extract_gz_to_staging(
+                &req,
+                &staging_dir,
+                &stem,
+                archive_file_len,
+                effective_budget,
+            )?,
+            ArchiveFormat::SevenZipExternal => extract_with_seven_zip_candidates(
+                &req,
+                &staging_dir,
+                &stem,
+                archive_file_len,
+                effective_budget,
+            )?,
+        }
     };
 
     if req.write_motw {
@@ -641,19 +685,16 @@ fn detect_archive_format(path: &Path) -> MhsResult<ArchiveFormat> {
         return Ok(ArchiveFormat::Zip);
     }
     if slice.len() >= 6 && slice[..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
-        return Err(MhsError::ArchiveUnsafe(
-            "unsupported .7z archive format for in-process extractor".to_string(),
-        ));
+        return Ok(ArchiveFormat::SevenZipExternal);
     }
     if slice.len() >= 6 && slice[..6] == [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07] {
-        return Err(MhsError::ArchiveUnsafe(
-            "unsupported .rar archive format for in-process extractor".to_string(),
-        ));
+        return Ok(ArchiveFormat::SevenZipExternal);
     }
     if slice.len() >= 6 && slice[..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
-        return Err(MhsError::ArchiveUnsafe(
-            "unsupported .xz/.txz archive format for in-process extractor".to_string(),
-        ));
+        return Ok(ArchiveFormat::SevenZipExternal);
+    }
+    if slice.len() >= 3 && slice[..3] == [0x42, 0x5A, 0x68] {
+        return Ok(ArchiveFormat::SevenZipExternal);
     }
     if slice.len() >= 262 && &slice[257..262] == b"ustar" {
         return Ok(ArchiveFormat::Tar);
@@ -676,6 +717,18 @@ fn detect_archive_format(path: &Path) -> MhsResult<ArchiveFormat> {
     }
     if lower_name.ends_with(".gz") {
         return Ok(ArchiveFormat::Gz);
+    }
+    if lower_name.ends_with(".7z")
+        || lower_name.ends_with(".rar")
+        || lower_name.ends_with(".xz")
+        || lower_name.ends_with(".txz")
+        || lower_name.ends_with(".tar.xz")
+        || lower_name.ends_with(".bz2")
+        || lower_name.ends_with(".tar.bz2")
+        || lower_name.ends_with(".7z.001")
+        || lower_name.ends_with(".zip.001")
+    {
+        return Ok(ArchiveFormat::SevenZipExternal);
     }
 
     Err(MhsError::ArchiveUnsafe(format!(
@@ -1828,4 +1881,494 @@ fn delete_archive_file_safely(archive_path: &Path) {
     if trash::delete(archive_path).is_err() {
         let _ = fs::remove_file(archive_path);
     }
+}
+
+fn find_tool_in_candidates_or_path(
+    exe_name: &str,
+    extra_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    for cand in extra_candidates {
+        if cand.is_file() && !mhs_win32::has_reparse_point_in_path(cand) {
+            return Some(cand.clone());
+        }
+    }
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(dir) = cur_exe.parent()
+    {
+        let beside = dir.join(exe_name);
+        if beside.is_file() && !mhs_win32::has_reparse_point_in_path(&beside) {
+            return Some(beside);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() && !mhs_win32::has_reparse_point_in_path(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_seven_zip_executable() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        cands.push(PathBuf::from(&pf).join("7-Zip").join("7z.exe"));
+    }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        cands.push(PathBuf::from(&pf86).join("7-Zip").join("7z.exe"));
+    }
+    if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
+        cands.push(
+            PathBuf::from(&lad)
+                .join("Programs")
+                .join("7-Zip")
+                .join("7z.exe"),
+        );
+    }
+    cands.push(PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"));
+    cands.push(PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"));
+    find_tool_in_candidates_or_path("7z.exe", &cands)
+}
+
+pub fn find_hatchzip_executable() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
+        cands.push(
+            PathBuf::from(&lad)
+                .join("Programs")
+                .join("HatchZip")
+                .join("hatchzip.exe"),
+        );
+    }
+    find_tool_in_candidates_or_path("hatchzip.exe", &cands)
+}
+
+fn run_managed_archive_tool(
+    exe: &Path,
+    args: &[String],
+    env_overrides: &[(String, String)],
+    working_dir: &Path,
+    timeout_ms: u32,
+    max_output_bytes: usize,
+) -> MhsResult<(u32, String, String)> {
+    let job = mhs_win32::ScopedJobObject::new().map_err(map_win32)?;
+    let mut child = job
+        .spawn_command_in_job(exe, args, env_overrides, Some(working_dir))
+        .map_err(map_win32)?;
+    drop(child.take_stdin());
+
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut f) = stdout_pipe {
+            let mut limited = std::io::Read::by_ref(&mut f).take(max_output_bytes as u64);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut f) = stderr_pipe {
+            let mut limited = std::io::Read::by_ref(&mut f).take(512 * 1024);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let code = match child.wait_timeout(timeout_ms).map_err(map_win32)? {
+        Some(c) => c,
+        None => {
+            let _ = job.terminate(1);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(MhsError::ArchiveUnsafe(format!(
+                "external archive tool {} timed out",
+                exe.display()
+            )));
+        }
+    };
+    let stdout_str = stdout_thread.join().unwrap_or_default();
+    let stderr_str = stderr_thread.join().unwrap_or_default();
+    Ok((code, stdout_str, stderr_str))
+}
+
+fn has_seven_zip_symlink_attr(attrs: &str) -> bool {
+    let trimmed = attrs.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('l') {
+        return true;
+    }
+    trimmed.contains('L') || trimmed.contains('l')
+}
+
+fn audit_seven_zip_listing(
+    seven_zip_exe: &Path,
+    req: &ExtractRequest,
+    staging_dir: &Path,
+    stem: &str,
+    password: &str,
+    compressed_bytes: u64,
+    budget_bytes: u64,
+) -> MhsResult<()> {
+    let clean_pwd: String = password
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    let mut args = vec![
+        "l".to_string(),
+        "-slt".to_string(),
+        "-y".to_string(),
+        if clean_pwd.is_empty() {
+            "-p".to_string()
+        } else {
+            format!("-p{clean_pwd}")
+        },
+        "--".to_string(),
+        req.archive_path.to_string_lossy().into_owned(),
+    ];
+    let (code, stdout_str, stderr_str) = run_managed_archive_tool(
+        seven_zip_exe,
+        &args,
+        &[],
+        staging_dir,
+        120_000,
+        16 * 1024 * 1024,
+    )?;
+    args.clear();
+    if code != 0 {
+        let msg = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
+        } else {
+            format!("7z.exe pre-extraction listing failed with code {code}")
+        };
+        return Err(MhsError::ArchiveUnsafe(msg));
+    }
+
+    let mut entries_count: usize = 0;
+    let mut total_declared_bytes: u64 = 0;
+    let mut cur_path = String::new();
+    let mut cur_attrs = String::new();
+    let mut cur_symlink = String::new();
+    let mut cur_hardlink = String::new();
+    let mut cur_size: u64 = 0;
+    let mut in_entry = false;
+    let mut past_header_sep = false;
+
+    for raw_line in stdout_str.lines().chain(std::iter::once("")) {
+        let line = raw_line.trim();
+        if line == "----------" {
+            past_header_sep = true;
+            cur_path.clear();
+            cur_attrs.clear();
+            cur_symlink.clear();
+            cur_hardlink.clear();
+            cur_size = 0;
+            in_entry = false;
+            continue;
+        }
+        if !past_header_sep {
+            continue;
+        }
+        if line.is_empty() {
+            if in_entry {
+                entries_count += 1;
+                if entries_count > MAX_EXTRACTED_ENTRIES {
+                    return Err(MhsError::ArchiveUnsafe(format!(
+                        "archive exceeds maximum entry count limit ({MAX_EXTRACTED_ENTRIES}) during 7z audit"
+                    )));
+                }
+                if !cur_symlink.is_empty()
+                    || !cur_hardlink.is_empty()
+                    || has_seven_zip_symlink_attr(&cur_attrs)
+                {
+                    return Err(MhsError::PathUnsafe(format!(
+                        "blocked symbolic link, hard link, or reparse entry in archive: {cur_path}"
+                    )));
+                }
+                if cur_path.is_empty() {
+                    return Err(MhsError::ArchiveUnsafe(
+                        "archive entry has empty path during 7z pre-extraction audit".to_string(),
+                    ));
+                }
+                if cur_path.starts_with('/') || cur_path.starts_with('\\') || cur_path.contains(':')
+                {
+                    return Err(MhsError::PathUnsafe(format!(
+                        "blocked rooted or drive-qualified path in archive: {cur_path}"
+                    )));
+                }
+                let _ = validate_entry_path(
+                    &cur_path,
+                    staging_dir,
+                    &req.dest_dir,
+                    req.subfolder_mode,
+                    stem,
+                )?;
+                total_declared_bytes =
+                    total_declared_bytes.checked_add(cur_size).ok_or_else(|| {
+                        MhsError::ArchiveUnsafe(
+                            "archive total uncompressed size overflowed".to_string(),
+                        )
+                    })?;
+                check_bomb_limits(total_declared_bytes, compressed_bytes, budget_bytes)?;
+
+                cur_path.clear();
+                cur_attrs.clear();
+                cur_symlink.clear();
+                cur_hardlink.clear();
+                cur_size = 0;
+                in_entry = false;
+            }
+            continue;
+        }
+
+        if let Some(eq) = line.find('=') {
+            let key = line[..eq].trim();
+            let val = line[eq + 1..].trim();
+            if key.eq_ignore_ascii_case("Path") {
+                cur_path = val.to_string();
+                in_entry = true;
+            } else if key.eq_ignore_ascii_case("Size") {
+                in_entry = true;
+                if let Ok(sz) = val.parse::<u64>() {
+                    cur_size = sz;
+                }
+            } else if key.eq_ignore_ascii_case("Attributes") {
+                in_entry = true;
+                cur_attrs = val.to_string();
+            } else if key.eq_ignore_ascii_case("Symbolic Link") {
+                in_entry = true;
+                cur_symlink = val.to_string();
+            } else if key.eq_ignore_ascii_case("Hard Link") {
+                in_entry = true;
+                cur_hardlink = val.to_string();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn audit_and_collect_staged_files(
+    staging_dir: &Path,
+    compressed_bytes: u64,
+    budget_bytes: u64,
+) -> MhsResult<(Vec<PathBuf>, u64)> {
+    let mut staged_files = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack = vec![(staging_dir.to_path_buf(), 0usize)];
+    let mut total_entries: usize = 0;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DIRECTORY_DEPTH {
+            return Err(MhsError::ArchiveUnsafe(format!(
+                "extracted directory exceeds maximum depth ({MAX_DIRECTORY_DEPTH})"
+            )));
+        }
+        ensure_safe_path(&dir)?;
+        for entry_res in fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            total_entries += 1;
+            if total_entries > MAX_EXTRACTED_ENTRIES {
+                return Err(MhsError::ArchiveUnsafe(format!(
+                    "extracted archive exceeds maximum entry count ({MAX_EXTRACTED_ENTRIES})"
+                )));
+            }
+            ensure_safe_path(&path)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(MhsError::PathUnsafe(format!(
+                    "blocked symbolic link in extracted staging directory: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push((path, depth + 1));
+            } else if meta.is_file() {
+                total_bytes = total_bytes.checked_add(meta.len()).ok_or_else(|| {
+                    MhsError::ArchiveUnsafe("extracted file size overflowed".to_string())
+                })?;
+                check_bomb_limits(total_bytes, compressed_bytes, budget_bytes)?;
+                staged_files.push(path);
+            }
+        }
+    }
+    Ok((staged_files, total_bytes))
+}
+
+fn extract_with_seven_zip_candidates(
+    req: &ExtractRequest,
+    staging_dir: &Path,
+    stem: &str,
+    compressed_bytes: u64,
+    budget_bytes: u64,
+) -> MhsResult<StagedOutcome> {
+    let seven_zip_exe = find_seven_zip_executable().ok_or_else(|| {
+        MhsError::ArchiveUnsafe(
+            "7-Zip (7z.exe) is required to extract .7z/.rar/.xz/encrypted archives. Install 7-Zip and retry."
+                .to_string(),
+        )
+    })?;
+
+    let mut candidates: Vec<(Option<usize>, String)> = Vec::with_capacity(req.passwords.len() + 1);
+    candidates.push((None, String::new()));
+    for (idx, p) in req.passwords.iter().enumerate() {
+        if !p.is_empty() {
+            candidates.push((Some(idx), p.as_str().to_string()));
+        }
+    }
+
+    let mut last_err: Option<MhsError> = None;
+    for (attempt_idx, (pwd_idx, pwd)) in candidates.iter().enumerate() {
+        if attempt_idx > 0 {
+            reset_staging_dir(staging_dir)?;
+        }
+        if let Err(e) = audit_seven_zip_listing(
+            &seven_zip_exe,
+            req,
+            staging_dir,
+            stem,
+            pwd,
+            compressed_bytes,
+            budget_bytes,
+        ) {
+            if matches!(e, MhsError::PathUnsafe(_)) {
+                return Err(e);
+            }
+            last_err = Some(e);
+            continue;
+        }
+
+        let clean_pwd: String = pwd
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+            .collect();
+        let args = vec![
+            "x".to_string(),
+            "-y".to_string(),
+            "-snl-".to_string(),
+            if clean_pwd.is_empty() {
+                "-p".to_string()
+            } else {
+                format!("-p{clean_pwd}")
+            },
+            format!("-o{}", staging_dir.display()),
+            "--".to_string(),
+            req.archive_path.to_string_lossy().into_owned(),
+        ];
+
+        match run_managed_archive_tool(
+            &seven_zip_exe,
+            &args,
+            &[],
+            staging_dir,
+            600_000,
+            4 * 1024 * 1024,
+        ) {
+            Ok((0, _, _)) => {
+                let (staged_files, total_bytes) =
+                    audit_and_collect_staged_files(staging_dir, compressed_bytes, budget_bytes)?;
+                return Ok(StagedOutcome {
+                    staged_files,
+                    total_bytes,
+                    matched_password_index: *pwd_idx,
+                });
+            }
+            Ok((code, _, stderr_str)) => {
+                let msg = if !stderr_str.trim().is_empty() {
+                    stderr_str.trim().to_string()
+                } else {
+                    format!("7z.exe exited with code {code}")
+                };
+                last_err = Some(MhsError::ArchiveUnsafe(msg));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err
+        .unwrap_or_else(|| MhsError::ArchiveUnsafe("7z.exe failed to extract archive".to_string())))
+}
+
+fn try_extract_with_hatchzip_in_place(
+    hatch_exe: &Path,
+    req: &ExtractRequest,
+    staging_dir: &Path,
+    compressed_bytes: u64,
+    budget_bytes: u64,
+) -> MhsResult<StagedOutcome> {
+    let mut candidates: Vec<(Option<usize>, String)> = Vec::with_capacity(req.passwords.len() + 1);
+    candidates.push((None, String::new()));
+    for (idx, p) in req.passwords.iter().enumerate() {
+        if !p.is_empty() {
+            candidates.push((Some(idx), p.as_str().to_string()));
+        }
+    }
+
+    let mut last_err = None;
+    for (attempt_idx, (pwd_idx, pwd)) in candidates.iter().enumerate() {
+        if attempt_idx > 0 {
+            reset_staging_dir(staging_dir)?;
+        }
+        let clean_pwd: String = pwd
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+            .collect();
+        let env_overrides = if clean_pwd.is_empty() {
+            Vec::new()
+        } else {
+            vec![("HATCHZIP_PASSWORD".to_string(), clean_pwd)]
+        };
+        let args = vec![
+            "extract".to_string(),
+            "--in-place".to_string(),
+            "--output".to_string(),
+            staging_dir.to_string_lossy().into_owned(),
+            "--".to_string(),
+            req.archive_path.to_string_lossy().into_owned(),
+        ];
+
+        match run_managed_archive_tool(
+            hatch_exe,
+            &args,
+            &env_overrides,
+            staging_dir,
+            600_000,
+            2 * 1024 * 1024,
+        ) {
+            Ok((0, _, _)) => {
+                let (staged_files, total_bytes) =
+                    audit_and_collect_staged_files(staging_dir, compressed_bytes, budget_bytes)?;
+                return Ok(StagedOutcome {
+                    staged_files,
+                    total_bytes,
+                    matched_password_index: *pwd_idx,
+                });
+            }
+            Ok((code, _, stderr_str)) => {
+                let msg = if !stderr_str.trim().is_empty() {
+                    stderr_str.trim().to_string()
+                } else {
+                    format!("hatchzip exited with code {code}")
+                };
+                last_err = Some(MhsError::ArchiveUnsafe(msg));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        MhsError::ArchiveUnsafe("hatchzip failed to extract archive".to_string())
+    }))
 }

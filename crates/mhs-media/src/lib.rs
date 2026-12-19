@@ -29,5 +29,5 @@ pub use rss::{
 pub use updater::{
     AutoUpdater, DEFAULT_REPO_SLUG, GitHubReleaseAsset, InstallMode, PinnedVerifiedInstaller,
     ReleaseCheckOptions, UpdateCheckResult, compare_semver, is_newer_version,
-    normalize_version_string, stamp_last_update_check_utc,
+    normalize_version_string, stamp_last_update_check_utc, tidy_old_update_artifacts,
 };

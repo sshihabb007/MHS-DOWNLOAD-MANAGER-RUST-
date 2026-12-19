@@ -1107,3 +1107,41 @@ fn html_tag_rx() -> &'static Regex {
 pub fn stamp_last_update_check_utc(cfg: &mut AppConfig) {
     cfg.last_update_check_utc = Utc::now().to_rfc3339();
 }
+
+pub fn tidy_old_update_artifacts(exe_path: &Path, data_dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let mut dirs = Vec::new();
+    if let Some(parent) = exe_path.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(data_dir.join("updates"));
+
+    for dir in dirs {
+        if !dir.is_dir() || has_reparse_point_in_path(&dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if has_reparse_point_in_path(&path) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_stale_update_file = name.ends_with(".old")
+                || name.contains(".exe.old")
+                || (dir.ends_with("updates")
+                    && (name.ends_with(".tmp") || name.ends_with(".part")));
+            if is_stale_update_file
+                && let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+                && std::fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}

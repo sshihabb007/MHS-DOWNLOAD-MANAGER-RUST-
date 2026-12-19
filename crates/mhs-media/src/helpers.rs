@@ -1285,12 +1285,18 @@ impl MediaHelpersManager {
                 return Err(MhsError::Internal(msg));
             }
             let count_folder = target_folder.clone();
-            let (files_saved, total_bytes) =
-                tokio::task::spawn_blocking(move || count_dir_files(&count_folder))
-                    .await
-                    .map_err(|e| {
-                        MhsError::Internal(format!("gallery file count task panicked: {e}"))
-                    })??;
+            let write_motw = cfg.write_zone_identifier;
+            let host_url = item.url.clone();
+            let ref_url = item.referer.clone();
+            let (files_saved, total_bytes) = tokio::task::spawn_blocking(move || {
+                let res = count_dir_files(&count_folder)?;
+                if write_motw {
+                    apply_motw_recursively(&count_folder, &host_url, &ref_url);
+                }
+                Ok::<(usize, i64), MhsError>(res)
+            })
+            .await
+            .map_err(|e| MhsError::Internal(format!("gallery file count task panicked: {e}")))??;
             return Ok(GalleryExecutionResult {
                 target_folder,
                 files_saved,
@@ -1356,6 +1362,10 @@ impl MediaHelpersManager {
                 single_bytes += chunk.len() as u64;
             }
             let _ = writer.flush().await;
+            drop(writer);
+            if cfg.write_zone_identifier {
+                let _ = mhs_win32::write_zone_identifier(&dst, &item.url, &item.referer);
+            }
             files_saved += 1;
             total_bytes = total_bytes.saturating_add(i64::try_from(single_bytes).unwrap_or(0));
             if let Some(ref cb) = on_update {
@@ -2111,6 +2121,29 @@ fn count_dir_files(dir: &Path) -> MhsResult<(usize, i64)> {
         }
     }
     Ok((count, bytes))
+}
+
+fn apply_motw_recursively(dir: &Path, host_url: &str, referer_url: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if has_reparse_point_in_path(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            apply_motw_recursively(&path, host_url, referer_url);
+        } else if meta.is_file() {
+            let _ = mhs_win32::write_zone_identifier(&path, host_url, referer_url);
+        }
+    }
 }
 
 fn resolve_unique_child_file(dir: &Path, file_name: &str) -> MhsResult<PathBuf> {

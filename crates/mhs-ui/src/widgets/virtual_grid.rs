@@ -1,6 +1,7 @@
 //! 100k-row O(visible) `VirtualGrid` with 8 v1.2.4 columns, sort/resize/multi-select, and OLE Drag & Drop.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::ManuallyDrop;
@@ -48,6 +49,7 @@ use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 const DEFAULT_ROW_HEIGHT: f32 = 34.0;
 const DEFAULT_HEADER_HEIGHT: f32 = 26.0;
 const OVERSCAN_ROWS: usize = 2;
+const GRID_SCROLLBAR_THICKNESS: f32 = 10.0;
 
 /// All 8 columns matching v1.2.4 specification (`ShihabModernListView` transfer grid mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,17 +139,26 @@ pub struct VirtualGrid {
     row_height: f32,
     header_height: f32,
     scroll_offset_y: f32,
+    scroll_offset_x: f32,
     sort_column: Option<GridColumnId>,
     sort_ascending: bool,
     sort_order: Vec<usize>,
+    global_indices: Vec<usize>,
     selected_flags: Vec<bool>,
+    selected_ids: HashSet<String>,
+    row_ids_cache: Vec<String>,
     selected_count: usize,
     anchor_visual_row: Option<usize>,
+    anchor_id: Option<String>,
     focused_visual_row: Option<usize>,
+    focused_id: Option<String>,
     hovered_visual_row: Option<usize>,
     speed_unit: SpeedUnit,
     last_rendered_range: Range<usize>,
     auto_fit_filename: bool,
+    resizing_col: Option<(GridColumnId, f32, f32)>,
+    dragging_vscroll: Option<(f32, f32)>,
+    dragging_hscroll: Option<(f32, f32)>,
 
     // Persistent `taffy` node pool for O(visible) row/column layout with zero per-frame allocations
     engine: TaffyLayoutEngine,
@@ -245,17 +256,26 @@ impl VirtualGrid {
             row_height: DEFAULT_ROW_HEIGHT,
             header_height: DEFAULT_HEADER_HEIGHT,
             scroll_offset_y: 0.0,
+            scroll_offset_x: 0.0,
             sort_column: None,
             sort_ascending: true,
             sort_order: Vec::new(),
+            global_indices: Vec::new(),
             selected_flags: Vec::new(),
+            selected_ids: HashSet::new(),
+            row_ids_cache: Vec::new(),
             selected_count: 0,
             anchor_visual_row: None,
+            anchor_id: None,
             focused_visual_row: None,
+            focused_id: None,
             hovered_visual_row: None,
             speed_unit: SpeedUnit::MegaBytesPerSec,
             last_rendered_range: 0..0,
             auto_fit_filename: true,
+            resizing_col: None,
+            dragging_vscroll: None,
+            dragging_hscroll: None,
             engine: TaffyLayoutEngine::with_capacity(64),
             root_node: None,
             header_node: None,
@@ -270,6 +290,30 @@ impl VirtualGrid {
             last_viewport: None,
             last_viewport_height: 0.0,
         }
+    }
+
+    /// Creates a [`VirtualGrid`] sorted newest-first (`#` / `"ORDER"` descending), matching
+    /// `MHSdownloaD` `ShihabMainIdmWindow` default table order.
+    pub fn new_newest_first() -> Self {
+        let mut grid = Self::new();
+        grid.set_default_newest_first();
+        grid
+    }
+
+    /// Sets the default sort order to newest-first (`GridColumnId::Index` descending).
+    pub fn set_default_newest_first(&mut self) {
+        self.sort_column = Some(GridColumnId::Index);
+        self.sort_ascending = false;
+    }
+
+    /// Sets 1-based global row numbers matching the unfiltered master list so `#` displays
+    /// stable global indices even while sidebar/search filters are active.
+    pub fn set_global_indices(&mut self, indices: Vec<usize>) {
+        self.global_indices = indices;
+    }
+
+    pub fn clear_global_indices(&mut self) {
+        self.global_indices.clear();
     }
 
     #[inline]
@@ -320,6 +364,223 @@ impl VirtualGrid {
     #[inline]
     pub fn scroll_offset_y(&self) -> f32 {
         self.scroll_offset_y
+    }
+
+    #[inline]
+    pub fn scroll_offset_x(&self) -> f32 {
+        self.scroll_offset_x
+    }
+
+    #[inline]
+    pub fn total_columns_width(&self) -> f32 {
+        self.columns.iter().map(|c| c.width).sum()
+    }
+
+    #[inline]
+    pub fn max_scroll_x(&self, viewport: RectF) -> f32 {
+        let avail_w = viewport.width.max(0.0);
+        (self.total_columns_width() - avail_w).max(0.0)
+    }
+
+    #[inline]
+    pub fn set_scroll_offset_x(&mut self, x: f32, viewport: RectF) {
+        let safe = if x.is_finite() { x } else { 0.0 };
+        self.scroll_offset_x = safe.clamp(0.0, self.max_scroll_x(viewport));
+    }
+
+    #[inline]
+    pub fn scroll_x_by(&mut self, delta_x: f32, viewport: RectF) {
+        self.set_scroll_offset_x(self.scroll_offset_x + delta_x, viewport);
+    }
+
+    #[inline]
+    pub fn is_resizing_column(&self) -> bool {
+        self.resizing_col.is_some()
+    }
+
+    #[inline]
+    pub fn is_dragging(&self) -> bool {
+        self.resizing_col.is_some()
+            || self.dragging_vscroll.is_some()
+            || self.dragging_hscroll.is_some()
+    }
+
+    pub fn begin_column_resize(&mut self, col: GridColumnId, start_x: f32) {
+        let idx = col as usize;
+        if let Some(c) = self.columns.get(idx) {
+            self.resizing_col = Some((col, start_x, c.width));
+            self.auto_fit_filename = false;
+        }
+    }
+
+    pub fn update_column_resize(&mut self, x: f32) -> bool {
+        let Some((col, start_x, start_w)) = self.resizing_col else {
+            return false;
+        };
+        let idx = col as usize;
+        let prev = self.columns[idx].width;
+        let next = self.set_column_width(idx, start_w + (x - start_x));
+        (next - prev).abs() > 0.01
+    }
+
+    pub fn end_column_resize(&mut self) -> bool {
+        self.resizing_col.take().is_some()
+    }
+
+    /// Computes `(track_rect, thumb_rect)` for the vertical scrollbar when rows overflow `viewport`.
+    pub fn vertical_scrollbar_rects(
+        &self,
+        total_rows: usize,
+        viewport: RectF,
+    ) -> Option<(RectF, RectF)> {
+        let max_y = self.max_scroll_y(total_rows, viewport);
+        let body_h = (viewport.height - self.header_height).max(0.0);
+        if max_y <= 0.5 || body_h < 24.0 || viewport.width < 40.0 {
+            return None;
+        }
+        let h_pad = if self.max_scroll_x(viewport) > 0.5 {
+            GRID_SCROLLBAR_THICKNESS
+        } else {
+            0.0
+        };
+        let track_h = (body_h - h_pad).max(16.0);
+        let track = RectF::new(
+            viewport.right() - GRID_SCROLLBAR_THICKNESS,
+            viewport.y + self.header_height,
+            GRID_SCROLLBAR_THICKNESS,
+            track_h,
+        );
+        let content_h = (total_rows as f32) * self.row_height;
+        let thumb_h = ((body_h / content_h.max(1.0)) * track_h).clamp(20.0, track_h - 4.0);
+        let travel = (track_h - thumb_h - 4.0).max(0.0);
+        let frac = (self.scroll_offset_y / max_y).clamp(0.0, 1.0);
+        let thumb = RectF::new(
+            track.x + 2.0,
+            track.y + 2.0 + frac * travel,
+            (track.width - 4.0).max(4.0),
+            thumb_h,
+        );
+        Some((track, thumb))
+    }
+
+    /// Computes `(track_rect, thumb_rect)` for the horizontal scrollbar when columns exceed `viewport.width`.
+    pub fn horizontal_scrollbar_rects(
+        &self,
+        total_rows: usize,
+        viewport: RectF,
+    ) -> Option<(RectF, RectF)> {
+        let max_x = self.max_scroll_x(viewport);
+        if max_x <= 0.5 || viewport.width < 60.0 || viewport.height < self.header_height + 24.0 {
+            return None;
+        }
+        let v_pad = if self.max_scroll_y(total_rows, viewport) > 0.5 {
+            GRID_SCROLLBAR_THICKNESS
+        } else {
+            0.0
+        };
+        let track_w = (viewport.width - v_pad).max(24.0);
+        let track = RectF::new(
+            viewport.x,
+            viewport.bottom() - GRID_SCROLLBAR_THICKNESS,
+            track_w,
+            GRID_SCROLLBAR_THICKNESS,
+        );
+        let total_w = self.total_columns_width().max(1.0);
+        let thumb_w = ((viewport.width / total_w) * track_w).clamp(24.0, track_w - 4.0);
+        let travel = (track_w - thumb_w - 4.0).max(0.0);
+        let frac = (self.scroll_offset_x / max_x).clamp(0.0, 1.0);
+        let thumb = RectF::new(
+            track.x + 2.0 + frac * travel,
+            track.y + 2.0,
+            thumb_w,
+            (track.height - 4.0).max(4.0),
+        );
+        Some((track, thumb))
+    }
+
+    /// Handles pointer down on column dividers or vertical/horizontal scrollbars.
+    /// Returns `true` when consumed (caller should not treat the click as a row/header click).
+    pub fn handle_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        viewport: RectF,
+        total_rows: usize,
+    ) -> bool {
+        if let Some((track, thumb)) = self.vertical_scrollbar_rects(total_rows, viewport)
+            && track.contains(x, y)
+        {
+            if thumb.contains(x, y) {
+                self.dragging_vscroll = Some((y, self.scroll_offset_y));
+            } else {
+                let body_h = (viewport.height - self.header_height).max(self.row_height);
+                let delta = if y < thumb.y { -body_h } else { body_h };
+                self.scroll_by(delta, total_rows, viewport);
+            }
+            return true;
+        }
+        if let Some((track, thumb)) = self.horizontal_scrollbar_rects(total_rows, viewport)
+            && track.contains(x, y)
+        {
+            if thumb.contains(x, y) {
+                self.dragging_hscroll = Some((x, self.scroll_offset_x));
+            } else {
+                let page = (viewport.width * 0.6).max(60.0);
+                let delta = if x < thumb.x { -page } else { page };
+                self.scroll_x_by(delta, viewport);
+            }
+            return true;
+        }
+        if let Some(GridHitTarget::ColumnDivider(col)) = self.hit_test(x, y, viewport, total_rows) {
+            self.begin_column_resize(col, x);
+            return true;
+        }
+        false
+    }
+
+    /// Updates active column divider resize or scrollbar thumb drag on mouse move.
+    pub fn handle_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        viewport: RectF,
+        total_rows: usize,
+    ) -> bool {
+        if self.resizing_col.is_some() {
+            return self.update_column_resize(x);
+        }
+        if let Some((anchor_y, start_scroll)) = self.dragging_vscroll {
+            if let Some((track, thumb)) = self.vertical_scrollbar_rects(total_rows, viewport) {
+                let max_y = self.max_scroll_y(total_rows, viewport);
+                let travel = (track.height - thumb.height - 4.0).max(1.0);
+                let delta = ((y - anchor_y) / travel) * max_y;
+                let prev = self.scroll_offset_y;
+                self.set_scroll_offset_y(start_scroll + delta, total_rows, viewport);
+                return (self.scroll_offset_y - prev).abs() > 0.01;
+            }
+            return false;
+        }
+        if let Some((anchor_x, start_scroll)) = self.dragging_hscroll {
+            if let Some((track, thumb)) = self.horizontal_scrollbar_rects(total_rows, viewport) {
+                let max_x = self.max_scroll_x(viewport);
+                let travel = (track.width - thumb.width - 4.0).max(1.0);
+                let delta = ((x - anchor_x) / travel) * max_x;
+                let prev = self.scroll_offset_x;
+                self.set_scroll_offset_x(start_scroll + delta, viewport);
+                return (self.scroll_offset_x - prev).abs() > 0.01;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Ends any active column resize or scrollbar drag gesture.
+    pub fn handle_pointer_up(&mut self) -> bool {
+        let was_dragging = self.is_dragging();
+        self.resizing_col = None;
+        self.dragging_vscroll = None;
+        self.dragging_hscroll = None;
+        was_dragging
     }
 
     #[inline]
@@ -377,24 +638,69 @@ impl VirtualGrid {
         self.set_column_width(idx, next)
     }
 
-    /// Rebuilds the reusable `sort_order` index array, resizes selection bitvec, and clamps
+    /// Rebuilds the reusable `sort_order` index array, preserves selection by `row.id`, and clamps
     /// `scroll_offset_y` ONLY when rows or sort order change — never called on scroll/paint frames.
     pub fn sync_rows(&mut self, rows: &[DownloadRowView]) {
+        // Capture current selection/focus IDs from previous row cache before re-indexing.
+        if self.row_ids_cache.len() == self.selected_flags.len() && !self.row_ids_cache.is_empty() {
+            self.selected_ids.clear();
+            for (idx, &sel) in self.selected_flags.iter().enumerate() {
+                if sel && let Some(id) = self.row_ids_cache.get(idx) {
+                    self.selected_ids.insert(id.clone());
+                }
+            }
+            self.focused_id = self
+                .focused_visual_row
+                .and_then(|v| self.sort_order.get(v).copied())
+                .and_then(|di| self.row_ids_cache.get(di).cloned());
+            self.anchor_id = self
+                .anchor_visual_row
+                .and_then(|v| self.sort_order.get(v).copied())
+                .and_then(|di| self.row_ids_cache.get(di).cloned());
+        }
+
         self.sort_order.clear();
         self.sort_order.extend(0..rows.len());
         if let Some(col) = self.sort_column {
             let asc = self.sort_ascending;
-            self.sort_order
-                .sort_unstable_by(|&a, &b| compare_rows(&rows[a], &rows[b], col, asc, a, b));
+            let global_indices = &self.global_indices;
+            self.sort_order.sort_unstable_by(|&a, &b| {
+                let ga = global_indices.get(a).copied().unwrap_or(a + 1);
+                let gb = global_indices.get(b).copied().unwrap_or(b + 1);
+                compare_rows(&rows[a], &rows[b], col, asc, ga, gb)
+            });
         }
 
-        if self.selected_flags.len() != rows.len() {
-            self.selected_flags.resize(rows.len(), false);
-            self.selected_flags.fill(false);
-            self.selected_count = 0;
-            self.anchor_visual_row = None;
-            self.focused_visual_row = None;
+        self.row_ids_cache.clear();
+        self.row_ids_cache.reserve(rows.len());
+        self.selected_flags.resize(rows.len(), false);
+        self.selected_flags.fill(false);
+        self.selected_count = 0;
+
+        for (i, row) in rows.iter().enumerate() {
+            self.row_ids_cache.push(row.id.clone());
+            if self.selected_ids.contains(&row.id) {
+                self.selected_flags[i] = true;
+                self.selected_count += 1;
+            }
         }
+        if self.selected_count == 0 {
+            self.selected_ids.clear();
+        } else {
+            self.selected_ids
+                .retain(|id| self.row_ids_cache.iter().any(|r| r == id));
+        }
+
+        self.focused_visual_row = self.focused_id.as_deref().and_then(|fid| {
+            self.sort_order
+                .iter()
+                .position(|&di| rows.get(di).is_some_and(|r| r.id == fid))
+        });
+        self.anchor_visual_row = self.anchor_id.as_deref().and_then(|aid| {
+            self.sort_order
+                .iter()
+                .position(|&di| rows.get(di).is_some_and(|r| r.id == aid))
+        });
         if self.hovered_visual_row.is_some_and(|r| r >= rows.len()) {
             self.hovered_visual_row = None;
         }
@@ -502,6 +808,7 @@ impl VirtualGrid {
             self.selected_flags.fill(false);
             self.selected_count = 0;
         }
+        self.selected_ids.clear();
     }
 
     pub fn select_all(&mut self, total_rows: usize) {
@@ -510,6 +817,9 @@ impl VirtualGrid {
         }
         self.selected_flags.fill(true);
         self.selected_count = total_rows;
+        if self.row_ids_cache.len() == total_rows {
+            self.selected_ids = self.row_ids_cache.iter().cloned().collect();
+        }
         if total_rows > 0 && self.anchor_visual_row.is_none() {
             self.anchor_visual_row = Some(0);
         }
@@ -522,8 +832,14 @@ impl VirtualGrid {
             *slot = selected;
             if selected {
                 self.selected_count += 1;
+                if let Some(id) = self.row_ids_cache.get(data_idx) {
+                    self.selected_ids.insert(id.clone());
+                }
             } else {
                 self.selected_count = self.selected_count.saturating_sub(1);
+                if let Some(id) = self.row_ids_cache.get(data_idx) {
+                    self.selected_ids.remove(id);
+                }
             }
         }
     }
@@ -630,8 +946,18 @@ impl VirtualGrid {
         if !viewport.contains(x, y) {
             return None;
         }
+        if let Some((track, _)) = self.vertical_scrollbar_rects(total_rows, viewport)
+            && track.contains(x, y)
+        {
+            return None;
+        }
+        if let Some((track, _)) = self.horizontal_scrollbar_rects(total_rows, viewport)
+            && track.contains(x, y)
+        {
+            return None;
+        }
         if y < viewport.y + self.header_height {
-            let mut cursor_x = viewport.x;
+            let mut cursor_x = viewport.x - self.scroll_offset_x;
             for col in &self.columns {
                 let right = cursor_x + col.width;
                 if (x - right).abs() <= 4.0 {
@@ -835,16 +1161,37 @@ impl VirtualGrid {
         }
 
         self.set_scroll_offset_y(self.scroll_offset_y, rows.len(), viewport);
+        self.set_scroll_offset_x(self.scroll_offset_x, viewport);
         let range = self.visible_range(rows.len(), viewport);
         self.last_rendered_range = range.clone();
 
         self.ensure_taffy_layout(viewport, range.len(), palette.scale_factor());
 
+        let v_sb = self.vertical_scrollbar_rects(rows.len(), viewport);
+        let h_sb = self.horizontal_scrollbar_rects(rows.len(), viewport);
+        let sx = self.scroll_offset_x;
+        let content_right = if v_sb.is_some() {
+            viewport.right() - GRID_SCROLLBAR_THICKNESS
+        } else {
+            viewport.right()
+        };
+        let content_bottom = if h_sb.is_some() {
+            viewport.bottom() - GRID_SCROLLBAR_THICKNESS
+        } else {
+            viewport.bottom()
+        };
+
         // Grid background (v1.2.4 unstriped canvas)
         draw_list.fill_rect(viewport, ColorToken::BackgroundMain);
 
         // Header bar (26 DIP tall, uppercase 10.4 DIP bold, full-height column dividers)
-        draw_list.push_clip(self.header_rect);
+        let header_clip = RectF::from_ltrb(
+            self.header_rect.x,
+            self.header_rect.y,
+            content_right.max(self.header_rect.x),
+            self.header_rect.bottom(),
+        );
+        draw_list.push_clip(header_clip);
         draw_list.fill_rect(self.header_rect, ColorToken::GridHeaderBackground);
         draw_list.draw_line(
             PointF::new(self.header_rect.x, self.header_rect.bottom() - 0.5),
@@ -862,8 +1209,12 @@ impl VirtualGrid {
             .with_weight(700)
             .with_alignment(TextAlignment::Leading);
         for (i, col) in self.columns.iter().enumerate() {
-            let cell = self.col_rects[i];
-            if cell.x >= viewport.right() {
+            let raw_cell = self.col_rects[i];
+            let cell = RectF::new(raw_cell.x - sx, raw_cell.y, raw_cell.width, raw_cell.height);
+            if cell.right() <= viewport.x {
+                continue;
+            }
+            if cell.x >= content_right {
                 break;
             }
             let sorted = self.sort_column == Some(col.id);
@@ -906,7 +1257,13 @@ impl VirtualGrid {
         draw_list.pop_clip();
 
         // Scrollable body viewport clip (drawn even when empty to render full-height vertical dividers)
-        draw_list.push_clip(self.body_rect);
+        let body_clip = RectF::from_ltrb(
+            self.body_rect.x,
+            self.body_rect.y,
+            content_right.max(self.body_rect.x),
+            content_bottom.max(self.body_rect.y),
+        );
+        draw_list.push_clip(body_clip);
 
         let sub_row_offset = -(self.scroll_offset_y - (range.start as f32) * self.row_height);
         let idx_style = TextDrawStyle::default()
@@ -982,21 +1339,28 @@ impl VirtualGrid {
 
             // 0: #
             let c0 = self.col_rects[0];
-            if c0.x < viewport.right() {
-                let cell = RectF::new(c0.x, row_rect.y, c0.width, row_rect.height);
+            let c0_x = c0.x - sx;
+            if c0_x < content_right && c0_x + c0.width > viewport.x {
+                let cell = RectF::new(c0_x, row_rect.y, c0.width, row_rect.height);
+                let display_idx = self
+                    .global_indices
+                    .get(data_idx)
+                    .copied()
+                    .unwrap_or(data_idx + 1);
                 draw_list.draw_text_fmt(
                     cell,
                     idx_style,
                     ColorToken::TextSecondary,
-                    format_args!("{}", data_idx + 1),
+                    format_args!("{display_idx}"),
                 );
             }
 
             // 1: FILE NAME
             let c1 = self.col_rects[1];
-            if c1.x < viewport.right() {
+            let c1_x = c1.x - sx;
+            if c1_x < content_right && c1_x + c1.width > viewport.x {
                 let cell = RectF::new(
-                    c1.x + 10.0,
+                    c1_x + 10.0,
                     row_rect.y,
                     (c1.width - 16.0).max(4.0),
                     row_rect.height,
@@ -1006,9 +1370,10 @@ impl VirtualGrid {
 
             // 2: SIZE
             let c2 = self.col_rects[2];
-            if c2.x < viewport.right() {
+            let c2_x = c2.x - sx;
+            if c2_x < content_right && c2_x + c2.width > viewport.x {
                 let cell = RectF::new(
-                    c2.x + 10.0,
+                    c2_x + 10.0,
                     row_rect.y,
                     (c2.width - 14.0).max(4.0),
                     row_rect.height,
@@ -1034,8 +1399,9 @@ impl VirtualGrid {
 
             // 3: PROGRESS (top percentage + bottom unrounded 4px bar)
             let c3 = self.col_rects[3];
-            if c3.x < viewport.right() {
-                let cell = RectF::new(c3.x, row_rect.y, c3.width, row_rect.height);
+            let c3_x = c3.x - sx;
+            if c3_x < content_right && c3_x + c3.width > viewport.x {
+                let cell = RectF::new(c3_x, row_rect.y, c3.width, row_rect.height);
                 let mut frac = (row.percent.clamp(0.0, 100.0) / 100.0) as f32;
                 if row_live && row.total_bytes <= 0 && row.downloaded_bytes > 0 {
                     frac = 0.45;
@@ -1089,9 +1455,10 @@ impl VirtualGrid {
 
             // 4: SPEED
             let c4 = self.col_rects[4];
-            if c4.x < viewport.right() {
+            let c4_x = c4.x - sx;
+            if c4_x < content_right && c4_x + c4.width > viewport.x {
                 let cell = RectF::new(
-                    c4.x + 10.0,
+                    c4_x + 10.0,
                     row_rect.y,
                     (c4.width - 14.0).max(4.0),
                     row_rect.height,
@@ -1123,9 +1490,10 @@ impl VirtualGrid {
 
             // 5: ETA
             let c5 = self.col_rects[5];
-            if c5.x < viewport.right() {
+            let c5_x = c5.x - sx;
+            if c5_x < content_right && c5_x + c5.width > viewport.x {
                 let cell = RectF::new(
-                    c5.x + 10.0,
+                    c5_x + 10.0,
                     row_rect.y,
                     (c5.width - 14.0).max(4.0),
                     row_rect.height,
@@ -1144,9 +1512,10 @@ impl VirtualGrid {
 
             // 6: STATUS (plain bold semantic colored word, zero pill box)
             let c6 = self.col_rects[6];
-            if c6.x < viewport.right() {
+            let c6_x = c6.x - sx;
+            if c6_x < content_right && c6_x + c6.width > viewport.x {
                 let cell = RectF::new(
-                    c6.x + 10.0,
+                    c6_x + 10.0,
                     row_rect.y,
                     (c6.width - 14.0).max(4.0),
                     row_rect.height,
@@ -1170,34 +1539,84 @@ impl VirtualGrid {
                 );
             }
 
-            // 7: DATE ADDED
+            // 7: DATE ADDED (falls back to `last_try_date` when `date_added` is blank)
             let c7 = self.col_rects[7];
-            if c7.x < viewport.right() {
+            let c7_x = c7.x - sx;
+            if c7_x < content_right && c7_x + c7.width > viewport.x {
                 let cell = RectF::new(
-                    c7.x + 10.0,
+                    c7_x + 10.0,
                     row_rect.y,
                     (c7.width - 14.0).max(4.0),
                     row_rect.height,
                 );
-                let date_slice = compact_date_slice(&row.date_added);
+                let raw_date = if row.date_added.trim().is_empty() {
+                    row.last_try_date.as_str()
+                } else {
+                    row.date_added.as_str()
+                };
+                let date_slice = compact_date_slice(raw_date);
                 draw_list.draw_text(cell, date_slice, text_regular, ColorToken::GridHeaderText);
             }
         }
 
         // Full-height vertical column gridlines across entire body (including empty area)
         for col_rect in &self.col_rects {
-            if col_rect.right() - 0.5 >= viewport.right() {
+            let line_x = col_rect.right() - sx - 0.5;
+            if line_x <= viewport.x {
+                continue;
+            }
+            if line_x >= content_right {
                 break;
             }
             draw_list.draw_line(
-                PointF::new(col_rect.right() - 0.5, self.body_rect.y),
-                PointF::new(col_rect.right() - 0.5, self.body_rect.bottom()),
+                PointF::new(line_x, body_clip.y),
+                PointF::new(line_x, body_clip.bottom()),
                 1.0,
                 ColorToken::GridVerticalDivider,
             );
         }
 
         draw_list.pop_clip();
+
+        // Visible & draggable vertical scrollbar
+        if let Some((track, thumb)) = v_sb {
+            draw_list.fill_rect(track, ColorToken::TabStripCanvas);
+            draw_list.draw_line(
+                PointF::new(track.x, track.y),
+                PointF::new(track.x, track.bottom()),
+                1.0,
+                ColorToken::GridHeaderBorder,
+            );
+            draw_list.fill_rounded_rect(
+                thumb,
+                3.0,
+                if self.dragging_vscroll.is_some() {
+                    ColorToken::AccentPrimary
+                } else {
+                    ColorToken::SectionDivider
+                },
+            );
+        }
+
+        // Visible & draggable horizontal scrollbar
+        if let Some((track, thumb)) = h_sb {
+            draw_list.fill_rect(track, ColorToken::TabStripCanvas);
+            draw_list.draw_line(
+                PointF::new(track.x, track.y),
+                PointF::new(track.right(), track.y),
+                1.0,
+                ColorToken::GridHeaderBorder,
+            );
+            draw_list.fill_rounded_rect(
+                thumb,
+                3.0,
+                if self.dragging_hscroll.is_some() {
+                    ColorToken::AccentPrimary
+                } else {
+                    ColorToken::SectionDivider
+                },
+            );
+        }
     }
 
     pub fn uia_nodes(&self, rows: &[DownloadRowView], viewport: RectF) -> Vec<UiaNodeInfo> {
@@ -1317,6 +1736,13 @@ fn compare_rows(
     idx_a: usize,
     idx_b: usize,
 ) -> Ordering {
+    fn eff_date(row: &DownloadRowView) -> &str {
+        if row.date_added.trim().is_empty() {
+            row.last_try_date.as_str()
+        } else {
+            row.date_added.as_str()
+        }
+    }
     let ord = match col {
         GridColumnId::Index => idx_a.cmp(&idx_b),
         GridColumnId::FileName => cmp_ascii_ci(&a.file_name, &b.file_name),
@@ -1325,10 +1751,39 @@ fn compare_rows(
         GridColumnId::Speed => a.speed_bps.total_cmp(&b.speed_bps),
         GridColumnId::TimeLeft => a.eta_seconds.cmp(&b.eta_seconds),
         GridColumnId::Status => a.status.code().cmp(&b.status.code()),
-        GridColumnId::Added => a.date_added.cmp(&b.date_added),
+        GridColumnId::Added => eff_date(a).cmp(eff_date(b)),
     };
     let oriented = if ascending { ord } else { ord.reverse() };
     oriented.then_with(|| idx_a.cmp(&idx_b))
+}
+
+/// Case-insensitive substring search matching `file_name`, `url`, `category_name`, `queue_name`,
+/// `save_directory`, `description`, and `referer` (matching `MHSdownloaD` `MatchesShihabTreeAndSearch`).
+pub fn row_matches_search(row: &DownloadRowView, query: &str) -> bool {
+    row_matches_search_with_meta(row, query, &row.description, &row.referer)
+}
+
+/// Case-insensitive substring search matching [`DownloadRowView`] fields plus explicit `description`
+/// and `referer` overrides.
+pub fn row_matches_search_with_meta(
+    row: &DownloadRowView,
+    query: &str,
+    description: &str,
+    referer: &str,
+) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    row.file_name.to_ascii_lowercase().contains(&q)
+        || row.url.to_ascii_lowercase().contains(&q)
+        || row.category_name.to_ascii_lowercase().contains(&q)
+        || row.queue_name.to_ascii_lowercase().contains(&q)
+        || row.save_directory.to_ascii_lowercase().contains(&q)
+        || row.description.to_ascii_lowercase().contains(&q)
+        || row.referer.to_ascii_lowercase().contains(&q)
+        || description.to_ascii_lowercase().contains(&q)
+        || referer.to_ascii_lowercase().contains(&q)
 }
 
 struct FmtBytes(i64);
@@ -2206,4 +2661,118 @@ impl SingleComImpl<IDropTarget> for GridDropTarget {
         DragLeave: drop_target_drag_leave,
         Drop: drop_target_drop,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mhs_storage::ThemeRegistry;
+
+    fn sample_row(id: &str, name: &str, date_added: &str, last_try: &str) -> DownloadRowView {
+        DownloadRowView {
+            id: id.to_string(),
+            file_name: name.to_string(),
+            url: format!("https://example.com/{name}"),
+            save_directory: "C:\\Downloads".to_string(),
+            category_name: "General".to_string(),
+            queue_name: String::new(),
+            status: DownloadStatus::Paused,
+            status_text: "Paused".to_string(),
+            total_bytes: 1024,
+            downloaded_bytes: 512,
+            percent: 50.0,
+            speed_bps: 0.0,
+            eta_seconds: 0,
+            date_added: date_added.to_string(),
+            last_try_date: last_try.to_string(),
+            checksum_status: String::new(),
+            expected_checksum: String::new(),
+            computed_checksum: String::new(),
+            sha256_hex: String::new(),
+            is_active: false,
+            is_private: false,
+            is_hls: false,
+            is_torrent: false,
+            is_ytdlp: false,
+            is_gallery: false,
+            resume_supported: true,
+            max_connections: 8,
+            use_item_speed_limit: false,
+            item_speed_limit_kb: 0,
+            server_ip: String::new(),
+            server_country_code: String::new(),
+            torrent_uploaded_bytes: 0,
+            torrent_upload_speed_bps: 0.0,
+            torrent_active_peers: 0,
+            torrent_listen_port: 0,
+            active_workers: 0,
+            segments: Vec::new(),
+            torrent_pieces: Vec::new(),
+            referer: "https://origin.test/ref-token".to_string(),
+            description: "release notes archive".to_string(),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            archive_password: String::new(),
+            etag: String::new(),
+            etag_host: String::new(),
+            auto_extract: false,
+            bypass_debrid: false,
+            show_complete_dialog: true,
+            open_when_complete: false,
+            exit_app_on_complete: false,
+            deferred_rename_target: String::new(),
+            speed_limit_kbps: 0,
+            torrent_files: Vec::new(),
+            torrent_peers: Vec::new(),
+            torrent_trackers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn grid_preserves_selection_by_row_id_and_supports_divider_drag_and_scrollbars() {
+        let mut grid = VirtualGrid::new_newest_first();
+        let rows = vec![
+            sample_row("a", "alpha.bin", "", "2026-01-05"),
+            sample_row("b", "beta.bin", "2026-01-06", ""),
+            sample_row("c", "gamma.bin", "2026-01-07", ""),
+        ];
+        grid.sync_rows(&rows);
+        // Newest-first puts row "c" (idx 2) at visual row 0
+        assert_eq!(grid.visual_to_data_index(0), Some(2));
+        grid.click_row(0, GridKeyModifiers::default(), rows.len());
+        assert_eq!(grid.selected_count(), 1);
+
+        // Insert a new row "d" at the end — selection on "c" must survive!
+        let mut rows2 = rows.clone();
+        rows2.push(sample_row("d", "delta.bin", "2026-01-08", ""));
+        grid.sync_rows(&rows2);
+        assert_eq!(grid.selected_count(), 1);
+        assert!(grid.is_data_row_selected(2));
+
+        // Wide viewport renders all 4 rows and Date Added (`last_try_date` fallback for row "a")
+        let wide_vp = RectF::new(0.0, 0.0, 1200.0, 260.0);
+        let mut dl = DrawList::new();
+        let pal =
+            ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+        grid.build_draw_list(&rows2, wide_vp, &pal, &mut dl);
+        assert!(dl.contains_text("2026-01-05")); // last_try_date fallback
+
+        // Narrow/short viewport shows both H & V scrollbars and supports divider drag
+        let vp = RectF::new(0.0, 0.0, 600.0, 120.0);
+        dl.clear();
+        grid.build_draw_list(&rows2, vp, &pal, &mut dl);
+        assert!(grid.horizontal_scrollbar_rects(rows2.len(), vp).is_some());
+        assert!(grid.vertical_scrollbar_rects(rows2.len(), vp).is_some());
+
+        let old_w = grid.columns()[0].width;
+        assert!(grid.handle_pointer_down(old_w, 10.0, vp, rows2.len()));
+        assert!(grid.is_resizing_column());
+        assert!(grid.handle_pointer_move(old_w + 18.0, 10.0, vp, rows2.len()));
+        assert!(grid.columns()[0].width > old_w);
+        assert!(grid.handle_pointer_up());
+
+        assert!(row_matches_search(&rows[0], "ref-token"));
+        assert!(row_matches_search(&rows[0], "release notes"));
+        assert!(!row_matches_search(&rows[0], "unmatched-xyz"));
+    }
 }

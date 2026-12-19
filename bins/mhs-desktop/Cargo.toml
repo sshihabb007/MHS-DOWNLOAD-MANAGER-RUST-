@@ -17,6 +17,7 @@ torrent = ["mhs-app/torrent"]
 mhs-core.workspace = true
 mhs-win32.workspace = true
 mhs-storage.workspace = true
+mhs-media.workspace = true
 mhs-app.workspace = true
 mhs-servers.workspace = true
 mhs-ui = { workspace = true, optional = true }

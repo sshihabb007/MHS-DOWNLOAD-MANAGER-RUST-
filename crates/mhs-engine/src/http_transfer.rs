@@ -45,7 +45,6 @@ const DEFAULT_SLOW_SHED_MS: u64 = 4000;
 const SLOW_PEAK_THRESHOLD_BPS: u64 = 65_536;
 const RESUME_OVERLAP_BYTES: usize = 64;
 const MAX_TRANSIENT_RETRIES: usize = 3;
-const GLOBAL_LIMITER_MIN_FLOOR_BPS: u64 = 8_192;
 const ITEM_LIMITER_MIN_FLOOR_BPS: u64 = 4_096;
 const BROWSER_SW_VIRTUAL_DOWNLOAD_404_MSG: &str = "Browser Service Worker virtual download (e.g. WeTransfer local-bartender) cannot be downloaded externally; please download it directly in your browser.";
 
@@ -273,22 +272,31 @@ impl DynamicSegmentEngine {
         relay_hub: Arc<BrowserRelayHub>,
     ) -> Self {
         let cfg = policy.config_snapshot();
-        let initial_bps = if cfg.global_speed_limiter_enabled && cfg.global_speed_limit_kb > 0 {
-            (cfg.global_speed_limit_kb as u64).saturating_mul(1024)
-        } else {
-            0
-        };
+        let limiter = crate::global_limiter_from_config(&cfg);
+        Self::with_global_limiter(policy, disk_pool, relay_hub, limiter)
+    }
+
+    pub fn with_global_limiter(
+        policy: Arc<NetworkPolicyManager>,
+        disk_pool: Arc<OverlappedDiskPool>,
+        relay_hub: Arc<BrowserRelayHub>,
+        global_limiter: Arc<GcraLimiter>,
+    ) -> Self {
         let http_client = MhsHttpClient::new(policy.clone());
         Self {
             policy,
             http_client,
             disk_pool,
             relay_hub,
-            global_limiter: Arc::new(GcraLimiter::new(initial_bps, GLOBAL_LIMITER_MIN_FLOOR_BPS)),
+            global_limiter,
             host_throttle: Arc::new(Mutex::new(HashMap::new())),
             ttfb_preempt_timeout: Duration::from_millis(DEFAULT_TTFB_PREEMPT_MS),
             slow_shed_timeout: Duration::from_millis(DEFAULT_SLOW_SHED_MS),
         }
+    }
+
+    pub fn global_limiter(&self) -> &Arc<GcraLimiter> {
+        &self.global_limiter
     }
 
     /// Overrides TTFB preemption (`3000ms`) and slow-connection shedding (`4000ms`) timers.
@@ -460,13 +468,20 @@ impl DynamicSegmentEngine {
             )));
         }
 
+        let staging_dir = crate::resolve_staging_dir(&cfg, &save_dir);
         let default_part_name = format!("{safe_name}.mhs.part");
         let raw_part = if item.part_file_path.trim().is_empty() {
             default_part_name.as_str()
         } else {
             item.part_file_path.trim()
         };
-        let part_path = resolve_part_file_strictly_under_dir(&save_dir, raw_part, &safe_name)?;
+        let part_path = if !item.part_file_path.trim().is_empty() {
+            resolve_part_file_strictly_under_dir(&staging_dir, raw_part, &safe_name).or_else(
+                |_| resolve_part_file_strictly_under_dir(&save_dir, raw_part, &safe_name),
+            )?
+        } else {
+            resolve_part_file_strictly_under_dir(&staging_dir, raw_part, &safe_name)?
+        };
         if has_reparse_point_in_path(&part_path) {
             return Err(MhsError::PathUnsafe(format!(
                 "unsafe NTFS reparse point in .mhs.part path: {}",
@@ -2539,8 +2554,33 @@ pub(crate) fn finalize_move(part_path: &Path, target_path: &Path) -> MhsResult<(
             )));
         }
     }
-    if part_path != target_path {
-        move_file_atomic(part_path, target_path).map_err(map_win32)?;
+    if part_path != target_path
+        && let Err(err) = move_file_atomic(part_path, target_path)
+    {
+        let is_cross_volume = matches!(&err, mhs_win32::Win32Error::Win32 { code: 17, .. })
+            || matches!(
+                &err,
+                mhs_win32::Win32Error::Io { source, .. } if source.raw_os_error() == Some(17)
+            );
+        if is_cross_volume {
+            let copy_tmp = target_path.with_extension(format!(
+                "mhs-move-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            if has_reparse_point_in_path(&copy_tmp) {
+                return Err(MhsError::PathUnsafe(
+                    "unsafe NTFS reparse point on cross-volume move temp path".into(),
+                ));
+            }
+            std::fs::copy(part_path, &copy_tmp)?;
+            if let Err(move_err) = move_file_atomic(&copy_tmp, target_path) {
+                let _ = std::fs::remove_file(&copy_tmp);
+                return Err(map_win32(move_err));
+            }
+            let _ = std::fs::remove_file(part_path);
+        } else {
+            return Err(map_win32(err));
+        }
     }
     Ok(())
 }

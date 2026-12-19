@@ -141,6 +141,23 @@ fn sample_row(id: &str, status: DownloadStatus, is_torrent: bool) -> DownloadRow
             },
         ],
         torrent_pieces: Vec::new(),
+        referer: String::new(),
+        description: String::new(),
+        auth_user: String::new(),
+        auth_password: String::new(),
+        archive_password: String::new(),
+        etag: String::new(),
+        etag_host: String::new(),
+        auto_extract: false,
+        bypass_debrid: false,
+        show_complete_dialog: true,
+        open_when_complete: false,
+        exit_app_on_complete: false,
+        deferred_rename_target: String::new(),
+        speed_limit_kbps: 0,
+        torrent_files: Vec::new(),
+        torrent_peers: Vec::new(),
+        torrent_trackers: Vec::new(),
     }
 }
 
@@ -243,10 +260,7 @@ fn options_11_tabs_and_7_submodals_cancel_rollback_and_apply() {
         dlg.browsers_clb.items[0],
         ("Apple Safari".to_string(), false)
     );
-    assert_eq!(
-        dlg.browsers_clb.items[1],
-        ("Arc Browser".to_string(), false)
-    );
+    assert_eq!(dlg.browsers_clb.items[1], ("Arc Browser".to_string(), true));
     assert_eq!(
         dlg.browsers_clb.items[2],
         ("Brave Browser".to_string(), true)
@@ -1401,16 +1415,14 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
-    // Advance from Connection (4) to Proxy / Socks (5)
-    assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
-    let prx_btn = ctrl
+    // Open HostLimits sub-modal on Connection tab (tab 4), type host, verify Escape closes ONLY sub-modal
+    let hl_btn = ctrl
         .router
-        .find_hit_rect("opt_sub:ProxyBypass")
-        .expect("ProxyBypass sub-modal button on Proxy / Socks tab (tab 5)")
+        .find_hit_rect("opt_sub:HostLimits")
+        .expect("HostLimits sub-modal button on Connection tab (tab 4)")
         .center();
-    assert!(ctrl.handle_left_click_with_clipboard(prx_btn.x, prx_btn.y, mods, &cfg, &mut clip));
-    // Sub-modal input should be focused automatically: type PAC URL, press Escape closes ONLY sub-modal
-    for ch in "https://corp.example.com/proxy.pac".chars() {
+    assert!(ctrl.handle_left_click_with_clipboard(hl_btn.x, hl_btn.y, mods, &cfg, &mut clip));
+    for ch in "cdn.example.com".chars() {
         assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
     }
     assert!(ctrl.handle_key_down_with_clipboard(0x1B, mods, false, &cfg, &mut clip));
@@ -1418,6 +1430,24 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         ctrl.router.is_open(),
         "Escape inside sub-modal must close only sub-modal, keeping OptionsDialog open"
     );
+
+    // Advance from Connection (4) to Proxy / Socks (5) and edit inline PAC script URL directly
+    assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    let pac_center = ctrl
+        .router
+        .find_hit_rect("opt_prx_pac")
+        .expect("inline opt_prx_pac TextInput on Proxy / Socks tab (tab 5)")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        pac_center.x,
+        pac_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    for ch in "https://corp.example.com/proxy.pac".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
     let cancel_center = ctrl
         .router
         .find_hit_rect("opt_cancel")
@@ -1627,7 +1657,7 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     ));
     assert!(matches!(
         ctrl.pending_commands.as_slice(),
-        [EngineCommand::Pause { target }] if target == "prog-live"
+        [EngineCommand::StopLiveRecording { target }] if target == "prog-live"
     ));
     ctrl.pending_commands.clear();
     let unit_btn = ctrl
@@ -1675,8 +1705,15 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &mut clip
     ));
     assert!(!ctrl.router.is_open());
+    assert!(
+        ctrl.pending_commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::SetItemSpeedLimit { id, .. } if id == "prog-live")),
+        "dragging prog_speed_slider must emit EngineCommand::SetItemSpeedLimit for prog-live"
+    );
+    ctrl.pending_commands.clear();
 
-    // 9. OptionsDialog: navigate to SitesLogins (tab 6), open SiteLogin sub-modal & save login_ok,
+    // 9. OptionsDialog: navigate to SitesLogins (tab 6), add inline site login,
     // return to General (tab 0), pick UI Scale 125% & Speed Unit Mbps from open_upward dropdowns,
     // click opt_ok -> emits UpdateConfig + updates MainWindowController.speed_unit!
     ctrl.router.open(DialogId::Options, &cfg, None);
@@ -1690,18 +1727,12 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     for _ in 0..6 {
         assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
     }
-    let add_login_btn = ctrl
+    let srv_inp = ctrl
         .router
-        .find_hit_rect("opt_sub:SiteLogin")
-        .expect("opt_sub:SiteLogin on Sites Logins tab (tab 6)")
+        .find_hit_rect("opt_login_srv")
+        .expect("opt_login_srv on Sites Logins tab (tab 6)")
         .center();
-    assert!(ctrl.handle_left_click_with_clipboard(
-        add_login_btn.x,
-        add_login_btn.y,
-        mods,
-        &cfg,
-        &mut clip
-    ));
+    assert!(ctrl.handle_left_click_with_clipboard(srv_inp.x, srv_inp.y, mods, &cfg, &mut clip));
     for ch in "dl.example.org".chars() {
         assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
     }
@@ -1709,21 +1740,30 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     for ch in "alice".chars() {
         assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
     }
-    let login_ok = ctrl
+    let login_add = ctrl
         .router
-        .find_hit_rect("login_ok")
-        .expect("login_ok hitbox")
+        .find_hit_rect("opt_add_login_quick")
+        .expect("opt_add_login_quick hitbox")
         .center();
-    assert!(ctrl.handle_left_click_with_clipboard(login_ok.x, login_ok.y, mods, &cfg, &mut clip));
+    assert!(ctrl.handle_left_click_with_clipboard(login_add.x, login_add.y, mods, &cfg, &mut clip));
     assert!(
         ctrl.router.is_open(),
-        "OptionsDialog stays open after login_ok"
+        "OptionsDialog stays open after adding site login"
     );
 
-    // Return from SitesLogins (6) to General (0) via 6 VK_LEFT steps
-    for _ in 0..6 {
-        assert!(ctrl.handle_key_down_with_clipboard(0x25, mods, false, &cfg, &mut clip));
-    }
+    // Return from SitesLogins (6) to General (0) by clicking General tab in the top row of multiline tab strip
+    assert!(ctrl.handle_left_click_with_clipboard(
+        opt_tabs.x + 28.0,
+        opt_tabs.y + 12.0,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert_eq!(
+        ctrl.router.active_options().map(|d| d.active_tab()),
+        Some(OptionsTab::General)
+    );
+
     let scale_dd = ctrl
         .router
         .find_hit_rect("opt_gen_scale")
@@ -1735,10 +1775,15 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
-    // UI Scale popup opens upward (5 items * 24 DIP + 4 = 124 DIP tall): item 1 ("125%") is at dd.y - 88
+    // UI Scale popup opens upward (["80%", "100%", "125%", "150%", "175%", "200%"]): item 2 is "125%"
+    let scale_list = ctrl
+        .router
+        .active_options()
+        .and_then(|d| d.scale_dropdown.option_list_rect(scale_dd))
+        .expect("open opt_gen_scale popup rect");
     assert!(ctrl.handle_left_click_with_clipboard(
-        scale_dd.center().x,
-        scale_dd.y - 88.0,
+        scale_list.x + 12.0,
+        scale_list.y + 2.0 + 2.0 * 24.0 + 12.0,
         mods,
         &cfg,
         &mut clip
@@ -1755,16 +1800,20 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
-    // Speed Unit popup opens upward (2 items * 24 DIP + 4 = 52 DIP tall): item 1 ("Mbps (Bits/sec)") is at dd.y - 16
+    let speed_list = ctrl
+        .router
+        .active_options()
+        .and_then(|d| d.speed_unit_dropdown.option_list_rect(speed_dd))
+        .expect("open opt_gen_speed_unit popup rect");
     assert!(ctrl.handle_left_click_with_clipboard(
-        speed_dd.center().x,
-        speed_dd.y - 16.0,
+        speed_list.x + 12.0,
+        speed_list.y + 2.0 + 24.0 + 12.0,
         mods,
         &cfg,
         &mut clip
     ));
 
-    // Language upward dropdown (14 items * 21.0 + 4 = 298.0 tall): item 1 ("bn - ...") sits at dd.y - 266.5
+    // Language upward dropdown: item 1 ("bn - ...")
     let lang_dd = ctrl
         .router
         .find_hit_rect("opt_gen_lang")
@@ -1776,19 +1825,24 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
+    let lang_list = ctrl
+        .router
+        .active_options()
+        .and_then(|d| d.lang_dropdown.option_list_rect(lang_dd))
+        .expect("open opt_gen_lang popup rect");
     assert!(ctrl.handle_left_click_with_clipboard(
-        lang_dd.center().x,
-        lang_dd.y - 266.5,
+        lang_list.x + 12.0,
+        lang_list.y + 2.0 + 21.0 + 10.5,
         mods,
         &cfg,
         &mut clip
     ));
 
-    // AddBrowser sub-modal adds custom .exe into CheckedListBox + draft on addbr_ok
+    // Add browser button triggers native file browse and adds custom .exe into CheckedListBox + draft
     let add_br_btn = ctrl
         .router
-        .find_hit_rect("opt_sub:AddBrowser")
-        .expect("opt_sub:AddBrowser button on General tab")
+        .find_hit_rect("opt_browse_add_browser")
+        .expect("opt_browse_add_browser button on General tab")
         .center();
     assert!(ctrl.handle_left_click_with_clipboard(
         add_br_btn.x,
@@ -1797,15 +1851,10 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
         &cfg,
         &mut clip
     ));
-    for ch in r"C:\Apps\custom-fox.exe".chars() {
-        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
-    }
-    let addbr_ok = ctrl
-        .router
-        .find_hit_rect("addbr_ok")
-        .expect("addbr_ok hitbox")
-        .center();
-    assert!(ctrl.handle_left_click_with_clipboard(addbr_ok.x, addbr_ok.y, mods, &cfg, &mut clip));
+    assert!(
+        ctrl.router
+            .apply_browse_file_result("opt_add_browser", r"C:\Apps\custom-fox.exe")
+    );
     assert!(ctrl.router.is_open());
 
     // Hover state updates cleanly on tab strip and CheckedListBox without false repeats
@@ -1983,7 +2032,7 @@ fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
     ctrl.pending_commands.clear();
     ctrl.router.close();
 
-    // 2. Registration "reg_upd" emits TriggerUpdateCheck + OpenUpdater and closes dialog
+    // 2. Registration "reg_upd" emits CheckForUpdates { force: true } + OpenUpdater and closes dialog
     ctrl.router.open(DialogId::Registration, &cfg, None);
     dl.clear();
     ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
@@ -1998,7 +2047,7 @@ fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
     assert!(matches!(
         ctrl.pending_commands.as_slice(),
         [
-            EngineCommand::TriggerUpdateCheck,
+            EngineCommand::CheckForUpdates { force: true },
             EngineCommand::OpenUpdater
         ]
     ));
@@ -2701,6 +2750,7 @@ fn v124_standalone_popup_dialogs_and_metadata_preservation() {
         ],
         start_immediately: false,
         incognito: true,
+        save_directory: None,
     });
     assert_eq!(batch_dlg.selected_count(), 1);
     assert!(batch_dlg.incognito);
@@ -2879,6 +2929,7 @@ fn real_win32_standalone_popup_manager_handle_soak_and_chrome_config() {
                 }],
                 start_immediately: false,
                 incognito: false,
+                save_directory: None,
             },
             &cfg,
         );
@@ -3074,4 +3125,801 @@ fn options_dialog_dial_up_vpn_private_lan_toggle_roundtrips_via_click_and_keyboa
         }
         other => panic!("expected single EngineCommand::UpdateConfig, got {other:?}"),
     }
+}
+
+#[test]
+fn ui_scale_125_and_150_layout_and_hit_test_alignment() {
+    use mhs_ui::{DEFAULT_DPI, RibbonActionId, RibbonHit};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    let reg = ThemeRegistry::default();
+    let snap = UiSnapshot {
+        items: vec![sample_row("scale-1", DownloadStatus::Downloading, false)],
+        ..UiSnapshot::default()
+    };
+    let mods = GridKeyModifiers::default();
+
+    // 1. Controller layout + hit-test round-trip at 100%, 125%, and 150% UI scale.
+    for scale_pct in [100i32, 125, 150] {
+        let cfg = AppConfig {
+            ui_scale_percent: scale_pct,
+            ..Default::default()
+        };
+        let initial_clip_mon = cfg.monitor_clipboard;
+        let palette = ThemePaletteRuntime::from_registry(&reg, "Obsidian Dark", scale_pct);
+        assert_eq!(palette.scale_percent(), scale_pct);
+        let expected_scale = scale_pct as f32 / 100.0;
+        assert!(
+            (palette.scale_factor() - expected_scale).abs() < 1e-6,
+            "scale_factor mismatch at {scale_pct}%"
+        );
+
+        let dip_bounds = mhs_ui::RectF::new(
+            0.0,
+            0.0,
+            (1280.0 / expected_scale).max(160.0),
+            (900.0 / expected_scale).max(120.0),
+        );
+        let mut ctrl = MainWindowController::new(&cfg);
+        let mut dl = DrawList::new();
+        let mut clip = MemoryClipboard::default();
+
+        ctrl.build_draw_list(dip_bounds, &snap, &palette, &mut dl)
+            .expect("main window draw list at scaled viewport");
+        let opt_ribbon = ctrl
+            .ribbon
+            .hitboxes()
+            .iter()
+            .find(|h| h.tag == RibbonHit::Primary(RibbonActionId::Options))
+            .expect("Options ribbon button hitbox at scaled viewport")
+            .rect;
+        assert!(
+            opt_ribbon.x >= 0.0
+                && opt_ribbon.right() <= dip_bounds.right() + 0.5
+                && opt_ribbon.y >= 0.0
+                && opt_ribbon.bottom() <= dip_bounds.bottom(),
+            "Options ribbon hit {opt_ribbon:?} must lie within scaled dip_bounds {dip_bounds:?} at {scale_pct}%"
+        );
+
+        let rc = opt_ribbon.center();
+        assert!(ctrl.handle_left_click_with_clipboard(rc.x, rc.y, mods, &cfg, &mut clip));
+        assert_eq!(ctrl.router.active_id(), Some(DialogId::Options));
+
+        dl.clear();
+        ctrl.build_draw_list(dip_bounds, &snap, &palette, &mut dl)
+            .expect("options dialog draw list at scaled viewport");
+        let tog_rect = ctrl
+            .router
+            .find_hit_rect("opt_tog:monitor_clipboard")
+            .expect("opt_tog:monitor_clipboard hitbox at scaled viewport");
+        let ok_rect = ctrl
+            .router
+            .find_hit_rect("opt_ok")
+            .expect("opt_ok hitbox at scaled viewport");
+        assert!(
+            tog_rect.bottom() < ok_rect.y,
+            "Options content hit ({tog_rect:?}) must stay strictly above footer OK ({ok_rect:?}) at {scale_pct}%"
+        );
+
+        let tc = tog_rect.center();
+        assert!(ctrl.handle_left_click_with_clipboard(tc.x, tc.y, mods, &cfg, &mut clip));
+        let okc = ok_rect.center();
+        assert!(ctrl.handle_left_click_with_clipboard(okc.x, okc.y, mods, &cfg, &mut clip));
+        assert!(!ctrl.router.is_open());
+        assert!(
+            ctrl.pending_commands.iter().any(|cmd| matches!(
+                cmd,
+                EngineCommand::UpdateConfig(updated) if updated.monitor_clipboard == !initial_clip_mon
+            )),
+            "clicking opt_tog:monitor_clipboard + opt_ok at {scale_pct}% must emit toggled UpdateConfig"
+        );
+    }
+
+    // 2. Real Win32 hidden MainWindow physical-px <-> scaled-DIP hit alignment at 125% & 150%.
+    let _guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = AppConfig {
+        ui_scale_percent: 125,
+        ..Default::default()
+    };
+    let init_palette = ThemePaletteRuntime::from_registry(&reg, "Obsidian Dark", 125);
+    let win_cfg = MainWindowConfig {
+        visible: false,
+        prefer_warp: true,
+        enable_tray: false,
+        enable_drop_target: false,
+        width_dip: 1280.0,
+        height_dip: 900.0,
+        ..Default::default()
+    };
+    let mut win = MainWindow::new(win_cfg, &cfg, init_palette).expect("create hidden MainWindow");
+
+    for scale_pct in [125i32, 150] {
+        cfg.ui_scale_percent = scale_pct;
+        let expected_mon = !cfg.monitor_clipboard;
+        let palette = ThemePaletteRuntime::from_registry(&reg, "Obsidian Dark", scale_pct);
+        win.apply_theme(palette.clone());
+        win.open_dialog(DialogId::Options, &cfg, None);
+        win.render_frame(&snap, &cfg)
+            .expect("render real hidden MainWindow at scaled UI");
+        let _ = win.drain_engine_commands();
+
+        let hwnd = win.hwnd();
+        let mut client_rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client_rc);
+        }
+        let client_w = (client_rc.right - client_rc.left).max(1) as f32;
+        let client_h = (client_rc.bottom - client_rc.top).max(1) as f32;
+        let raw_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+        let dpi = if raw_dpi >= 48.0 {
+            raw_dpi
+        } else {
+            DEFAULT_DPI
+        };
+        let combined_scale = (dpi / DEFAULT_DPI) * palette.scale_factor();
+        let dip_bounds = mhs_ui::RectF::new(
+            0.0,
+            0.0,
+            (client_w / combined_scale).max(160.0),
+            (client_h / combined_scale).max(120.0),
+        );
+
+        let mut mirror = MainWindowController::new(&cfg);
+        mirror.router.open(DialogId::Options, &cfg, None);
+        let mut mirror_dl = DrawList::new();
+        mirror
+            .build_draw_list(dip_bounds, &snap, &palette, &mut mirror_dl)
+            .unwrap();
+        let tog_dip = mirror
+            .router
+            .find_hit_rect("opt_tog:monitor_clipboard")
+            .expect("mirror toggle rect")
+            .center();
+        let ok_dip = mirror
+            .router
+            .find_hit_rect("opt_ok")
+            .expect("mirror ok rect")
+            .center();
+
+        let pack_lparam = |dip_x: f32, dip_y: f32| -> LPARAM {
+            let px_x = (dip_x * combined_scale).round().clamp(0.0, 32000.0) as u32;
+            let px_y = (dip_y * combined_scale).round().clamp(0.0, 32000.0) as u32;
+            LPARAM(((px_y << 16) | (px_x & 0xFFFF)) as isize)
+        };
+
+        for lp in [
+            pack_lparam(tog_dip.x, tog_dip.y),
+            pack_lparam(ok_dip.x, ok_dip.y),
+        ] {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+                let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+            }
+        }
+        pump_thread_messages();
+
+        let cmds = win.drain_engine_commands();
+        let updated_cfg = cmds.into_iter().find_map(|c| match c {
+            EngineCommand::UpdateConfig(u) => Some(u),
+            _ => None,
+        });
+        let updated = updated_cfg.unwrap_or_else(|| {
+            panic!(
+                "real Win32 WM_LBUTTONDOWN at {scale_pct}% (scale={combined_scale:.3}) must hit opt_tog + opt_ok and emit UpdateConfig"
+            )
+        });
+        assert_eq!(
+            updated.monitor_clipboard, expected_mon,
+            "real Win32 hit-test at {scale_pct}% must toggle monitor_clipboard cleanly"
+        );
+        cfg = updated.as_ref().clone();
+    }
+
+    drop(win);
+    pump_thread_messages();
+}
+
+#[test]
+fn options_all_11_tabs_zero_banner_footer_overlap_and_autoscroll() {
+    let cfg = AppConfig::default();
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+
+    // Representative bottom-most or key controls per tab (0..=10) to validate clipping and scroll reachability.
+    let tab_probe_controls: [(OptionsTab, &[&str]); 11] = [
+        (
+            OptionsTab::General,
+            &[
+                "opt_tog:monitor_clipboard",
+                "opt_gen_browsers",
+                "opt_restart_bridge",
+            ],
+        ),
+        (
+            OptionsTab::FileTypes,
+            &["opt_ft_types", "opt_ft_excl_sites", "opt_ft_min_kb"],
+        ),
+        (
+            OptionsTab::SaveTo,
+            &["opt_save_cat", "opt_save_tmp_dir", "opt_tog:server_time"],
+        ),
+        (
+            OptionsTab::Downloads,
+            &["opt_dl_theme", "opt_dl_av_exe", "opt_register_native"],
+        ),
+        (
+            OptionsTab::Connection,
+            &["opt_conn_max", "opt_conn_ua", "opt_tog:quota"],
+        ),
+        (
+            OptionsTab::ProxySocks,
+            &["opt_prx_host", "opt_prx_pac", "opt_prx_nextdns"],
+        ),
+        (
+            OptionsTab::SitesLogins,
+            &["opt_login_srv", "opt_add_login_quick"],
+        ),
+        (
+            OptionsTab::DialUpVpn,
+            &[
+                "opt_dial_conn",
+                "opt_dial_adapter",
+                "opt_tog:allow_private_lan",
+            ],
+        ),
+        (
+            OptionsTab::Sounds,
+            &["opt_snd_comp", "opt_play_snd_comp", "opt_play_snd_err"],
+        ),
+        (
+            OptionsTab::DebridVault,
+            &["opt_deb_prov", "opt_deb_save_quick", "opt_purge_vault"],
+        ),
+        (
+            OptionsTab::UpdatesP2p,
+            &["opt_p2p_port", "opt_check_updates", "opt_reset_skipped_ver"],
+        ),
+    ];
+
+    // Pass 1: Standard 680x560 dialog AND compact 680x420 viewport with active 26 DIP status banner.
+    for (label, bounds) in [
+        (
+            "standard 680x560",
+            mhs_ui::RectF::new(
+                0.0,
+                0.0,
+                OPTIONS_DIALOG_WIDTH_DIP,
+                OPTIONS_DIALOG_HEIGHT_DIP,
+            ),
+        ),
+        (
+            "compact 680x420",
+            mhs_ui::RectF::new(0.0, 0.0, 680.0, 420.0),
+        ),
+    ] {
+        let mut router = UiRouter::new();
+        router.open(DialogId::Options, &cfg, None);
+        if let Some(dlg) = router.active_options_mut() {
+            dlg.apply_side_effect_status(
+                "Status banner active: verifying zero overlap with tab page and footer".to_string(),
+                false,
+            );
+        }
+
+        let mut dl = DrawList::new();
+        for &(tab, controls) in &tab_probe_controls {
+            if let Some(dlg) = router.active_options_mut() {
+                dlg.select_tab(tab);
+            }
+            dl.clear();
+            router
+                .build_draw_list(bounds, &palette, &mut dl)
+                .expect("render options tab");
+            // Second pass settles measured content height & scrollbar geometry.
+            dl.clear();
+            router
+                .build_draw_list(bounds, &palette, &mut dl)
+                .expect("render options tab settled");
+
+            let ok_rect = router
+                .find_hit_rect("opt_ok")
+                .expect("opt_ok footer button");
+            let cancel_rect = router
+                .find_hit_rect("opt_cancel")
+                .expect("opt_cancel footer button");
+            let help_rect = router
+                .find_hit_rect("opt_help")
+                .expect("opt_help footer button");
+            assert!(
+                (ok_rect.y - cancel_rect.y).abs() < 1.0 && (ok_rect.y - help_rect.y).abs() < 1.0,
+                "footer buttons misaligned on {tab:?} ({label})"
+            );
+
+            // Banner strip occupies 26 DIP directly above the footer bar (footer top is above ok_rect.y).
+            let banner_ceiling_y = ok_rect.y - 26.0;
+            let mut visible_count = 0usize;
+            for &ctrl_id in controls {
+                if let Some(rect) = router.find_hit_rect(ctrl_id) {
+                    visible_count += 1;
+                    assert!(
+                        rect.bottom() <= banner_ceiling_y + 1.0,
+                        "{ctrl_id} on {tab:?} ({label}) bottom={} overlaps banner/footer ceiling={banner_ceiling_y}",
+                        rect.bottom()
+                    );
+                }
+            }
+            if visible_count == 0 {
+                // On compact viewports, tabs whose top area is a tall read-only table (e.g. SitesLogins)
+                // must engage AutoScroll so scrolling down brings their controls into hit bounds.
+                let max_scroll = router
+                    .active_options()
+                    .expect("expected OptionsDialog")
+                    .max_scroll_for_tab(tab);
+                assert!(
+                    max_scroll > 20.0,
+                    "if no top controls are visible on {tab:?} ({label}), AutoScroll must engage (max_scroll={max_scroll})"
+                );
+            }
+        }
+    }
+
+    // Pass 2: Verify AutoScroll engages on compact viewport (680x420) and scrolls bottom controls into hit bounds.
+    let compact = mhs_ui::RectF::new(0.0, 0.0, 680.0, 420.0);
+    let mut router = UiRouter::new();
+    router.open(DialogId::Options, &cfg, None);
+    let mut dl = DrawList::new();
+
+    for (tab, bottom_ctrl_id) in [
+        (OptionsTab::Downloads, "opt_register_native"),
+        (OptionsTab::Connection, "opt_tog:quota"),
+        (OptionsTab::ProxySocks, "opt_prx_nextdns"),
+        (OptionsTab::SitesLogins, "opt_add_login_quick"),
+        (OptionsTab::DialUpVpn, "opt_tog:allow_private_lan"),
+        (OptionsTab::DebridVault, "opt_purge_vault"),
+        (OptionsTab::UpdatesP2p, "opt_reset_skipped_ver"),
+    ] {
+        if let Some(dlg) = router.active_options_mut() {
+            dlg.select_tab(tab);
+            dlg.apply_side_effect_status("Banner active during scroll check".to_string(), false);
+        }
+        dl.clear();
+        router.build_draw_list(compact, &palette, &mut dl).unwrap();
+        dl.clear();
+        router.build_draw_list(compact, &palette, &mut dl).unwrap();
+
+        let max_scroll = router
+            .active_options()
+            .expect("expected OptionsDialog")
+            .max_scroll_for_tab(tab);
+        assert!(
+            max_scroll > 20.0,
+            "{tab:?} must report positive max_scroll on 680x420 viewport, got {max_scroll}"
+        );
+
+        // Scroll down via wheel over empty right margin of the page so page AutoScroll (not inner list) scrolls.
+        for _ in 0..8 {
+            assert!(router.handle_wheel_at(-2.0, compact.width - 30.0, compact.height * 0.5));
+        }
+        dl.clear();
+        router.build_draw_list(compact, &palette, &mut dl).unwrap();
+
+        let scrolled_y = router
+            .active_options()
+            .map_or(0.0, |dlg| dlg.scroll_offset_for_tab(tab));
+        assert!(
+            scrolled_y > 0.0,
+            "{tab:?} scroll_offset_for_tab must increase after downward wheel"
+        );
+
+        let ok_rect = router.find_hit_rect("opt_ok").expect("opt_ok");
+        let bottom_rect = router.find_hit_rect(bottom_ctrl_id).unwrap_or_else(|| {
+            panic!("{bottom_ctrl_id} on {tab:?} must be hit-testable after scrolling down")
+        });
+        assert!(
+            bottom_rect.bottom() <= ok_rect.y - 25.0,
+            "scrolled {bottom_ctrl_id} on {tab:?} bottom={} must stay strictly above banner+footer (ok_y={})",
+            bottom_rect.bottom(),
+            ok_rect.y
+        );
+
+        // Scroll back to top cleanly.
+        for _ in 0..12 {
+            let _ = router.handle_wheel_at(2.0, compact.width - 30.0, compact.height * 0.5);
+        }
+        let reset_y = router
+            .active_options()
+            .map_or(-1.0, |dlg| dlg.scroll_offset_for_tab(tab));
+        assert!(
+            reset_y.abs() < 0.01,
+            "{tab:?} scroll offset must return to 0.0 after upward wheel, got {reset_y}"
+        );
+    }
+}
+
+#[test]
+fn options_all_side_effects_and_browse_targets_end_to_end() {
+    use mhs_ui::windows::{
+        BROWSE_FILE_ADD_BROWSER, BROWSE_FILE_SOUND_COMPLETE, BROWSE_FILE_SOUND_ERROR,
+        BROWSE_FILE_VIRUS_SCANNER, BROWSE_FOLDER_CAT_DEFAULT, BROWSE_FOLDER_TEMP_DIR,
+    };
+
+    let cfg = AppConfig {
+        skipped_update_version: "9.9.9".to_string(),
+        ..Default::default()
+    };
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let bounds = mhs_ui::RectF::new(0.0, 0.0, 760.0, 640.0);
+
+    let mut router = UiRouter::new();
+    router.open(DialogId::Options, &cfg, None);
+    let mut dl = DrawList::new();
+    let mut clip = MemoryClipboard::default();
+
+    let click_control = |router: &mut UiRouter,
+                         dl: &mut DrawList,
+                         tab: OptionsTab,
+                         control_id: &str,
+                         cfg: &AppConfig,
+                         clip: &mut MemoryClipboard| {
+        if let Some(dlg) = router.active_options_mut()
+            && dlg.active_tab() != tab
+        {
+            dlg.select_tab(tab);
+        }
+        dl.clear();
+        router.build_draw_list(bounds, &palette, dl).unwrap();
+        dl.clear();
+        router.build_draw_list(bounds, &palette, dl).unwrap();
+        // If scrolled below fold, scroll down until hit rect appears.
+        let mut rect = router.find_hit_rect(control_id);
+        for _ in 0..8 {
+            if rect.is_some() {
+                break;
+            }
+            let _ = router.handle_wheel_at(-2.0, bounds.width - 30.0, bounds.height * 0.5);
+            dl.clear();
+            router.build_draw_list(bounds, &palette, dl).unwrap();
+            rect = router.find_hit_rect(control_id);
+        }
+        let c = rect
+            .unwrap_or_else(|| panic!("expected hitbox '{control_id}' on {tab:?}"))
+            .center();
+        router.handle_left_click(c.x, c.y, cfg, clip)
+    };
+
+    // --- Side effect 1: RestartBridge (Tab 0 General) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::General,
+        "opt_restart_bridge",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::RestartBridge)),
+        "opt_restart_bridge must emit EngineCommand::RestartBridge"
+    );
+
+    // --- Browse target 1: opt_add_browser (Tab 0 General) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::General,
+        "opt_browse_add_browser",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(
+        out.browse_file_target.as_ref().map(|(t, _, _)| t.as_str()),
+        Some(BROWSE_FILE_ADD_BROWSER)
+    );
+    assert!(router.apply_browse_file_result(BROWSE_FILE_ADD_BROWSER, r"C:\Browsers\MyBrowser.exe"));
+
+    // --- Browse target 2 & 3: opt_cat_folder & opt_tmp_dir (Tab 2 Save to) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::SaveTo,
+        "opt_browse_cat_folder",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(out.browse_folder_target, Some(BROWSE_FOLDER_CAT_DEFAULT));
+    assert!(router.apply_browse_result(BROWSE_FOLDER_CAT_DEFAULT, r"D:\Downloads\CustomCat"));
+
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::SaveTo,
+        "opt_browse_tmp_dir",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(out.browse_folder_target, Some(BROWSE_FOLDER_TEMP_DIR));
+    assert!(router.apply_browse_result(BROWSE_FOLDER_TEMP_DIR, r"D:\Temp\MhsTmp"));
+
+    // --- Browse target 4: opt_av_exe (Tab 3 Downloads) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Downloads,
+        "opt_browse_av_exe",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(
+        out.browse_file_target.as_ref().map(|(t, _, _)| t.as_str()),
+        Some(BROWSE_FILE_VIRUS_SCANNER)
+    );
+    assert!(router.apply_browse_file_result(
+        BROWSE_FILE_VIRUS_SCANNER,
+        r"C:\Program Files\Windows Defender\MpCmdRun.exe"
+    ));
+
+    // --- Side effect 2: RegisterNativeHost (Tab 3 Downloads) ---
+    let _ = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Downloads,
+        "opt_dl_native_ext_id",
+        &cfg,
+        &mut clip,
+    );
+    for ch in "abcdefghijklmnopabcdefghijklmnop".chars() {
+        let _ = router.handle_char(ch, &mut clip);
+    }
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Downloads,
+        "opt_register_native",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::RegisterNativeHost {
+                extension_id: Some(id),
+                ..
+            } if id == "abcdefghijklmnopabcdefghijklmnop"
+        )),
+        "opt_register_native must emit EngineCommand::RegisterNativeHost with typed extension_id"
+    );
+
+    // --- Browse targets 5 & 6 + Side effect 3: PreviewSound (Tab 8 Sounds) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Sounds,
+        "opt_browse_snd_comp",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(
+        out.browse_file_target.as_ref().map(|(t, _, _)| t.as_str()),
+        Some(BROWSE_FILE_SOUND_COMPLETE)
+    );
+    assert!(router.apply_browse_file_result(BROWSE_FILE_SOUND_COMPLETE, r"C:\Media\done.wav"));
+
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Sounds,
+        "opt_browse_snd_err",
+        &cfg,
+        &mut clip,
+    );
+    assert_eq!(
+        out.browse_file_target.as_ref().map(|(t, _, _)| t.as_str()),
+        Some(BROWSE_FILE_SOUND_ERROR)
+    );
+    assert!(router.apply_browse_file_result(BROWSE_FILE_SOUND_ERROR, r"C:\Media\err.wav"));
+
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Sounds,
+        "opt_play_snd_comp",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::PreviewSound {
+                wav_path: Some(p),
+                is_error: false
+            } if p == r"C:\Media\done.wav"
+        )),
+        "opt_play_snd_comp must emit PreviewSound(is_error: false) with browsed WAV path"
+    );
+
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::Sounds,
+        "opt_play_snd_err",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::PreviewSound {
+                wav_path: Some(p),
+                is_error: true
+            } if p == r"C:\Media\err.wav"
+        )),
+        "opt_play_snd_err must emit PreviewSound(is_error: true) with browsed WAV path"
+    );
+
+    // --- Side effect 4: VerifyDebrid (Tab 9 Debrid & Vault) ---
+    let _ = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::DebridVault,
+        "opt_deb_tok",
+        &cfg,
+        &mut clip,
+    );
+    for ch in "rd_live_token_123".chars() {
+        let _ = router.handle_char(ch, &mut clip);
+    }
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::DebridVault,
+        "opt_deb_save_quick",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::VerifyDebridAccount { api_token, .. } if api_token == "rd_live_token_123"
+        )),
+        "opt_deb_save_quick must emit VerifyDebridAccount"
+    );
+
+    // --- Side effect 5: PurgeVault with two-step confirmation (No cancels, Yes purges) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::DebridVault,
+        "opt_purge_vault",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands.is_empty(),
+        "first click on opt_purge_vault must open confirmation dialog without purging yet"
+    );
+    assert!(
+        router
+            .active_options()
+            .is_some_and(|d| d.is_purge_confirm_open() && !d.vault_was_purged())
+    );
+
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    let no_c = router
+        .find_hit_rect("opt_purge_confirm_no")
+        .expect("opt_purge_confirm_no hitbox")
+        .center();
+    let out = router.handle_left_click(no_c.x, no_c.y, &cfg, &mut clip);
+    assert!(out.commands.is_empty());
+    assert!(
+        router
+            .active_options()
+            .is_some_and(|d| !d.is_purge_confirm_open() && !d.vault_was_purged())
+    );
+
+    let _ = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::DebridVault,
+        "opt_purge_vault",
+        &cfg,
+        &mut clip,
+    );
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    let yes_c = router
+        .find_hit_rect("opt_purge_confirm_yes")
+        .expect("opt_purge_confirm_yes hitbox")
+        .center();
+    let out = router.handle_left_click(yes_c.x, yes_c.y, &cfg, &mut clip);
+    assert!(
+        out.commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::ForgetAllSignIns)),
+        "confirming opt_purge_confirm_yes must emit EngineCommand::ForgetAllSignIns"
+    );
+    assert!(
+        router
+            .active_options()
+            .is_some_and(|d| !d.is_purge_confirm_open() && d.vault_was_purged())
+    );
+
+    // --- Side effects 6 & 7: CheckForUpdates & ResetSkippedVersion (Tab 10 Updates & P2P) ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::UpdatesP2p,
+        "opt_check_updates",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CheckForUpdates { force: true })),
+        "opt_check_updates must emit EngineCommand::CheckForUpdates {{ force: true }}"
+    );
+
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::UpdatesP2p,
+        "opt_reset_skipped_ver",
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        out.commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::ResetSkippedVersion)),
+        "opt_reset_skipped_ver must emit EngineCommand::ResetSkippedVersion"
+    );
+
+    // --- Save via opt_ok and verify every browsed path + cleared skipped version persists into UpdateConfig ---
+    let out = click_control(
+        &mut router,
+        &mut dl,
+        OptionsTab::UpdatesP2p,
+        "opt_ok",
+        &cfg,
+        &mut clip,
+    );
+    assert!(out.closed);
+    let saved = out
+        .commands
+        .into_iter()
+        .find_map(|c| match c {
+            EngineCommand::UpdateConfig(u) => Some(u),
+            _ => None,
+        })
+        .expect("opt_ok must emit EngineCommand::UpdateConfig");
+    assert_eq!(saved.temporary_directory, r"D:\Temp\MhsTmp");
+    assert_eq!(
+        saved.virus_scanner_exe,
+        r"C:\Program Files\Windows Defender\MpCmdRun.exe"
+    );
+    assert_eq!(saved.sound_complete_wav, r"C:\Media\done.wav");
+    assert_eq!(saved.sound_error_wav, r"C:\Media\err.wav");
+    assert!(saved.skipped_update_version.is_empty());
+    assert!(
+        saved
+            .enabled_browsers_csv
+            .to_ascii_lowercase()
+            .contains("mybrowser"),
+        "browsed custom browser must persist in enabled_browsers_csv, got {:?}",
+        saved.enabled_browsers_csv
+    );
+    assert!(
+        saved
+            .categories
+            .iter()
+            .any(|c| c.default_folder == r"D:\Downloads\CustomCat"),
+        "browsed category default_folder must persist"
+    );
 }
