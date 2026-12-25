@@ -91,7 +91,7 @@ const SIDEBAR_WIDTH_DIP: f32 = 224.0;
 const FOOTER_HEIGHT_DIP: f32 = 38.0;
 const POPUP_ROW_HEIGHT_DIP: f32 = 26.0;
 const POPUP_SEP_HEIGHT_DIP: f32 = 9.0;
-const DEFAULT_UPDATE_REPO_SLUG: &str = "sshihabb007/MHS-DOWNLOAD-MANAGER";
+const DEFAULT_UPDATE_REPO_SLUG: &str = "sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-";
 
 /// Directive returned by [`MainWindowController`] indicating whether the 60 Hz active repaint timer
 /// must start, stop immediately (zero idle wakeups), or stay unchanged.
@@ -1604,7 +1604,15 @@ impl MainWindowController {
             if let Some(tab_idx) = initial_tab
                 && let Some(ActiveDialog::Options(dlg)) = self.router.active_dialog_mut()
             {
-                dlg.select_tab(OptionsTab::from_index(tab_idx));
+                let target_tab = OptionsTab::from_index(tab_idx);
+                dlg.select_tab(target_tab);
+                if target_tab == OptionsTab::UpdatesP2p && dlg.should_auto_fetch_releases() {
+                    dlg.mark_catalog_fetch_started();
+                    self.pending_commands
+                        .push(EngineCommand::FetchReleaseCatalog {
+                            include_prereleases: Some(dlg.draft.update_include_prereleases),
+                        });
+                }
             }
         }
     }
@@ -5281,6 +5289,9 @@ fn resolve_extension_dir() -> Option<PathBuf> {
 
 fn normalize_repo_slug(raw: &str) -> &str {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sshihabb007/MHS-DOWNLOAD-MANAGER") {
+        return DEFAULT_UPDATE_REPO_SLUG;
+    }
     let Some((owner, repo)) = trimmed.split_once('/') else {
         return DEFAULT_UPDATE_REPO_SLUG;
     };
@@ -5812,6 +5823,20 @@ impl MainWindow {
         let hwnd = {
             let mut st = self.inner.borrow_mut();
             st.controller.router.open_updater(info);
+            st.needs_render = true;
+            st.hwnd
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    pub fn open_updater_for_switch(&mut self, tag_name: &str, allow_reinstall: bool) {
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.controller
+                .router
+                .open_updater_for_switch(tag_name, allow_reinstall);
             st.needs_render = true;
             st.hwnd
         };

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// All 31 CLI subcommands supported by `mdm.exe --cli` and direct `args[0]` dispatch,
+/// All 34 CLI subcommands supported by `mdm.exe --cli` and direct `args[0]` dispatch,
 /// matching `ShihabCliParsedArguments` and `ShihabMcpAndCliHost.RunCliCommand`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CliSubcommand {
@@ -21,6 +21,9 @@ pub enum CliSubcommand {
     CheckUpdate,
     CheckUpdates,
     Update,
+    Versions,
+    SwitchVersion,
+    CleanUpdates,
     VideoInfo,
     PlaylistInfo,
     VideoGet,
@@ -37,7 +40,7 @@ pub enum CliSubcommand {
 }
 
 impl CliSubcommand {
-    /// Parses any of the 31 exact CLI subcommand tokens (including `--help` and `-h`).
+    /// Parses any of the 34 exact CLI subcommand tokens (including `--help` and `-h`).
     pub fn from_token(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "status" => Some(Self::Status),
@@ -56,6 +59,9 @@ impl CliSubcommand {
             "check-update" => Some(Self::CheckUpdate),
             "check-updates" => Some(Self::CheckUpdates),
             "update" => Some(Self::Update),
+            "versions" => Some(Self::Versions),
+            "switch-version" => Some(Self::SwitchVersion),
+            "clean-updates" => Some(Self::CleanUpdates),
             "video-info" => Some(Self::VideoInfo),
             "playlist-info" => Some(Self::PlaylistInfo),
             "video-get" => Some(Self::VideoGet),

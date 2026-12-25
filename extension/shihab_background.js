@@ -2,9 +2,9 @@
 
 const SHIHAB_BRIDGE_BASE_URL = "http://127.0.0.1:45779";
 const MEHEDI_NATIVE_HOST_NAME = "com.shihab.mehedi.idm";
-const SHIHAB_UPDATE_RELEASES_WEB_URL = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases";
-const SHIHAB_UPDATE_LATEST_WEB_URL = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest";
-const SHIHAB_PINNED_RELEASE_URL_RX = /^https:\/\/github\.com\/sshihabb007\/MHS-DOWNLOAD-MANAGER\/releases(\/|$)/i;
+const SHIHAB_UPDATE_RELEASES_WEB_URL = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases";
+const SHIHAB_UPDATE_LATEST_WEB_URL = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest";
+const SHIHAB_PINNED_RELEASE_URL_RX = /^https:\/\/github\.com\/sshihabb007\/MHS-DOWNLOAD-MANAGER(?:-RUST-)?\/releases(\/|$)/i;
 const SHIHAB_SENSITIVE_POST_KEY_RX = /(?:^|[_\-\[\].])(?:pass(?:word)?|pwd|otp|cvv|cvc|card|ccnum|secret|pin|ssn)(?:$|[_\-\[\].])/i;
 const SHIHAB_UPDATE_STORAGE_KEY = "shihabUpdateNoticeState";
 const SHIHAB_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -5543,7 +5543,7 @@ function shihabPersistStoredUpdateState() {
 }
 
 function shihabComputeEffectiveUpdateNotice(desktopPing) {
-  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.1.0";
+  const manifestVer = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.2.0";
   const st = shihabRuntimeState.shihabUpdateState || {};
   let bestVer = shihabNormalizeVersion(st.latestVersion || "");
   let bestUrl = (st.latestHtmlUrl && SHIHAB_PINNED_RELEASE_URL_RX.test(st.latestHtmlUrl))
@@ -5671,10 +5671,10 @@ async function shihabCheckLatestReleaseFromGitHubWeb(forceCheck) {
         tagName = tagMatch ? decodeURIComponent(tagMatch[1]) : "";
         if (!tagName) {
           const htmlSlice = (await resp.text().catch(() => "")).slice(0, 262144);
-          const bodyMatch = htmlSlice.match(/\/sshihabb007\/MHS-DOWNLOAD-MANAGER\/releases\/tag\/(v?[0-9]+(?:\.[0-9]+)+(?:-[A-Za-z0-9.-]+)?)/i);
+          const bodyMatch = htmlSlice.match(/\/sshihabb007\/MHS-DOWNLOAD-MANAGER(?:-RUST-)?\/releases\/tag\/(v?[0-9]+(?:\.[0-9]+)+(?:-[A-Za-z0-9.-]+)?)/i);
           if (bodyMatch) {
             tagName = decodeURIComponent(bodyMatch[1]);
-            resolvedUrl = `https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/${encodeURIComponent(tagName)}`;
+            resolvedUrl = `https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/${encodeURIComponent(tagName)}`;
           }
         }
       }

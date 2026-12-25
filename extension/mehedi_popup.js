@@ -32,7 +32,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const shihabPairStatusMsg = document.getElementById("shihabPairStatusMsg");
   const shihabHideFullscreenChk = document.getElementById("shihabHideFullscreenChk");
   let mehediLatestReleaseUrl = "";
-  const mehediExtVersion = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.1.0";
+  const mehediExtVersion = (chrome.runtime && typeof chrome.runtime.getManifest === "function" && chrome.runtime.getManifest().version) || "2.2.0";
 
   function shihabHandleSendDownloadAck(shihabAck) {
     if (shihabAck && shihabAck.ok === true) {
@@ -224,7 +224,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const picked = bridgeUpd || webUpd;
     if (picked) {
       const latestVer = picked.latestVersion || "";
-      mehediLatestReleaseUrl = picked.latestHtmlUrl || "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases";
+      mehediLatestReleaseUrl = picked.latestHtmlUrl || "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases";
       shihabUpdateBannerText.textContent = latestVer
         ? `New GitHub Release Ready: v${latestVer}`
         : "New GitHub Release Available!";
@@ -437,7 +437,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           latestHtmlUrl: mehediLatestReleaseUrl || ""
         }, 5500);
       } catch (_) {
-        if (mehediLatestReleaseUrl && /^https:\/\/github\.com\/sshihabb007\/MHS-DOWNLOAD-MANAGER\/releases(\/|$)/i.test(mehediLatestReleaseUrl)) {
+        if (mehediLatestReleaseUrl && /^https:\/\/github\.com\/sshihabb007\/MHS-DOWNLOAD-MANAGER(?:-RUST-)?\/releases(\/|$)/i.test(mehediLatestReleaseUrl)) {
           chrome.tabs.create({ url: mehediLatestReleaseUrl }).catch(() => {});
         }
       }

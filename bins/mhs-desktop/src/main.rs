@@ -164,7 +164,7 @@ fn run_entry(start_qpc: i64, qpc_freq: i64) -> MhsResult<i32> {
     } else {
         0
     };
-    let Some(_instance_guard) = InstanceMutex::try_acquire(bridge_port, wait_ms)
+    let Some(instance_guard) = InstanceMutex::try_acquire(bridge_port, wait_ms)
         .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?
     else {
         let _ = forward_cli_to_running_instance(&parsed, custom_dir, bridge_port);
@@ -176,12 +176,15 @@ fn run_entry(start_qpc: i64, qpc_freq: i64) -> MhsResult<i32> {
         .build()?;
 
     // 8. Headless Daemon Mode (`--headless`).
-    if matches!(parsed.launch_mode, LaunchMode::HeadlessDaemon) {
-        return rt.block_on(run_headless_daemon(&parsed, bridge_port));
-    }
-
-    // 9. Default Desktop GUI Mode: native Win32 + Direct2D main window on STA thread + Tokio services.
-    run_full_desktop_gui(&rt, &parsed, bridge_port)
+    let exit_res = if matches!(parsed.launch_mode, LaunchMode::HeadlessDaemon) {
+        rt.block_on(run_headless_daemon(&parsed, bridge_port))
+    } else {
+        // 9. Default Desktop GUI Mode: native Win32 + Direct2D main window on STA thread + Tokio services.
+        run_full_desktop_gui(&rt, &parsed, bridge_port)
+    };
+    drop(rt);
+    drop(instance_guard);
+    exit_res
 }
 
 #[cfg(feature = "gui")]
@@ -465,7 +468,10 @@ impl RunningServices {
         if let Ok(exe) = std::env::current_exe() {
             let data_dir = kernel.store().base_dir();
             let _ = tidy_old_update_artifacts(&exe, data_dir);
+            kernel.hydrate_update_status_from_disk(Some(&exe));
             let _ = ensure_current_user_native_messaging_host_registered_if_needed(&exe, data_dir);
+        } else {
+            kernel.hydrate_update_status_from_disk(None);
         }
         let cfg = kernel.config_snapshot();
 
@@ -738,7 +744,7 @@ async fn run_background_service_loop(
     scheduler_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut rss_tick_counter: u32 = 0;
     let rss_polling = Arc::new(AtomicBool::new(false));
-    let mut update_tick_counter: u32 = if auto_close_ms == 0 { 4319 } else { 0 };
+    let mut update_tick_counter: u32 = if auto_close_ms == 0 { 4317 } else { 0 };
     let update_polling = Arc::new(AtomicBool::new(false));
     let mut pending_exit_on_idle = false;
 

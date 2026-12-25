@@ -24,7 +24,15 @@ use mhs_media::helpers::{
 };
 use mhs_media::innertube::{YouTubeInnerTubeResolver, select_best_stream_pair};
 use mhs_media::rss::{MAX_FEED_BYTES, RssFeedManager, extract_episode_identity_key};
-use mhs_media::updater::{AutoUpdater, ReleaseCheckOptions};
+use mhs_media::updater::{
+    AutoUpdater, DEFAULT_REPO_SLUG, GitHubReleaseAsset, InstallMode,
+    LATEST_USER_NOTIFICATION_GAP_SECS, LEGACY_REPO_SLUG, MAX_VERSION_HISTORY_ENTRIES,
+    ReleaseCheckOptions, UpdateIntent, UpdateNotificationDecision, VERSION_HISTORY_FILE_NAME,
+    VersionHistoryFile, VersionSwitchDirection, apply_portable_in_place_swap,
+    evaluate_auto_update_notification, load_version_history, measure_update_staging_bytes,
+    previous_switch_version, purge_stale_update_staging, record_version_switch, resolve_repo_slug,
+    save_version_history, schedule_delete_tree_on_reboot, tidy_old_update_artifacts,
+};
 use mhs_net::{LoopbackPolicy, NetworkPolicyManager, NicBindingManager};
 use mhs_storage::SecretsVault;
 use mhs_win32::inspect_file_dacl;
@@ -99,7 +107,14 @@ async fn sec10_updater_rejects_downgrade_untrusted_origin_bad_sha256_pins_handle
         );
     }
 
-    // 2. Verify production trusted origin allowlist rejects HTTP & off-origin hosts.
+    // 2. Verify production trusted origin allowlist accepts BOTH Rust primary & legacy slugs,
+    //    and strictly rejects HTTP, credentials, custom ports, lookalike slugs & off-origin hosts.
+    assert!(AutoUpdater::is_trusted_production_url(
+        "https://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases?per_page=30"
+    ));
+    assert!(AutoUpdater::is_trusted_production_url(
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.2.0/MHS-Download-Manager-Portable-2.2.0-x64.exe"
+    ));
     assert!(AutoUpdater::is_trusted_production_url(
         "https://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest"
     ));
@@ -113,20 +128,37 @@ async fn sec10_updater_rejects_downgrade_untrusted_origin_bad_sha256_pins_handle
         "https://release-assets.githubusercontent.com/123/update.exe"
     ));
     assert!(!AutoUpdater::is_trusted_production_url(
+        "https://github.com/sshihabb007/mhs-download-manager-rust-evil/releases/latest"
+    ));
+    assert!(!AutoUpdater::is_trusted_production_url(
+        "https://api.github.com/repos/sshihabb007/mhs-download-manager-rust-evil/releases"
+    ));
+    assert!(!AutoUpdater::is_trusted_production_url(
+        "https://github.com:8443/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest"
+    ));
+    assert!(!AutoUpdater::is_trusted_production_url(
         "http://evil.example/MHS-Download-Manager-Portable.exe"
     ));
     assert!(!AutoUpdater::is_trusted_production_url(
         "https://evil.example/MHS-Download-Manager-Portable.exe"
     ));
     assert!(!AutoUpdater::is_trusted_production_url(
-        "http://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest"
+        "http://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest"
     ));
     assert!(!AutoUpdater::is_trusted_production_url(
-        "https://user:pass@github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest"
+        "https://user:pass@github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest"
     ));
     assert!(!AutoUpdater::is_trusted_production_url(
         "https://github.com/attacker/MHS-DOWNLOAD-MANAGER/releases/latest"
     ));
+
+    // Verify legacy repo slug transparently migrates to the primary Rust repo slug.
+    let legacy_cfg = AppConfig {
+        update_repo_slug: LEGACY_REPO_SLUG.to_string(),
+        ..Default::default()
+    };
+    assert_eq!(resolve_repo_slug(&legacy_cfg), DEFAULT_REPO_SLUG);
+    assert_eq!(resolve_repo_slug(&AppConfig::default()), DEFAULT_REPO_SLUG);
 
     // 3. Spin up local axum mock GitHub Releases server.
     let fake_exe = b"MZ\x90\x00MOCK_MHS_UPDATER_BINARY_PAYLOAD_V2_1_0".to_vec();
@@ -283,19 +315,21 @@ async fn sec10_updater_rejects_downgrade_untrusted_origin_bad_sha256_pins_handle
                 get(|| async { Redirect::temporary("http://evil.example/payload.exe") }),
             )
             .route(
-                "/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest",
+                "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest",
                 get(|| async {
-                    Redirect::temporary("/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v2.9.0")
+                    Redirect::temporary(
+                        "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.9.0",
+                    )
                 }),
             )
             .route(
-                "/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v2.9.0",
+                "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.9.0",
                 get(|| async {
                     "<html><body><div class=\"markdown-body\"><p>HTML fallback works</p></div></body></html>"
                 }),
             )
             .route(
-                "/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/download/v2.9.0/SHA256SUMS.txt",
+                "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.9.0/SHA256SUMS.txt",
                 get(move || {
                     let s = format!("{real_sha}  MHS-Download-Manager-Portable.exe\n");
                     async move { s }
@@ -1833,4 +1867,1286 @@ async fn ytdlp_flag_injection_and_temp_secret_file_error_handling() {
         p
     };
     assert!(!cookie_path.exists(), "TempSecretFile must unlink on drop");
+}
+
+// ===========================================================================
+// Suite 9: Multi-Release Catalog, HTML 403/429 Fallback & SEC-10 Explicit
+//          Version Switching (Rollback, Reinstall, Fail-Closed Tamper/Redirect)
+// ===========================================================================
+
+#[tokio::test]
+async fn version_manager_catalog_html_fallback_and_sec10_explicit_switch() {
+    let v201_portable = b"MZ\x90\x00MOCK_PORTABLE_V2_0_1_PAYLOAD".to_vec();
+    let v201_portable_sha = sha256_hex(&v201_portable);
+    let v220_portable = b"MZ\x90\x00MOCK_PORTABLE_V2_2_0_PAYLOAD".to_vec();
+    let v220_portable_sha = sha256_hex(&v220_portable);
+    let v201_setup = b"MZ\x90\x00MOCK_SETUP_V2_0_1_PAYLOAD".to_vec();
+    let v201_setup_len = v201_setup.len();
+    let v201_setup_sha = sha256_hex(&v201_setup);
+    let wrong_sha = "e".repeat(64);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind catalog mock");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let b_catalog = base_url.clone();
+    let p201 = v201_portable.clone();
+    let p201_sha = v201_portable_sha.clone();
+    let p201_sha_conflict = v201_portable_sha.clone();
+    let p201_sha_html = v201_portable_sha.clone();
+    let p220 = v220_portable.clone();
+    let p220_sha = v220_portable_sha.clone();
+    let p220_sha_html = v220_portable_sha.clone();
+    let s201_sha = v201_setup_sha.clone();
+    let s201_sha_html = v201_setup_sha.clone();
+    let bad_sha = wrong_sha.clone();
+    let bad_sha_conflict = wrong_sha.clone();
+    let bad_sha_html_conflict = wrong_sha.clone();
+
+    let router = Router::new()
+        .route(
+            "/api/releases",
+            get(move || {
+                let base = b_catalog.clone();
+                let p201_len = p201.len();
+                let p220_len = p220.len();
+                let s201_len = v201_setup_len;
+                async move {
+                    // Deliberately unsorted + includes draft, prerelease, and an untrusted evil asset.
+                    Json(json!([
+                        {
+                            "tag_name": "v2.0.1",
+                            "name": "MHS v2.0.1",
+                            "body": "Bugfix release 2.0.1",
+                            "html_url": format!("{base}/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.1"),
+                            "published_at": "2026-10-01T00:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "MHS-Download-Manager-Portable-2.0.1-x64.exe",
+                                    "size": p201_len,
+                                    "browser_download_url": format!("{base}/dl/v2.0.1/MHS-Download-Manager-Portable-2.0.1-x64.exe")
+                                },
+                                {
+                                    "name": "MHS-Download-Manager-Setup-2.0.1-x64.exe",
+                                    "size": s201_len,
+                                    "browser_download_url": format!("{base}/dl/v2.0.1/MHS-Download-Manager-Setup-2.0.1-x64.exe")
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "size": 256,
+                                    "browser_download_url": format!("{base}/dl/v2.0.1/SHA256SUMS.txt")
+                                }
+                            ]
+                        },
+                        {
+                            "tag_name": "v2.4.0",
+                            "name": "Draft Release",
+                            "draft": true,
+                            "prerelease": false,
+                            "assets": []
+                        },
+                        {
+                            "tag_name": "v2.3.0-beta.1",
+                            "name": "Beta Preview",
+                            "draft": false,
+                            "prerelease": true,
+                            "assets": []
+                        },
+                        {
+                            "tag_name": "v2.0.0",
+                            "name": "Initial Rust Release",
+                            "body": "First Rust release",
+                            "html_url": format!("{base}/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.0"),
+                            "published_at": "2026-09-01T00:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": []
+                        },
+                        {
+                            "tag_name": "v2.2.0",
+                            "name": "Version Manager Release",
+                            "body": "Adds version manager",
+                            "html_url": format!("{base}/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.2.0"),
+                            "published_at": "2026-12-20T00:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "MHS-Download-Manager-Portable-2.2.0-x64.exe",
+                                    "size": p220_len,
+                                    "browser_download_url": format!("{base}/dl/v2.2.0/MHS-Download-Manager-Portable-2.2.0-x64.exe")
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "size": 128,
+                                    "browser_download_url": format!("{base}/dl/v2.2.0/SHA256SUMS.txt")
+                                }
+                            ]
+                        },
+                        {
+                            "tag_name": "v2.1.0",
+                            "name": "v2.1.0",
+                            "body": "Includes untrusted asset that must be filtered",
+                            "html_url": format!("{base}/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.1.0"),
+                            "published_at": "2026-11-01T00:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "MHS-Download-Manager-Portable-2.1.0-x64.exe",
+                                    "size": 100,
+                                    "browser_download_url": "http://evil.example/tampered.exe"
+                                }
+                            ]
+                        }
+                    ]))
+                }
+            }),
+        )
+        .route(
+            "/api/ratelimited-403",
+            get(|| async { (StatusCode::FORBIDDEN, "rate limited") }),
+        )
+            .route(
+                "/api/ratelimited-429",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, "too many requests") }),
+            )
+            .route(
+                "/api/setup-only-release",
+                get({
+                    let base = base_url.clone();
+                    let s_len = v201_setup_len;
+                    let s_sha = v201_setup_sha.clone();
+                    move || async move {
+                        Json(json!([
+                            {
+                                "tag_name": "v2.0.5",
+                                "name": "Setup-Only Release",
+                                "body": "Contains only Setup installer (no Portable EXE)",
+                                "html_url": format!("{base}/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.5"),
+                                "published_at": "2026-10-15T00:00:00Z",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [
+                                    {
+                                        "name": "MHS-Download-Manager-Setup-2.0.5-x64.exe",
+                                        "size": s_len,
+                                        "browser_download_url": format!("{base}/dl/v2.0.1/MHS-Download-Manager-Setup-2.0.1-x64.exe"),
+                                        "digest": format!("sha256:{s_sha}")
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "size": 128,
+                                        "browser_download_url": format!("{base}/dl/v2.0.1/SHA256SUMS.txt")
+                                    }
+                                ]
+                            }
+                        ]))
+                    }
+                }),
+            )
+        .route(
+            "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+            get(|| async {
+                r#"<html><body>
+                    <a href="/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.3.0-rc.1">rc1</a>
+                    <a href="/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.1">v2.0.1</a>
+                    <a href="/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.2.0">v2.2.0</a>
+                    <a href="/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.0">v2.0.0</a>
+                </body></html>"#
+            }),
+        )
+        .route(
+            "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.2.0/SHA256SUMS.txt",
+            get(move || {
+                let txt = format!("{p220_sha_html}  MHS-Download-Manager-Portable-2.2.0-x64.exe\n");
+                async move { txt }
+            }),
+        )
+        .route(
+            "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.0.1/SHA256SUMS.txt",
+            get(move || {
+                let txt = format!(
+                    "{p201_sha_html}  MHS-Download-Manager-Portable-2.0.1-x64.exe\n{s201_sha_html}  MHS-Download-Manager-Setup-2.0.1-x64.exe\n"
+                );
+                async move { txt }
+            }),
+        )
+        .route(
+            "/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.0.0/SHA256SUMS.txt",
+            get(move || {
+                // Conflicting hashes in HTML fallback SHA256SUMS.txt -> must fail closed (0 trusted assets)
+                let txt = format!(
+                    "{}  MHS-Download-Manager-Portable-2.0.0-x64.exe\n{}  MHS-Download-Manager-Portable-2.0.0-x64.exe\n",
+                    "1".repeat(64),
+                    bad_sha_html_conflict
+                );
+                async move { txt }
+            }),
+        )
+        .route(
+            "/dl/v2.0.1/MHS-Download-Manager-Portable-2.0.1-x64.exe",
+            get({
+                let bytes = v201_portable.clone();
+                move || async move { bytes }
+            }),
+        )
+        .route(
+            "/dl/v2.0.1/SHA256SUMS.txt",
+            get(move || {
+                let txt = format!(
+                    "{p201_sha}  MHS-Download-Manager-Portable-2.0.1-x64.exe\n{s201_sha}  MHS-Download-Manager-Setup-2.0.1-x64.exe\n"
+                );
+                async move { txt }
+            }),
+        )
+        .route(
+            "/dl/v2.0.1/BADSUMS.txt",
+            get(move || {
+                let txt = format!("{bad_sha}  MHS-Download-Manager-Portable-2.0.1-x64.exe\n");
+                async move { txt }
+            }),
+        )
+        .route(
+            "/dl/v2.0.1/CONFLICTSUMS.txt",
+            get(move || {
+                let txt = format!(
+                    "{p201_sha_conflict}  MHS-Download-Manager-Portable-2.0.1-x64.exe\n{bad_sha_conflict}  MHS-Download-Manager-Portable-2.0.1-x64.exe\n"
+                );
+                async move { txt }
+            }),
+        )
+        .route(
+            "/dl/v2.0.1/redirect-evil",
+            get(|| async { Redirect::temporary("http://evil.example/v2.0.1.exe") }),
+        )
+        .route(
+            "/dl/v2.2.0/MHS-Download-Manager-Portable-2.2.0-x64.exe",
+            get({
+                let bytes = v220_portable.clone();
+                move || async move { bytes }
+            }),
+        )
+        .route(
+            "/dl/v2.2.0/SHA256SUMS.txt",
+            get(move || {
+                let txt = format!("{p220_sha}  MHS-Download-Manager-Portable-2.2.0-x64.exe\n");
+                async move { txt }
+            }),
+        );
+
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = AppConfig::default();
+    let policy = make_test_policy(cfg.clone());
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Multi-release catalog sorting, draft/prerelease/untrusted filtering & direction flags
+    let updater_210 = AutoUpdater::with_test_config(
+        policy.clone(),
+        format!("{base_url}/api/releases"),
+        &base_url,
+        "2.1.0",
+    )
+    .with_install_mode_override(InstallMode::Portable);
+
+    let cat_stable = updater_210
+        .list_releases(&cfg, Some(false))
+        .await
+        .expect("list stable releases");
+    assert!(cat_stable.ok);
+    assert_eq!(cat_stable.current_version, "2.1.0");
+    assert_eq!(cat_stable.install_mode, InstallMode::Portable);
+    let versions: Vec<&str> = cat_stable
+        .releases
+        .iter()
+        .map(|r| r.version.as_str())
+        .collect();
+    assert_eq!(versions, vec!["2.2.0", "2.1.0", "2.0.1", "2.0.0"]);
+
+    assert!(cat_stable.releases[0].is_latest);
+    assert!(!cat_stable.releases[0].is_current);
+    assert_eq!(
+        cat_stable.releases[0].direction,
+        Some(VersionSwitchDirection::Upgrade)
+    );
+    assert!(cat_stable.releases[0].has_verified_checksum_source());
+
+    assert!(!cat_stable.releases[1].is_latest);
+    assert!(cat_stable.releases[1].is_current);
+    assert_eq!(
+        cat_stable.releases[1].direction,
+        Some(VersionSwitchDirection::Reinstall)
+    );
+    assert!(
+        cat_stable.releases[1].primary_asset.is_none(),
+        "untrusted http://evil.example asset MUST be stripped"
+    );
+    assert!(!cat_stable.releases[1].has_verified_checksum_source());
+
+    assert_eq!(
+        cat_stable.releases[2].direction,
+        Some(VersionSwitchDirection::Rollback)
+    );
+    assert_eq!(
+        cat_stable.releases[2].primary_asset.as_ref().unwrap().name,
+        "MHS-Download-Manager-Portable-2.0.1-x64.exe"
+    );
+
+    // Prereleases included -> v2.3.0-beta.1 appears first, while v2.2.0 stays marked is_latest
+    let cat_pre = updater_210
+        .list_releases(&cfg, Some(true))
+        .await
+        .expect("list with prereleases");
+    assert_eq!(cat_pre.releases[0].version, "2.3.0-beta.1");
+    assert!(cat_pre.releases[0].is_prerelease);
+    assert!(!cat_pre.releases[0].is_latest);
+    assert!(cat_pre.releases[1].is_latest);
+
+    // InstalledSetup mode picks Setup asset rather than Portable asset
+    let updater_setup = AutoUpdater::with_test_config(
+        policy.clone(),
+        format!("{base_url}/api/releases"),
+        &base_url,
+        "2.2.0",
+    )
+    .with_install_mode_override(InstallMode::InstalledSetup);
+    let cat_setup = updater_setup
+        .list_releases(&cfg, Some(false))
+        .await
+        .expect("list setup releases");
+    let v201_setup_entry = cat_setup
+        .releases
+        .iter()
+        .find(|r| r.version == "2.0.1")
+        .expect("v2.0.1 present");
+    assert_eq!(
+        v201_setup_entry.primary_asset.as_ref().unwrap().name,
+        "MHS-Download-Manager-Setup-2.0.1-x64.exe"
+    );
+
+    // Regression: Setup-only release MUST yield primary_asset == None in InstallMode::Portable
+    // (never falling back to Setup.exe, which would overwrite portable mdm.exe!) while
+    // succeeding in InstallMode::InstalledSetup.
+    let setup_only_portable = AutoUpdater::with_test_config(
+        policy.clone(),
+        format!("{base_url}/api/setup-only-release"),
+        &base_url,
+        "2.0.0",
+    )
+    .with_install_mode_override(InstallMode::Portable);
+    let setup_only_cat_p = setup_only_portable
+        .list_releases(&cfg, Some(false))
+        .await
+        .expect("list setup-only in portable mode");
+    assert!(setup_only_cat_p.ok);
+    assert_eq!(setup_only_cat_p.releases.len(), 1);
+    assert!(
+        setup_only_cat_p.releases[0].primary_asset.is_none(),
+        "InstallMode::Portable MUST NOT fall back to Setup.exe on Setup-only releases"
+    );
+    assert!(!setup_only_cat_p.releases[0].has_verified_checksum_source());
+    let setup_only_check_p = setup_only_portable
+        .check_for_updates(&cfg, ReleaseCheckOptions::default())
+        .await
+        .expect("check setup-only in portable mode");
+    assert!(setup_only_check_p.primary_asset.is_none());
+
+    let setup_only_installed = AutoUpdater::with_test_config(
+        policy.clone(),
+        format!("{base_url}/api/setup-only-release"),
+        &base_url,
+        "2.0.0",
+    )
+    .with_install_mode_override(InstallMode::InstalledSetup);
+    let setup_only_cat_s = setup_only_installed
+        .list_releases(&cfg, Some(false))
+        .await
+        .expect("list setup-only in InstalledSetup mode");
+    assert!(setup_only_cat_s.ok);
+    assert_eq!(
+        setup_only_cat_s.releases[0]
+            .primary_asset
+            .as_ref()
+            .unwrap()
+            .name,
+        "MHS-Download-Manager-Setup-2.0.5-x64.exe"
+    );
+    assert!(setup_only_cat_s.releases[0].has_verified_checksum_source());
+
+    // 2. HTML /releases fallback on 403 and 429 rate-limits (with mixed-case URL preservation & conflict fail-closed)
+    for err_route in ["/api/ratelimited-403", "/api/ratelimited-429"] {
+        let fb_updater = AutoUpdater::with_test_config(
+            policy.clone(),
+            format!("{base_url}{err_route}"),
+            &base_url,
+            "2.2.0",
+        )
+        .with_install_mode_override(InstallMode::Portable);
+        let fb_cat = fb_updater
+            .list_releases(&cfg, Some(false))
+            .await
+            .expect("html fallback catalog");
+        assert!(fb_cat.ok, "HTML fallback failed for {err_route}");
+        let fb_vers: Vec<&str> = fb_cat.releases.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(fb_vers, vec!["2.2.0", "2.0.1", "2.0.0"]);
+        let v201_fb = &fb_cat.releases[1];
+        assert_eq!(
+            v201_fb.primary_asset.as_ref().unwrap().name,
+            "MHS-Download-Manager-Portable-2.0.1-x64.exe",
+            "HTML fallback must preserve exact original GitHub asset casing"
+        );
+        assert!(
+            v201_fb
+                .primary_asset
+                .as_ref()
+                .unwrap()
+                .browser_download_url
+                .ends_with("/MHS-Download-Manager-Portable-2.0.1-x64.exe")
+        );
+        assert!(
+            fb_cat.releases[2].primary_asset.is_none(),
+            "conflicted SHA256SUMS.txt in HTML fallback MUST yield 0 trusted assets"
+        );
+    }
+
+    // 3. SEC-10 AutomaticUpgrade anti-downgrade preservation vs ExplicitVersionSwitch rollback/reinstall
+    let updater_220 = AutoUpdater::with_test_config(
+        policy,
+        format!("{base_url}/api/releases"),
+        &base_url,
+        "2.2.0",
+    )
+    .with_install_mode_override(InstallMode::Portable);
+    let cat_220 = updater_220
+        .list_releases(&cfg, Some(false))
+        .await
+        .expect("list for 2.2.0");
+    let entry_201 = cat_220
+        .releases
+        .iter()
+        .find(|r| r.version == "2.0.1")
+        .unwrap()
+        .clone();
+    let entry_220 = cat_220
+        .releases
+        .iter()
+        .find(|r| r.version == "2.2.0")
+        .unwrap()
+        .clone();
+    let check_201 = entry_201.to_update_check_result("2.2.0");
+    let check_220 = entry_220.to_update_check_result("2.2.0");
+
+    // AutomaticUpgrade MUST STILL reject both rollback (2.0.1 < 2.2.0) and reinstall (2.2.0 == 2.2.0)
+    assert!(
+        updater_220
+            .download_and_verify(&check_201, &cfg, tmp.path())
+            .await
+            .is_err(),
+        "AutomaticUpgrade MUST refuse downgrade 2.0.1 < 2.2.0"
+    );
+    assert!(
+        updater_220
+            .download_release_with_intent(
+                &check_220,
+                &cfg,
+                tmp.path(),
+                UpdateIntent::AutomaticUpgrade,
+                None,
+            )
+            .await
+            .is_err(),
+        "AutomaticUpgrade MUST refuse equal version 2.2.0 == 2.2.0"
+    );
+
+    // ExplicitVersionSwitch MUST reject tag mismatch
+    assert!(
+        updater_220
+            .download_release_with_intent(
+                &check_201,
+                &cfg,
+                tmp.path(),
+                UpdateIntent::ExplicitVersionSwitch {
+                    target_tag: "v2.0.0"
+                },
+                None,
+            )
+            .await
+            .is_err(),
+        "ExplicitVersionSwitch MUST reject mismatched target_tag"
+    );
+
+    // ExplicitVersionSwitch MUST fail closed on tampered SHA256SUMS, missing SHA-256,
+    // conflicting SHA256SUMS, and off-origin redirects (leaving 0 B staged on failure!)
+    let mut bad_sha_201 = check_201.clone();
+    bad_sha_201
+        .sha256_sums_asset
+        .as_mut()
+        .unwrap()
+        .browser_download_url = format!("{base_url}/dl/v2.0.1/BADSUMS.txt");
+    assert!(
+        updater_220
+            .download_release_with_intent(
+                &bad_sha_201,
+                &cfg,
+                tmp.path(),
+                UpdateIntent::ExplicitVersionSwitch {
+                    target_tag: "v2.0.1"
+                },
+                None,
+            )
+            .await
+            .is_err(),
+        "ExplicitVersionSwitch MUST fail closed on tampered SHA-256"
+    );
+
+    let mut missing_sha_201 = check_201.clone();
+    missing_sha_201.sha256_sums_asset = None;
+    missing_sha_201
+        .primary_asset
+        .as_mut()
+        .unwrap()
+        .digest
+        .clear();
+    assert!(
+        matches!(
+            updater_220
+                .download_release_with_intent(
+                    &missing_sha_201,
+                    &cfg,
+                    tmp.path(),
+                    UpdateIntent::ExplicitVersionSwitch {
+                        target_tag: "v2.0.1"
+                    },
+                    None,
+                )
+                .await,
+            Err(mhs_core::error::MhsError::InvalidChecksumSpec(_))
+        ),
+        "ExplicitVersionSwitch MUST fail closed when SHA-256 is missing"
+    );
+
+    let mut conflict_201 = check_201.clone();
+    conflict_201.primary_asset.as_mut().unwrap().digest = format!("sha256:{v201_portable_sha}");
+    conflict_201
+        .sha256_sums_asset
+        .as_mut()
+        .unwrap()
+        .browser_download_url = format!("{base_url}/dl/v2.0.1/CONFLICTSUMS.txt");
+    assert!(
+        matches!(
+            updater_220
+                .download_release_with_intent(
+                    &conflict_201,
+                    &cfg,
+                    tmp.path(),
+                    UpdateIntent::ExplicitVersionSwitch {
+                        target_tag: "v2.0.1"
+                    },
+                    None,
+                )
+                .await,
+            Err(mhs_core::error::MhsError::InvalidChecksumSpec(_))
+        ),
+        "ExplicitVersionSwitch MUST fail closed on conflicting SHA256SUMS"
+    );
+
+    let mut redir_201 = check_201.clone();
+    redir_201.sha256_sums_asset = None;
+    redir_201.primary_asset = Some(GitHubReleaseAsset {
+        name: "MHS-Download-Manager-Portable-2.0.1-x64.exe".to_string(),
+        size: v201_portable.len() as i64,
+        browser_download_url: format!("{base_url}/dl/v2.0.1/redirect-evil"),
+        content_type: String::new(),
+        digest: format!("sha256:{v201_portable_sha}"),
+    });
+    assert!(
+        updater_220
+            .download_release_with_intent(
+                &redir_201,
+                &cfg,
+                tmp.path(),
+                UpdateIntent::ExplicitVersionSwitch {
+                    target_tag: "v2.0.1"
+                },
+                None,
+            )
+            .await
+            .is_err(),
+        "ExplicitVersionSwitch MUST fail closed on off-origin redirect"
+    );
+    assert_eq!(
+        measure_update_staging_bytes(&tmp.path().join("mdm.exe"), tmp.path()),
+        0,
+        "failed explicit downloads MUST leave 0 B behind in updates/"
+    );
+
+    // Plant a stale updates/stage_stale_old folder and verify ExplicitVersionSwitch purges it BEFORE staging!
+    let stale_stage = tmp.path().join("updates").join("stage_stale_old");
+    std::fs::create_dir_all(&stale_stage).unwrap();
+    std::fs::write(stale_stage.join("dead.exe"), vec![0x41u8; 4096]).unwrap();
+
+    // Explicit rollback to v2.0.1 succeeds with full SEC-10 pinning!
+    let pinned_201 = updater_220
+        .download_catalog_entry_with_intent(
+            &entry_201,
+            &cfg,
+            tmp.path(),
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: "v2.0.1",
+            },
+            None,
+        )
+        .await
+        .expect("verified explicit rollback download");
+    assert!(
+        !stale_stage.exists(),
+        "stale stage_* must be purged before new staging"
+    );
+    assert_eq!(pinned_201.expected_sha256(), v201_portable_sha);
+    assert!(!pinned_201.is_handle_inheritable().unwrap());
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .open(pinned_201.path())
+            .is_err()
+    );
+    drop(pinned_201);
+
+    // Explicit reinstall of current v2.2.0 succeeds with full SEC-10 pinning!
+    let pinned_220 = updater_220
+        .download_catalog_entry_with_intent(
+            &entry_220,
+            &cfg,
+            tmp.path(),
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: "v2.2.0",
+            },
+            None,
+        )
+        .await
+        .expect("verified explicit reinstall download");
+    assert_eq!(pinned_220.expected_sha256(), v220_portable_sha);
+    assert!(!pinned_220.is_handle_inheritable().unwrap());
+    drop(pinned_220);
+
+    srv.abort();
+}
+
+// ===========================================================================
+// Suite 10: Atomic Portable In-Place Swap, Extension Swap, Failure Rollback &
+//           Zero-Bloat Staging Cleanup (tidy_old_update_artifacts / measure)
+// ===========================================================================
+
+#[tokio::test]
+async fn portable_in_place_swap_extension_rollback_and_zero_bloat_cleanup() {
+    let old_exe_bytes = b"MZ\x90\x00ORIGINAL_V2_2_0_MDM_BINARY".to_vec();
+    let new_exe_bytes = b"MZ\x90\x00ROLLBACK_V2_0_1_MDM_BINARY".to_vec();
+    let new_exe_sha = sha256_hex(&new_exe_bytes);
+
+    // Build a valid extension ZIP with single nested `extension/` root (verifies unwrap + swap!)
+    let good_ext_zip = {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            zw.start_file("extension/manifest.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"version":"2.0.1"}"#).unwrap();
+            zw.start_file("extension/background.js", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"// v2.0.1 bg").unwrap();
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    };
+    let good_ext_sha = sha256_hex(&good_ext_zip);
+
+    // Build an adversarial Zip-Slip extension ZIP
+    let evil_ext_zip = {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            zw.start_file("../escaped_evil.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    };
+    let evil_ext_sha = sha256_hex(&evil_ext_zip);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind swap mock");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let router = Router::new()
+        .route(
+            "/dl/portable.exe",
+            get({
+                let b = new_exe_bytes.clone();
+                move || async move { b }
+            }),
+        )
+        .route(
+            "/dl/ext_good.zip",
+            get({
+                let b = good_ext_zip.clone();
+                move || async move { b }
+            }),
+        )
+        .route(
+            "/dl/ext_evil.zip",
+            get({
+                let b = evil_ext_zip.clone();
+                move || async move { b }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = AppConfig::default();
+    let policy = make_test_policy(cfg.clone());
+    let updater =
+        AutoUpdater::with_test_config(policy, format!("{base_url}/unused"), &base_url, "2.2.0")
+            .with_install_mode_override(InstallMode::Portable);
+
+    let make_check =
+        |ext_route: &str, ext_sha: &str, ext_len: usize| mhs_media::UpdateCheckResult {
+            ok: true,
+            update_available: false,
+            current_version: "2.2.0".to_string(),
+            latest_version: "2.0.1".to_string(),
+            tag_name: "v2.0.1".to_string(),
+            install_mode: InstallMode::Portable,
+            primary_asset: Some(GitHubReleaseAsset {
+                name: "MHS-Download-Manager-Portable-2.0.1-x64.exe".to_string(),
+                size: new_exe_bytes.len() as i64,
+                browser_download_url: format!("{base_url}/dl/portable.exe"),
+                content_type: String::new(),
+                digest: format!("sha256:{new_exe_sha}"),
+            }),
+            sha256_sums_asset: None,
+            extension_zip_asset: Some(GitHubReleaseAsset {
+                name: "MHS-Browser-Extension-2.0.1.zip".to_string(),
+                size: ext_len as i64,
+                browser_download_url: format!("{base_url}{ext_route}"),
+                content_type: String::new(),
+                digest: format!("sha256:{ext_sha}"),
+            }),
+            ..Default::default()
+        };
+
+    // 1. Happy path: Portable EXE + extension/ swap + immediate 0 B updates/ deletion!
+    let tmp = TempDir::new().expect("tempdir");
+    let portable_dir = tmp.path().join("portable");
+    let data_dir = tmp.path().join("appdata");
+    std::fs::create_dir_all(portable_dir.join("extension")).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let current_exe = portable_dir.join("mdm.exe");
+    std::fs::write(&current_exe, &old_exe_bytes).unwrap();
+    std::fs::write(
+        portable_dir.join("extension").join("manifest.json"),
+        br#"{"version":"2.2.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        portable_dir.join("extension").join("v22_only.js"),
+        b"// obsolete in 2.0.1",
+    )
+    .unwrap();
+
+    let check_good = make_check("/dl/ext_good.zip", &good_ext_sha, good_ext_zip.len());
+    let pinned = updater
+        .download_release_with_intent(
+            &check_good,
+            &cfg,
+            &data_dir,
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: "v2.0.1",
+            },
+            None,
+        )
+        .await
+        .expect("download portable + ext");
+    let stage_dir = pinned.stage_dir().expect("stage_dir").to_path_buf();
+    assert!(measure_update_staging_bytes(&current_exe, &data_dir) > 0);
+
+    let swapped_path =
+        apply_portable_in_place_swap(pinned, &current_exe, &stage_dir).expect("portable swap");
+    assert_eq!(swapped_path, current_exe);
+    assert_eq!(std::fs::read(&current_exe).unwrap(), new_exe_bytes);
+    assert_eq!(
+        std::fs::read(portable_dir.join("mdm.exe.old")).unwrap(),
+        old_exe_bytes
+    );
+    assert_eq!(
+        std::fs::read(portable_dir.join("extension").join("manifest.json")).unwrap(),
+        br#"{"version":"2.0.1"}"#
+    );
+    assert!(
+        portable_dir
+            .join("extension")
+            .join("background.js")
+            .is_file()
+    );
+    assert!(!portable_dir.join("extension").join("v22_only.js").exists());
+    assert!(!portable_dir.join("extension.old").exists());
+    assert!(
+        !stage_dir.exists(),
+        "stage_dir MUST be deleted immediately before apply_portable_in_place_swap returns"
+    );
+    assert!(
+        !data_dir.join("updates").exists(),
+        "empty updates/ dir MUST be removed immediately (0 B footprint)"
+    );
+
+    // 2. tidy_old_update_artifacts cleans mdm.exe.old + stale files + extension.old + stage_* -> 0 B!
+    std::fs::write(portable_dir.join("mdm.exe.shihab_new"), b"leftover_new").unwrap();
+    std::fs::write(portable_dir.join("stale.tmp"), b"12345").unwrap();
+    std::fs::write(portable_dir.join("stale.part"), b"67890").unwrap();
+    std::fs::create_dir_all(portable_dir.join("extension.old")).unwrap();
+    std::fs::write(portable_dir.join("extension.old").join("old.js"), b"abcdef").unwrap();
+    let dead_stage = data_dir.join("updates").join("stage_aborted_999");
+    std::fs::create_dir_all(&dead_stage).unwrap();
+    std::fs::write(dead_stage.join("Setup.exe"), vec![0x55u8; 2048]).unwrap();
+    std::fs::write(
+        data_dir.join("updates").join("loose.download"),
+        vec![0x66u8; 512],
+    )
+    .unwrap();
+
+    let before_bytes = measure_update_staging_bytes(&current_exe, &data_dir);
+    assert!(before_bytes >= old_exe_bytes.len() as u64 + 2048 + 512);
+
+    let report = tidy_old_update_artifacts(&current_exe, &data_dir);
+    assert!(
+        report.errors.is_empty(),
+        "unexpected cleanup errors: {:?}",
+        report.errors
+    );
+    assert_eq!(report.bytes_reclaimed, before_bytes);
+    assert!(report.files_removed >= 6);
+    assert!(report.dirs_removed >= 3);
+    assert_eq!(
+        measure_update_staging_bytes(&current_exe, &data_dir),
+        0,
+        "after tidy_old_update_artifacts, staging footprint MUST be 0 B"
+    );
+    assert!(!data_dir.join("updates").exists());
+    assert!(
+        current_exe.is_file(),
+        "active mdm.exe must never be removed"
+    );
+
+    // 3. purge_stale_update_staging skips locked active setup files cleanly without failing sibling cleanup
+    let active_stage = data_dir.join("updates").join("stage_active_setup");
+    let stale_sibling = data_dir.join("updates").join("stage_old_sibling");
+    std::fs::create_dir_all(&active_stage).unwrap();
+    std::fs::create_dir_all(&stale_sibling).unwrap();
+    let locked_setup_path = active_stage.join("Setup-active.exe");
+    std::fs::write(&locked_setup_path, b"LOCKED_SETUP").unwrap();
+    std::fs::write(stale_sibling.join("stale.exe"), b"STALE_SIBLING_DATA").unwrap();
+    let _active_lock = mhs_win32::open_pinned_read_only_no_inherit(&locked_setup_path).unwrap();
+
+    let locked_report = purge_stale_update_staging(&data_dir);
+    assert!(
+        !stale_sibling.exists(),
+        "unlocked sibling stage_* must be deleted"
+    );
+    assert!(
+        locked_setup_path.exists(),
+        "locked active setup must be skipped cleanly"
+    );
+    assert!(locked_report.bytes_reclaimed >= b"STALE_SIBLING_DATA".len() as u64);
+    drop(_active_lock);
+    let _ = purge_stale_update_staging(&data_dir);
+    assert!(!data_dir.join("updates").exists());
+
+    // 4. Zip-Slip extension archive fails closed BEFORE mutating mdm.exe or extension/
+    let tmp_evil = TempDir::new().expect("tempdir evil");
+    let p_evil = tmp_evil.path().join("portable");
+    let d_evil = tmp_evil.path().join("appdata");
+    std::fs::create_dir_all(p_evil.join("extension")).unwrap();
+    let evil_exe = p_evil.join("mdm.exe");
+    std::fs::write(&evil_exe, &old_exe_bytes).unwrap();
+    std::fs::write(
+        p_evil.join("extension").join("manifest.json"),
+        br#"{"version":"2.2.0"}"#,
+    )
+    .unwrap();
+
+    let check_evil = make_check("/dl/ext_evil.zip", &evil_ext_sha, evil_ext_zip.len());
+    let pinned_evil = updater
+        .download_release_with_intent(
+            &check_evil,
+            &cfg,
+            &d_evil,
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: "v2.0.1",
+            },
+            None,
+        )
+        .await
+        .expect("download evil zip for extraction check");
+    let evil_stage = pinned_evil.stage_dir().unwrap().to_path_buf();
+    let evil_swap_err = apply_portable_in_place_swap(pinned_evil, &evil_exe, &evil_stage)
+        .expect_err("zip-slip extension archive MUST fail closed");
+    assert!(
+        matches!(
+            evil_swap_err,
+            mhs_core::error::MhsError::PathUnsafe(_) | mhs_core::error::MhsError::ArchiveUnsafe(_)
+        ),
+        "expected PathUnsafe or ArchiveUnsafe for zip-slip archive, got: {evil_swap_err:?}"
+    );
+    assert_eq!(std::fs::read(&evil_exe).unwrap(), old_exe_bytes);
+    assert!(!p_evil.join("escaped_evil.txt").exists());
+    assert!(!p_evil.join("extension.shihab_new").exists());
+    assert!(!p_evil.join("mdm.exe.shihab_new").exists());
+
+    // 5. Mid-swap extension rename failure (locked file in extension/) MUST roll back mdm.exe to original bytes!
+    let tmp_lock = TempDir::new().expect("tempdir lock");
+    let p_lock = tmp_lock.path().join("portable");
+    let d_lock = tmp_lock.path().join("appdata");
+    std::fs::create_dir_all(p_lock.join("extension")).unwrap();
+    let lock_exe = p_lock.join("mdm.exe");
+    let locked_ext_file = p_lock.join("extension").join("manifest.json");
+    std::fs::write(&lock_exe, &old_exe_bytes).unwrap();
+    std::fs::write(&locked_ext_file, br#"{"version":"2.2.0"}"#).unwrap();
+    let _ext_lock = mhs_win32::open_pinned_read_only_no_inherit(&locked_ext_file).unwrap();
+
+    let pinned_lock = updater
+        .download_release_with_intent(
+            &check_good,
+            &cfg,
+            &d_lock,
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: "v2.0.1",
+            },
+            None,
+        )
+        .await
+        .expect("download for lock rollback test");
+    let lock_stage = pinned_lock.stage_dir().unwrap().to_path_buf();
+    let lock_err = apply_portable_in_place_swap(pinned_lock, &lock_exe, &lock_stage)
+        .expect_err("locked extension/ dir rename failure must abort swap");
+    assert!(matches!(lock_err, mhs_core::error::MhsError::Io(_)));
+    assert_eq!(
+        std::fs::read(&lock_exe).unwrap(),
+        old_exe_bytes,
+        "mdm.exe MUST be restored to original bytes when extension swap fails mid-commit"
+    );
+    assert_eq!(
+        std::fs::read(&locked_ext_file).unwrap(),
+        br#"{"version":"2.2.0"}"#
+    );
+    drop(_ext_lock);
+
+    // 6. schedule_delete_tree_on_reboot safely rejects non-existent and empty paths
+    assert!(!schedule_delete_tree_on_reboot(Path::new("")));
+    assert!(!schedule_delete_tree_on_reboot(
+        &tmp.path().join("does_not_exist_12345")
+    ));
+
+    srv.abort();
+}
+
+// ===========================================================================
+// Suite 11: VersionHistoryFile Persistence (< 2 KB, Cap 10, ACL) &
+//           Exact User Notification Policy (Rolled-Back 1x vs Latest 4-Day Gap)
+// ===========================================================================
+
+#[test]
+fn version_history_persistence_acl_cap_and_exact_notification_policy() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path();
+
+    // Missing or malformed version_history.json fails soft to default
+    assert_eq!(
+        load_version_history(data_dir),
+        VersionHistoryFile::default()
+    );
+    std::fs::write(data_dir.join(VERSION_HISTORY_FILE_NAME), b"{malformed json").unwrap();
+    assert_eq!(
+        load_version_history(data_dir),
+        VersionHistoryFile::default()
+    );
+
+    // Record 15 switches -> capped at MAX_VERSION_HISTORY_ENTRIES (10), < 2 KB, protected ACL
+    let mut state = VersionHistoryFile::default();
+    for i in 0..15u32 {
+        let from = format!("2.0.{i}");
+        let to = format!("2.0.{}", i + 1);
+        state = record_version_switch(
+            data_dir,
+            &from,
+            &to,
+            VersionSwitchDirection::Upgrade,
+            Some("2.0.15"),
+        )
+        .expect("record switch");
+    }
+    assert_eq!(state.entries.len(), MAX_VERSION_HISTORY_ENTRIES);
+    assert_eq!(state.entries.first().unwrap().from_version, "2.0.5");
+    assert_eq!(state.entries.last().unwrap().to_version, "2.0.15");
+
+    let hist_path = data_dir.join(VERSION_HISTORY_FILE_NAME);
+    let file_size = std::fs::metadata(&hist_path).unwrap().len();
+    assert!(
+        file_size < 2048,
+        "version_history.json must stay strictly < 2 KB (got {file_size} bytes)"
+    );
+    #[cfg(windows)]
+    {
+        let dacl = inspect_file_dacl(&hist_path).expect("inspect version_history.json DACL");
+        assert!(dacl.is_protected);
+        assert_eq!(dacl.aces.len(), 2);
+    }
+
+    // previous_switch_version skips Reinstall entries and returns most recent distinct version
+    let _ = record_version_switch(
+        data_dir,
+        "2.0.15",
+        "2.0.15",
+        VersionSwitchDirection::Reinstall,
+        Some("2.0.15"),
+    )
+    .unwrap();
+    let loaded = load_version_history(data_dir);
+    assert_eq!(
+        previous_switch_version(&loaded, "2.0.15").as_deref(),
+        Some("2.0.14")
+    );
+
+    // -----------------------------------------------------------------------
+    // Exact Policy Test A: ROLLED-BACK USER RULE
+    // -----------------------------------------------------------------------
+    assert_eq!(LATEST_USER_NOTIFICATION_GAP_SECS, 4 * 24 * 60 * 60);
+
+    let rb_dir = tmp.path().join("rolled_back_user");
+    let mut rb_state = record_version_switch(
+        &rb_dir,
+        "2.2.0",
+        "2.0.1",
+        VersionSwitchDirection::Rollback,
+        Some("2.2.0"),
+    )
+    .expect("record rollback");
+    assert!(rb_state.rolled_back_mode);
+    assert_eq!(rb_state.rollback_baseline_version, "2.2.0");
+    assert!(rb_state.rollback_notified_version.is_empty());
+    assert_eq!(
+        previous_switch_version(&rb_state, "2.0.1").as_deref(),
+        Some("2.2.0")
+    );
+
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-25T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    // 1. Silenced for baseline (2.2.0) and versions below baseline (2.1.0)
+    assert_eq!(
+        evaluate_auto_update_notification(&mut rb_state, "2.0.1", "2.2.0", t0, false),
+        UpdateNotificationDecision::Suppress
+    );
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut rb_state,
+            "2.0.1",
+            "2.1.0",
+            t0 + chrono::Duration::days(30),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+
+    // 2. Manual check ALWAYS notifies when remote > current (even for baseline!)
+    assert_eq!(
+        evaluate_auto_update_notification(&mut rb_state, "2.0.1", "2.2.0", t0, true),
+        UpdateNotificationDecision::Notify
+    );
+
+    // 3. Brand-new release 2.3.0 ships on GitHub -> notified EXACTLY ONE TIME!
+    assert_eq!(
+        evaluate_auto_update_notification(&mut rb_state, "2.0.1", "2.3.0", t0, false),
+        UpdateNotificationDecision::Notify
+    );
+    assert_eq!(rb_state.rollback_notified_version, "2.3.0");
+    assert_eq!(rb_state.last_notified_version, "2.3.0");
+    assert_eq!(rb_state.last_update_notification_utc, t0.to_rfc3339());
+
+    // 4. Subsequent automatic checks for same 2.3.0 (even 10 days later) -> ALWAYS Suppress!
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut rb_state,
+            "2.0.1",
+            "2.3.0",
+            t0 + chrono::Duration::hours(6),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut rb_state,
+            "2.0.1",
+            "2.3.0",
+            t0 + chrono::Duration::days(10),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+
+    // 5. Even newer release 2.4.0 ships -> notified ONCE again, then silenced on repeat check!
+    let t_240 = t0 + chrono::Duration::days(12);
+    assert_eq!(
+        evaluate_auto_update_notification(&mut rb_state, "2.0.1", "2.4.0", t_240, false),
+        UpdateNotificationDecision::Notify
+    );
+    assert_eq!(rb_state.rollback_notified_version, "2.4.0");
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut rb_state,
+            "2.0.1",
+            "2.4.0",
+            t_240 + chrono::Duration::days(20),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+
+    // 6. Partial upgrade (2.0.1 -> 2.1.0 < baseline 2.2.0) keeps rolled_back_mode = true;
+    //    upgrading to >= baseline (2.2.0) clears rolled_back_mode = false!
+    save_version_history(&rb_dir, &rb_state).unwrap();
+    let partial_up = record_version_switch(
+        &rb_dir,
+        "2.0.1",
+        "2.1.0",
+        VersionSwitchDirection::Upgrade,
+        Some("2.4.0"),
+    )
+    .unwrap();
+    assert!(partial_up.rolled_back_mode);
+    let caught_up = record_version_switch(
+        &rb_dir,
+        "2.1.0",
+        "2.2.0",
+        VersionSwitchDirection::Upgrade,
+        Some("2.4.0"),
+    )
+    .unwrap();
+    assert!(!caught_up.rolled_back_mode);
+
+    // 7. When current >= remote, rolled_back_mode clears and decision is Suppress (auto & manual)
+    let mut caught_state = VersionHistoryFile {
+        rolled_back_mode: true,
+        rollback_baseline_version: "2.2.0".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_auto_update_notification(&mut caught_state, "2.3.0", "2.3.0", t0, false),
+        UpdateNotificationDecision::Suppress
+    );
+    assert!(!caught_state.rolled_back_mode);
+
+    let mut caught_manual = VersionHistoryFile {
+        rolled_back_mode: true,
+        rollback_baseline_version: "2.2.0".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_auto_update_notification(&mut caught_manual, "2.3.0", "2.3.0", t0, true),
+        UpdateNotificationDecision::Suppress
+    );
+    assert!(!caught_manual.rolled_back_mode);
+
+    // -----------------------------------------------------------------------
+    // Exact Policy Test B: LATEST-TRACK USER 4-DAY GAP RULE
+    // -----------------------------------------------------------------------
+    let mut latest_state = VersionHistoryFile::default();
+    assert!(!latest_state.rolled_back_mode);
+
+    // Day 0: first detection -> Notify!
+    assert_eq!(
+        evaluate_auto_update_notification(&mut latest_state, "2.2.0", "2.3.0", t0, false),
+        UpdateNotificationDecision::Notify
+    );
+    assert_eq!(latest_state.last_update_notification_utc, t0.to_rfc3339());
+    assert_eq!(latest_state.last_notified_version, "2.3.0");
+
+    // Day 1, Day 2, Day 3 (and 3d 23h 59m 59s) -> Suppress!
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut latest_state,
+            "2.2.0",
+            "2.3.0",
+            t0 + chrono::Duration::days(1),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut latest_state,
+            "2.2.0",
+            "2.3.0",
+            t0 + chrono::Duration::days(2),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut latest_state,
+            "2.2.0",
+            "2.3.0",
+            t0 + chrono::Duration::seconds(LATEST_USER_NOTIFICATION_GAP_SECS - 1),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
+
+    // Manual check during the 4-day gap ALWAYS notifies!
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut latest_state,
+            "2.2.0",
+            "2.3.0",
+            t0 + chrono::Duration::days(2),
+            true
+        ),
+        UpdateNotificationDecision::Notify
+    );
+
+    // Exactly 4 days later (>= LATEST_USER_NOTIFICATION_GAP_SECS) -> Notify again!
+    let t_day4 = t0 + chrono::Duration::seconds(LATEST_USER_NOTIFICATION_GAP_SECS);
+    assert_eq!(
+        evaluate_auto_update_notification(&mut latest_state, "2.2.0", "2.3.0", t_day4, false),
+        UpdateNotificationDecision::Notify
+    );
+    assert_eq!(
+        latest_state.last_update_notification_utc,
+        t_day4.to_rfc3339()
+    );
+
+    // Day 5 (1 day after Day 4 notification) -> Suppress!
+    assert_eq!(
+        evaluate_auto_update_notification(
+            &mut latest_state,
+            "2.2.0",
+            "2.3.0",
+            t_day4 + chrono::Duration::days(1),
+            false
+        ),
+        UpdateNotificationDecision::Suppress
+    );
 }

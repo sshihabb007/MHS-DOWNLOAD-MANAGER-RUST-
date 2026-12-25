@@ -2,7 +2,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use mhs_app::EngineCommand;
+use mhs_app::{
+    DEFAULT_REPO_SLUG, EngineCommand, InstallMode, ReleaseCatalogEntry, UpdateInstallState,
+    UpdateStatusView, VersionSwitchDirection, classify_version_switch, compare_semver,
+    normalize_version_string,
+};
 use mhs_core::error::MhsResult;
 use mhs_core::format::{
     SPEED_UNIT_BITS_PER_SEC, SPEED_UNIT_BYTES_PER_SEC, format_bytes, normalize_speed_unit,
@@ -32,8 +36,8 @@ use crate::widgets::{
 
 use super::{
     DialogHit, DialogHitTarget, draw_field_label, draw_kv_row, draw_validation_banner,
-    render_action_button, render_checkbox, render_dropdown, render_modal_frame_with_hits,
-    render_tab_strip, render_text_input, validate_port,
+    format_bytes_compact, render_action_button, render_checkbox, render_dropdown,
+    render_modal_frame_with_hits, render_tab_strip, render_text_input, validate_port,
 };
 
 pub const OPTIONS_DIALOG_WIDTH_DIP: f32 = 680.0;
@@ -198,6 +202,7 @@ pub enum OptionsSubModalKind {
     DownloadPanels,
     ArchivePasswords,
     HostLimits,
+    VersionSwitchConfirm,
     OptionsHelp,
 }
 
@@ -225,6 +230,15 @@ pub enum OptionsSideEffect {
     PurgeVault,
     CheckForUpdates,
     ResetSkippedVersion,
+    RefreshReleaseCatalog {
+        include_prereleases: bool,
+    },
+    SwitchToVersion {
+        tag_name: String,
+        allow_reinstall: bool,
+    },
+    CleanUpdateStaging,
+    OpenExternalUrl(String),
     ReloadThemes {
         selected_theme: String,
     },
@@ -2114,6 +2128,279 @@ impl Default for HostLimitsModal {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VersionSwitchConfirmModal {
+    pub tag_name: String,
+    pub target_version: String,
+    pub current_version: String,
+    pub direction: VersionSwitchDirection,
+    pub install_mode: InstallMode,
+    pub has_sha256: bool,
+    pub asset_name: String,
+    pub asset_size: i64,
+    pub allow_reinstall: bool,
+}
+
+impl Default for VersionSwitchConfirmModal {
+    fn default() -> Self {
+        let cur = env!("CARGO_PKG_VERSION").to_string();
+        Self {
+            tag_name: format!("v{cur}"),
+            target_version: cur.clone(),
+            current_version: cur,
+            direction: VersionSwitchDirection::Upgrade,
+            install_mode: InstallMode::Portable,
+            has_sha256: true,
+            asset_name: String::new(),
+            asset_size: 0,
+            allow_reinstall: false,
+        }
+    }
+}
+
+impl VersionSwitchConfirmModal {
+    pub fn from_entry(
+        entry: &ReleaseCatalogEntry,
+        current_version: &str,
+        install_mode: InstallMode,
+    ) -> Self {
+        let cur = normalize_version_string(if current_version.trim().is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            current_version
+        });
+        let target_ver = normalize_version_string(if entry.version.trim().is_empty() {
+            &entry.tag_name
+        } else {
+            &entry.version
+        });
+        let direction = entry.direction.unwrap_or_else(|| {
+            if entry.is_current {
+                VersionSwitchDirection::Reinstall
+            } else {
+                classify_version_switch(&target_ver, &cur)
+            }
+        });
+        let (asset_name, asset_size) = entry
+            .primary_asset
+            .as_ref()
+            .map_or((String::new(), 0), |a| (a.name.clone(), a.size));
+        Self {
+            tag_name: if entry.tag_name.trim().is_empty() {
+                format!("v{target_ver}")
+            } else {
+                entry.tag_name.clone()
+            },
+            target_version: target_ver,
+            current_version: cur,
+            direction,
+            install_mode,
+            has_sha256: entry.has_verified_checksum_source(),
+            asset_name,
+            asset_size,
+            allow_reinstall: direction == VersionSwitchDirection::Reinstall,
+        }
+    }
+
+    pub fn for_quick_rollback(
+        previous_version: &str,
+        current_version: &str,
+        install_mode: InstallMode,
+        catalog: &[ReleaseCatalogEntry],
+    ) -> Self {
+        let prev_norm = normalize_version_string(previous_version);
+        if let Some(entry) = catalog.iter().find(|r| {
+            normalize_version_string(&r.version).eq_ignore_ascii_case(&prev_norm)
+                || normalize_version_string(&r.tag_name).eq_ignore_ascii_case(&prev_norm)
+        }) {
+            return Self::from_entry(entry, current_version, install_mode);
+        }
+        let cur = normalize_version_string(if current_version.trim().is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            current_version
+        });
+        let direction = classify_version_switch(&prev_norm, &cur);
+        Self {
+            tag_name: format!("v{prev_norm}"),
+            target_version: prev_norm,
+            current_version: cur,
+            direction,
+            install_mode,
+            has_sha256: true,
+            asset_name: String::new(),
+            asset_size: 0,
+            allow_reinstall: direction == VersionSwitchDirection::Reinstall,
+        }
+    }
+
+    pub fn is_legacy_setup_rollback(&self) -> bool {
+        self.direction == VersionSwitchDirection::Rollback
+            && self.install_mode == InstallMode::InstalledSetup
+            && compare_semver(&self.target_version, "2.2.0").is_lt()
+    }
+
+    pub fn build_draw_list(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+    ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let (title, badge_label, badge_tok, confirm_variant) = match self.direction {
+            VersionSwitchDirection::Upgrade => (
+                "Confirm Version Upgrade",
+                "UPGRADE",
+                ColorToken::AccentPrimary,
+                ButtonVariant::Primary,
+            ),
+            VersionSwitchDirection::Rollback => (
+                "Confirm Version Rollback",
+                "ROLLBACK",
+                ColorToken::AccentAmber,
+                ButtonVariant::Danger,
+            ),
+            VersionSwitchDirection::Reinstall => (
+                "Confirm Version Reinstall",
+                "REINSTALL",
+                ColorToken::AccentCyan,
+                ButtonVariant::Primary,
+            ),
+        };
+        let frame = ModalDialogFrame::new(
+            title,
+            vec![
+                Button::new("vsw_confirm", "Confirm & Switch Now", confirm_variant)
+                    .with_width(174.0),
+                Button::new("vsw_cancel", "Cancel", ButtonVariant::Secondary).with_width(96.0),
+            ],
+        );
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        let x = content.x + 14.0;
+        let w = (content.width - 28.0).max(200.0);
+        let mut y = content.y + 12.0;
+
+        let banner = RectF::new(x, y, w, 34.0);
+        draw_list.fill_rounded_rect(banner, 5.0, ThemeColor::with_alpha(badge_tok, 0.14));
+        draw_list.stroke_rounded_rect(banner, 5.0, 1.0, badge_tok);
+
+        let pill = RectF::new(banner.x + 8.0, banner.y + 6.0, 86.0, 22.0);
+        draw_list.fill_rounded_rect(pill, 4.0, badge_tok);
+        draw_list.draw_text(
+            pill,
+            badge_label,
+            TextDrawStyle::default()
+                .with_size(11.0)
+                .with_weight(700)
+                .with_alignment(TextAlignment::Center),
+            ColorToken::CloseTextHot,
+        );
+        draw_list.draw_text(
+            RectF::new(
+                pill.right() + 10.0,
+                banner.y,
+                (banner.width - 112.0).max(120.0),
+                banner.height,
+            ),
+            &format!("v{}  ->  {}", self.current_version, self.tag_name),
+            TextDrawStyle::default()
+                .with_size(12.5)
+                .with_weight(700)
+                .with_alignment(TextAlignment::Leading),
+            ColorToken::TextPrimary,
+        );
+        y += 44.0;
+
+        let pkg_summary = if self.asset_name.is_empty() {
+            match self.install_mode {
+                InstallMode::Portable => "Portable Standalone (verified on download)".to_string(),
+                InstallMode::InstalledSetup => {
+                    "Windows Setup Installer (verified on download)".to_string()
+                }
+            }
+        } else {
+            format!(
+                "{} ({})",
+                self.asset_name,
+                format_bytes_compact(self.asset_size)
+            )
+        };
+        draw_kv_row(draw_list, x, y, w, "Package:", &pkg_summary);
+        y += 22.0;
+
+        let verify_text = if self.has_sha256 {
+            "SHA-256 Verified (official GitHub SHA256SUMS.txt enforced before swap)"
+        } else {
+            "SHA-256 verification required before swap"
+        };
+        draw_kv_row(draw_list, x, y, w, "Integrity:", verify_text);
+        y += 26.0;
+
+        let summary_h = if self.direction == VersionSwitchDirection::Rollback {
+            54.0
+        } else {
+            72.0
+        };
+        draw_list.draw_text(
+            RectF::new(x, y, w, summary_h),
+            "Zero-bloat cleanup: old version files and temporary staging folders are removed automatically (0 B leftover). Your download list, settings, and encrypted vault are preserved.",
+            TextDrawStyle::default()
+                .with_size(11.5)
+                .with_word_wrapping(true)
+                .with_trim(false),
+            ColorToken::TextPrimary,
+        );
+        y += summary_h + 6.0;
+
+        if self.direction == VersionSwitchDirection::Rollback {
+            let note_h = (content.bottom() - y - 8.0).max(58.0);
+            let note_rect = RectF::new(x, y, w, note_h);
+            draw_list.fill_rounded_rect(
+                note_rect,
+                5.0,
+                ThemeColor::with_alpha(ColorToken::AccentAmber, 0.12),
+            );
+            draw_list.stroke_rounded_rect(note_rect, 5.0, 1.0, ColorToken::AccentAmber);
+            let mut note = String::from(
+                "Notifications: While rolled back, you will only be notified once if a brand-new release ships on GitHub (never nagged repeatedly).",
+            );
+            if self.is_legacy_setup_rollback() {
+                note.push_str(
+                    "\nLegacy Setup (< v2.2.0): Final staging cleanup completes safely on reboot or next return to v2.2.0+.",
+                );
+            }
+            draw_list.draw_text(
+                note_rect.inset(8.0, 6.0),
+                &note,
+                TextDrawStyle::default()
+                    .with_size(11.0)
+                    .with_word_wrapping(true)
+                    .with_trim(false),
+                ColorToken::TextPrimary,
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingUpdateUiFeedback {
+    ManualCheck,
+    CatalogRefresh,
+    CleanStaging,
+}
+
 // ============================================================================
 // OptionsDialog
 // ============================================================================
@@ -2141,6 +2428,7 @@ pub struct OptionsDialog {
     pub download_panels_modal: DownloadPanelsModal,
     pub archive_passwords_modal: ArchivePasswordsModal,
     pub host_limits_modal: HostLimitsModal,
+    pub version_switch_modal: VersionSwitchConfirmModal,
 
     // Tab 0: General
     pub hotkey_input: TextInput,
@@ -2220,6 +2508,11 @@ pub struct OptionsDialog {
     // Tab 10: Updates & P2P
     pub tor_port_input: TextInput,
     pub tor_blocklist_input: TextInput,
+    pub update_status: UpdateStatusView,
+    pub selected_release_index: Option<usize>,
+    pub releases_scroll_offset: usize,
+    catalog_auto_fetch_requested: bool,
+    pending_update_feedback: Option<PendingUpdateUiFeedback>,
 
     // Per-tab scrolling, hover/press visual feedback, and side-effect queue
     pub tab_scroll_y: [f32; 11],
@@ -2228,6 +2521,7 @@ pub struct OptionsDialog {
     last_browsers_clb_rect: RectF,
     last_logins_table_rect: RectF,
     last_debrid_table_rect: RectF,
+    last_releases_table_rect: RectF,
     pub hovered_action_id: Option<String>,
     pub pressed_action_id: Option<String>,
     pending_side_effects: Vec<OptionsSideEffect>,
@@ -2556,6 +2850,7 @@ impl OptionsDialog {
             download_panels_modal,
             archive_passwords_modal,
             host_limits_modal,
+            version_switch_modal: VersionSwitchConfirmModal::default(),
             hotkey_input,
             browsers_clb,
             lang_dropdown,
@@ -2613,14 +2908,20 @@ impl OptionsDialog {
             vault_was_purged: false,
             tor_port_input,
             tor_blocklist_input,
+            update_status: UpdateStatusView::default(),
+            selected_release_index: None,
+            releases_scroll_offset: 0,
+            catalog_auto_fetch_requested: false,
+            pending_update_feedback: None,
             tab_scroll_y: [0.0; 11],
             last_tab_content_heights: [
-                396.0, 388.0, 408.0, 412.0, 382.0, 398.0, 366.0, 386.0, 266.0, 382.0, 392.0,
+                396.0, 388.0, 408.0, 412.0, 382.0, 398.0, 366.0, 386.0, 266.0, 382.0, 662.0,
             ],
             last_page_rect: RectF::default(),
             last_browsers_clb_rect: RectF::default(),
             last_logins_table_rect: RectF::default(),
             last_debrid_table_rect: RectF::default(),
+            last_releases_table_rect: RectF::default(),
             hovered_action_id: None,
             pressed_action_id: None,
             pending_side_effects: Vec::new(),
@@ -2693,6 +2994,209 @@ impl OptionsDialog {
     /// Updates live rolling download quota usage displayed on Tab 4 (`Connection`).
     pub fn set_quota_used_bytes(&mut self, used_bytes: u64) {
         self.quota_used_bytes = used_bytes;
+    }
+
+    /// Synchronizes live [`UpdateStatusView`] catalog, staging bytes, install mode, and history into Tab 10.
+    pub fn sync_update_status(&mut self, status: &UpdateStatusView) {
+        let prev_tag = self
+            .selected_release_index
+            .and_then(|i| self.update_status.available_releases.get(i))
+            .map(|r| r.tag_name.clone());
+        self.update_status = status.clone();
+        if !status.available_releases.is_empty() || status.fetching_releases {
+            self.catalog_auto_fetch_requested = true;
+        }
+        if self.update_status.available_releases.is_empty() {
+            self.selected_release_index = None;
+            self.releases_scroll_offset = 0;
+        } else {
+            let preserved = prev_tag.and_then(|tag| {
+                self.update_status
+                    .available_releases
+                    .iter()
+                    .position(|r| r.tag_name.eq_ignore_ascii_case(&tag))
+            });
+            self.selected_release_index = preserved.or(Some(0));
+            let max_off = self
+                .update_status
+                .available_releases
+                .len()
+                .saturating_sub(1);
+            if self.releases_scroll_offset > max_off {
+                self.releases_scroll_offset = max_off;
+            }
+        }
+
+        match self.pending_update_feedback {
+            Some(PendingUpdateUiFeedback::ManualCheck) if !status.checking => {
+                self.pending_update_feedback = None;
+                if let Some(ref err) = status.last_error {
+                    self.status_banner = Some((format!("Update check failed: {err}"), true));
+                } else if let Some(ref res) = status.latest_result {
+                    if !res.ok {
+                        let msg = if res.error_message.trim().is_empty() {
+                            "Update check failed.".to_string()
+                        } else {
+                            format!("Update check failed: {}", res.error_message.trim())
+                        };
+                        self.status_banner = Some((msg, true));
+                    } else if res.update_available {
+                        self.status_banner = Some((
+                            format!(
+                                "Update available: v{} (installed v{}).",
+                                res.latest_version, res.current_version
+                            ),
+                            false,
+                        ));
+                    } else {
+                        self.status_banner = Some((
+                            format!("You are up to date (v{}).", res.current_version),
+                            false,
+                        ));
+                    }
+                } else {
+                    self.status_banner = Some((
+                        format!(
+                            "You are up to date (v{}).",
+                            self.effective_current_version()
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Some(PendingUpdateUiFeedback::CatalogRefresh) if !status.fetching_releases => {
+                self.pending_update_feedback = None;
+                if let Some(ref err) = status.last_error {
+                    self.status_banner = Some((format!("Failed to load releases: {err}"), true));
+                } else if status.available_releases.is_empty() {
+                    self.status_banner = Some(("No GitHub releases found.".to_string(), false));
+                } else {
+                    let count = status.available_releases.len();
+                    let noun = if count == 1 { "release" } else { "releases" };
+                    self.status_banner = Some((format!("Loaded {count} GitHub {noun}."), false));
+                }
+            }
+            Some(PendingUpdateUiFeedback::CleanStaging) => {
+                self.pending_update_feedback = None;
+                if let Some(ref err) = status.last_error {
+                    self.status_banner = Some((format!("Staging cleanup issue: {err}"), true));
+                } else {
+                    let rem = format_bytes_compact(status.staging_bytes as i64);
+                    self.status_banner =
+                        Some((format!("Update staging cleaned ({rem} remaining)."), false));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn should_auto_fetch_releases(&self) -> bool {
+        self.update_status.available_releases.is_empty()
+            && !self.update_status.fetching_releases
+            && !self.catalog_auto_fetch_requested
+    }
+
+    pub fn mark_catalog_fetch_started(&mut self) {
+        self.catalog_auto_fetch_requested = true;
+        self.update_status.fetching_releases = true;
+    }
+
+    pub fn selected_release(&self) -> Option<&ReleaseCatalogEntry> {
+        self.selected_release_index
+            .and_then(|i| self.update_status.available_releases.get(i))
+    }
+
+    pub fn resolved_update_repo_slug(&self) -> &str {
+        let trimmed = self.draft.update_repo_slug.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sshihabb007/MHS-DOWNLOAD-MANAGER") {
+            DEFAULT_REPO_SLUG
+        } else {
+            trimmed
+        }
+    }
+
+    fn effective_current_version(&self) -> &str {
+        let v = self.update_status.current_version.trim();
+        if v.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            v
+        }
+    }
+
+    fn is_version_switch_busy(&self) -> bool {
+        matches!(
+            self.update_status.install_state,
+            UpdateInstallState::Downloading { .. }
+                | UpdateInstallState::VerifyingSha256
+                | UpdateInstallState::Swapping
+                | UpdateInstallState::ReadyToRestart
+        )
+    }
+
+    pub fn open_version_switch_confirm_for_selected(&mut self) -> bool {
+        if self.is_version_switch_busy() {
+            return false;
+        }
+        let Some(entry) = self.selected_release().cloned() else {
+            return false;
+        };
+        if entry.primary_asset.is_none() || !entry.has_verified_checksum_source() {
+            self.status_banner = Some((
+                format!(
+                    "{} cannot be installed automatically: missing verified package or SHA256SUMS.txt.",
+                    entry.tag_name
+                ),
+                true,
+            ));
+            return false;
+        }
+        let cur = self.effective_current_version().to_string();
+        let mode = self.update_status.install_mode;
+        self.version_switch_modal = VersionSwitchConfirmModal::from_entry(&entry, &cur, mode);
+        self.open_sub_modal(OptionsSubModalKind::VersionSwitchConfirm);
+        true
+    }
+
+    pub fn open_version_switch_confirm_for_quick_rollback(&mut self) -> bool {
+        if self.is_version_switch_busy() {
+            return false;
+        }
+        let Some(prev) = self
+            .update_status
+            .previous_version
+            .as_deref()
+            .map(normalize_version_string)
+            .filter(|v| !v.is_empty())
+        else {
+            return false;
+        };
+        let cur = self.effective_current_version().to_string();
+        let mode = self.update_status.install_mode;
+        self.version_switch_modal = VersionSwitchConfirmModal::for_quick_rollback(
+            &prev,
+            &cur,
+            mode,
+            &self.update_status.available_releases,
+        );
+        self.open_sub_modal(OptionsSubModalKind::VersionSwitchConfirm);
+        true
+    }
+
+    pub fn confirm_version_switch(&mut self) -> Result<(), String> {
+        let tag = self.version_switch_modal.tag_name.trim().to_string();
+        if tag.is_empty() {
+            return Err("Target version tag cannot be empty".to_string());
+        }
+        let allow_reinstall = self.version_switch_modal.allow_reinstall
+            || self.version_switch_modal.direction == VersionSwitchDirection::Reinstall;
+        self.pending_side_effects
+            .push(OptionsSideEffect::SwitchToVersion {
+                tag_name: tag.clone(),
+                allow_reinstall,
+            });
+        self.status_banner = Some((format!("Starting verified switch to {tag}..."), false));
+        Ok(())
     }
 
     /// Populates the VPN Kill-Switch adapter dropdown on Tab 7 from live OS network interfaces,
@@ -2949,6 +3453,28 @@ impl OptionsDialog {
                     .clamp(0, max_off as isize)
                     as usize;
                 if self.debrid_scroll_offset != prev {
+                    return true;
+                }
+            }
+        }
+
+        let over_releases =
+            cursor_pos.is_some_and(|(x, y)| self.last_releases_table_rect.contains(x, y));
+        if self.active_tab == OptionsTab::UpdatesP2p && over_releases {
+            let visible = ((self.last_releases_table_rect.height - 26.0) / 24.0)
+                .floor()
+                .max(1.0) as usize;
+            let max_off = self
+                .update_status
+                .available_releases
+                .len()
+                .saturating_sub(visible);
+            if max_off > 0 {
+                let prev = self.releases_scroll_offset;
+                self.releases_scroll_offset = (self.releases_scroll_offset as isize + step_rows)
+                    .clamp(0, max_off as isize)
+                    as usize;
+                if self.releases_scroll_offset != prev {
                     return true;
                 }
             }
@@ -3493,6 +4019,13 @@ impl OptionsDialog {
                 .set_text(self.draft.debrid_accounts[idx].encrypted_api_token.expose());
             return true;
         }
+        if let Some(idx_str) = action_id.strip_prefix("opt_rel_row:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < self.update_status.available_releases.len()
+        {
+            self.selected_release_index = Some(idx);
+            return true;
+        }
         if let Some(idx_str) = action_id.strip_prefix("hl_row:")
             && let Ok(idx) = idx_str.parse::<usize>()
             && idx < self.draft.host_connection_limits.len()
@@ -3525,6 +4058,21 @@ impl OptionsDialog {
                 let max_off = self.draft.debrid_accounts.len().saturating_sub(1);
                 self.debrid_scroll_offset = (prev + 1).min(max_off);
                 self.debrid_scroll_offset != prev
+            }
+            "opt_rel_scroll_up" => {
+                let prev = self.releases_scroll_offset;
+                self.releases_scroll_offset = prev.saturating_sub(1);
+                self.releases_scroll_offset != prev
+            }
+            "opt_rel_scroll_down" => {
+                let prev = self.releases_scroll_offset;
+                let max_off = self
+                    .update_status
+                    .available_releases
+                    .len()
+                    .saturating_sub(1);
+                self.releases_scroll_offset = (prev + 1).min(max_off);
+                self.releases_scroll_offset != prev
             }
             "hl_scroll_up" => {
                 self.host_limits_modal
@@ -4006,6 +4554,9 @@ impl OptionsDialog {
                 true
             }
             "opt_check_updates" => {
+                self.update_status.checking = true;
+                self.update_status.last_error = None;
+                self.pending_update_feedback = Some(PendingUpdateUiFeedback::ManualCheck);
                 self.pending_side_effects
                     .push(OptionsSideEffect::CheckForUpdates);
                 self.status_banner = Some((
@@ -4019,6 +4570,52 @@ impl OptionsDialog {
                 self.pending_side_effects
                     .push(OptionsSideEffect::ResetSkippedVersion);
                 self.status_banner = Some(("Skipped update version cleared.".to_string(), false));
+                true
+            }
+            "opt_refresh_releases" => {
+                self.mark_catalog_fetch_started();
+                self.update_status.last_error = None;
+                self.pending_update_feedback = Some(PendingUpdateUiFeedback::CatalogRefresh);
+                self.pending_side_effects
+                    .push(OptionsSideEffect::RefreshReleaseCatalog {
+                        include_prereleases: self.draft.update_include_prereleases,
+                    });
+                self.status_banner =
+                    Some(("Loading GitHub Releases catalog...".to_string(), false));
+                true
+            }
+            "opt_clean_staging" => {
+                self.pending_update_feedback = Some(PendingUpdateUiFeedback::CleanStaging);
+                self.pending_side_effects
+                    .push(OptionsSideEffect::CleanUpdateStaging);
+                self.status_banner = Some((
+                    "Cleaning leftover update staging files...".to_string(),
+                    false,
+                ));
+                true
+            }
+            "opt_rel_github_notes" => {
+                let url = self
+                    .selected_release()
+                    .map(|r| r.html_url.trim())
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://github.com/{}/releases",
+                            self.resolved_update_repo_slug()
+                        )
+                    });
+                self.pending_side_effects
+                    .push(OptionsSideEffect::OpenExternalUrl(url));
+                true
+            }
+            "opt_rel_switch" => {
+                self.open_version_switch_confirm_for_selected();
+                true
+            }
+            "opt_quick_rollback" => {
+                self.open_version_switch_confirm_for_quick_rollback();
                 true
             }
             "opt_sub:CategoryEditor" => {
@@ -4190,11 +4787,29 @@ impl OptionsDialog {
         draw_list: &mut DrawList,
         hits: &mut Option<&mut Vec<DialogHit>>,
     ) {
-        let mut btn = Button::new(action_id, label, variant);
-        btn.hovered = self.hovered_action_id.as_deref() == Some(action_id);
-        btn.pressed = self.pressed_action_id.as_deref() == Some(action_id);
+        self.draw_button_clipped_enabled(
+            action_id, label, variant, true, rect, clip, palette, draw_list, hits,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button_clipped_enabled(
+        &self,
+        action_id: &str,
+        label: &str,
+        variant: ButtonVariant,
+        enabled: bool,
+        rect: RectF,
+        clip: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: &mut Option<&mut Vec<DialogHit>>,
+    ) {
+        let mut btn = Button::new(action_id, label, variant).with_enabled(enabled);
+        btn.hovered = enabled && self.hovered_action_id.as_deref() == Some(action_id);
+        btn.pressed = enabled && self.pressed_action_id.as_deref() == Some(action_id);
         btn.build_draw_list(rect, palette, draw_list);
-        if let Some(visible) = intersect_rect(rect, clip) {
+        if enabled && let Some(visible) = intersect_rect(rect, clip) {
             super::record_action_hit(hits, visible, action_id);
         }
     }
@@ -4404,13 +5019,14 @@ impl OptionsDialog {
                 (h, open_dd)
             }
             OptionsTab::UpdatesP2p => {
-                let h = self.render_tab_updates_p2p(
+                let (h, tbl_rect) = self.render_tab_updates_p2p(
                     scrolled_page,
                     inner_clip,
                     palette,
                     draw_list,
                     &mut bg_hits,
                 );
+                self.last_releases_table_rect = tbl_rect;
                 (h, None)
             }
         };
@@ -4532,6 +5148,10 @@ impl OptionsDialog {
                         &self.draft.host_connection_limits,
                         hits,
                     )?;
+                }
+                OptionsSubModalKind::VersionSwitchConfirm => {
+                    self.version_switch_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
                 }
                 OptionsSubModalKind::OptionsHelp => {
                     render_options_help_submodal(sub_bounds, palette, draw_list, hits)?;
@@ -6737,31 +7357,27 @@ impl OptionsDialog {
     }
 
     // ------------------------------------------------------------------------
-    // Tab 10: Updates & P2P (Check for Updates Now... + Reset Skipped Version)
+    // Tab 10: Updates & P2P (Auto-Updater, Version Manager & Rollback, P2P)
     // ------------------------------------------------------------------------
     fn render_tab_updates_p2p(
-        &self,
+        &mut self,
         page: RectF,
         clip: RectF,
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
         hits: &mut Option<&mut Vec<DialogHit>>,
-    ) -> f32 {
+    ) -> (f32, RectF) {
         let x = page.x + 14.0;
         let w = (page.width - 28.0).max(200.0);
         draw_section_banner(
             draw_list,
             RectF::new(x, page.y + 8.0, w, 24.0),
-            "GitHub Releases Auto-Updater, BitTorrent P2P & Watchdog",
+            "GitHub Releases Auto-Updater, Version Manager & BitTorrent P2P",
             palette,
         );
 
-        let repo_slug = if self.draft.update_repo_slug.trim().is_empty() {
-            "sshihabb007/MHS-DOWNLOAD-MANAGER"
-        } else {
-            self.draft.update_repo_slug.trim()
-        };
-        let upd_grp = RectF::new(x, page.y + 38.0, w, 148.0);
+        let repo_slug = self.resolved_update_repo_slug().to_string();
+        let upd_grp = RectF::new(x, page.y + 38.0, w, 152.0);
         draw_group_box(
             draw_list,
             upd_grp,
@@ -6773,7 +7389,7 @@ impl OptionsDialog {
 
         self.draw_toggle_clipped(
             "opt_tog:auto_update",
-            "Automatically check GitHub Releases for software updates (startup + every 6h)",
+            "Auto-check GitHub Releases (notify every 4 days; 1x per new release when rolled back)",
             self.draft.auto_check_updates,
             RectF::new(gx, upd_grp.y + 22.0, gw, 22.0),
             clip,
@@ -6791,34 +7407,80 @@ impl OptionsDialog {
             draw_list,
             hits,
         );
+
+        let cur_ver = self.effective_current_version().to_string();
+        let mode_label = match self.update_status.install_mode {
+            InstallMode::Portable => "Portable",
+            InstallMode::InstalledSetup => "Setup",
+        };
+        let staging_label = format_bytes_compact(self.update_status.staging_bytes as i64);
+        let skipped_suffix = if self.draft.skipped_update_version.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  |  Skipped: v{}",
+                self.draft.skipped_update_version.trim()
+            )
+        };
         let ver_text = format!(
-            "Installed Version: v{}  |  Last Check: {}{}",
-            env!("CARGO_PKG_VERSION"),
-            if self.draft.last_update_check_utc.trim().is_empty() {
-                "Never"
-            } else {
-                self.draft.last_update_check_utc.trim()
-            },
-            if self.draft.skipped_update_version.trim().is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  |  Skipped: v{}",
-                    self.draft.skipped_update_version.trim()
-                )
-            }
+            "Installed: v{cur_ver} ({mode_label})  |  Staging: {staging_label}{skipped_suffix}"
         );
+        let status_w = if self.update_status.rolled_back_mode {
+            (gw - 96.0).max(120.0)
+        } else {
+            gw
+        };
         draw_list.draw_text(
-            RectF::new(gx, upd_grp.y + 76.0, gw, 24.0),
+            RectF::new(gx, upd_grp.y + 76.0, status_w, 22.0),
             &ver_text,
             TextDrawStyle::default().with_size(11.5),
             ColorToken::TextSecondary,
         );
+        if self.update_status.rolled_back_mode {
+            let rb_pill = RectF::new(gx + gw - 88.0, upd_grp.y + 76.0, 88.0, 20.0);
+            draw_list.fill_rounded_rect(
+                rb_pill,
+                4.0,
+                ThemeColor::with_alpha(ColorToken::AccentAmber, 0.22),
+            );
+            draw_list.stroke_rounded_rect(rb_pill, 4.0, 1.0, ColorToken::AccentAmber);
+            draw_list.draw_text(
+                rb_pill,
+                "Rolled Back",
+                TextDrawStyle::default()
+                    .with_size(10.5)
+                    .with_weight(700)
+                    .with_alignment(TextAlignment::Center),
+                ColorToken::AccentAmber,
+            );
+        }
+
+        let bar_y = upd_grp.y + 108.0;
         self.draw_button_clipped(
             "opt_check_updates",
             "Check for Updates Now...",
             ButtonVariant::Primary,
-            RectF::new(gx, upd_grp.y + 108.0, 192.0, 28.0),
+            RectF::new(gx, bar_y, 166.0, 28.0),
+            clip,
+            palette,
+            draw_list,
+            hits,
+        );
+        self.draw_button_clipped(
+            "opt_refresh_releases",
+            "Refresh Versions",
+            ButtonVariant::Secondary,
+            RectF::new(gx + 172.0, bar_y, 128.0, 28.0),
+            clip,
+            palette,
+            draw_list,
+            hits,
+        );
+        self.draw_button_clipped(
+            "opt_clean_staging",
+            "Clean Staging",
+            ButtonVariant::Secondary,
+            RectF::new(gx + 306.0, bar_y, 112.0, 28.0),
             clip,
             palette,
             draw_list,
@@ -6826,16 +7488,422 @@ impl OptionsDialog {
         );
         self.draw_button_clipped(
             "opt_reset_skipped_ver",
-            "Reset Skipped Version",
+            "Reset Skipped",
             ButtonVariant::Secondary,
-            RectF::new(gx + 202.0, upd_grp.y + 108.0, 174.0, 28.0),
+            RectF::new(gx + 424.0, bar_y, 116.0, 28.0),
             clip,
             palette,
             draw_list,
             hits,
         );
 
-        let p2p_grp = RectF::new(x, upd_grp.bottom() + 10.0, w, 184.0);
+        let vm_grp = RectF::new(x, upd_grp.bottom() + 10.0, w, 256.0);
+        draw_group_box(draw_list, vm_grp, "Version Manager & Rollback", palette);
+
+        let table_rect = RectF::new(gx, vm_grp.y + 22.0, gw, 126.0);
+        draw_list.fill_rect(table_rect, ColorToken::BackgroundCard);
+        draw_list.stroke_rect(table_rect, 1.0, ColorToken::ButtonBorder);
+
+        let hdr = RectF::new(
+            table_rect.x + 1.0,
+            table_rect.y + 1.0,
+            table_rect.width - 2.0,
+            24.0,
+        );
+        draw_list.fill_rect(hdr, ColorToken::GridHeaderBackground);
+        draw_list.draw_line(
+            PointF::new(hdr.x, hdr.bottom()),
+            PointF::new(hdr.right(), hdr.bottom()),
+            1.0,
+            ColorToken::GridHeaderBorder,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 8.0, hdr.y, 102.0, hdr.height),
+            "Version",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 114.0, hdr.y, 132.0, hdr.height),
+            "Status",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(hdr.x + 250.0, hdr.y, 96.0, hdr.height),
+            "Published",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+        draw_list.draw_text(
+            RectF::new(
+                hdr.x + 350.0,
+                hdr.y,
+                (hdr.width - 356.0).max(90.0),
+                hdr.height,
+            ),
+            "Package",
+            TextDrawStyle::default().with_size(11.5).with_weight(600),
+            ColorToken::GridHeaderText,
+        );
+
+        let body_rect = RectF::from_ltrb(
+            table_rect.x + 1.0,
+            hdr.bottom(),
+            table_rect.right() - 1.0,
+            table_rect.bottom() - 1.0,
+        );
+        let row_h = 24.0f32;
+        let visible_rows = ((body_rect.height - 2.0) / row_h).floor().max(1.0) as usize;
+        let total = self.update_status.available_releases.len();
+        let max_off = total.saturating_sub(visible_rows);
+        if self.releases_scroll_offset > max_off {
+            self.releases_scroll_offset = max_off;
+        }
+        let needs_scroll = total > visible_rows;
+        let row_w = if needs_scroll {
+            (body_rect.width - PAGE_SCROLLBAR_WIDTH - 2.0).max(160.0)
+        } else {
+            body_rect.width - 2.0
+        };
+
+        let table_clip = intersect_rect(body_rect, clip).unwrap_or(body_rect);
+        draw_list.push_clip(table_clip);
+        if self.update_status.available_releases.is_empty() {
+            let (empty_msg, empty_col) = if self.update_status.fetching_releases {
+                (
+                    "Loading GitHub releases...".to_string(),
+                    ColorToken::AccentCyan,
+                )
+            } else if let Some(ref err) = self.update_status.last_error {
+                (
+                    format!("Failed to load releases: {err}"),
+                    ColorToken::AccentRed,
+                )
+            } else {
+                (
+                    "Click Refresh Versions to load releases from GitHub.".to_string(),
+                    ColorToken::TextSecondary,
+                )
+            };
+            draw_list.draw_text(
+                RectF::new(
+                    body_rect.x + 10.0,
+                    body_rect.y + 12.0,
+                    body_rect.width - 20.0,
+                    44.0,
+                ),
+                &empty_msg,
+                TextDrawStyle::default()
+                    .with_size(11.5)
+                    .with_word_wrapping(true)
+                    .with_trim(false),
+                empty_col,
+            );
+        } else {
+            let mut ry = body_rect.y + 2.0;
+            for (idx, rel) in self
+                .update_status
+                .available_releases
+                .iter()
+                .enumerate()
+                .skip(self.releases_scroll_offset)
+                .take(visible_rows)
+            {
+                let row_rect = RectF::new(body_rect.x + 1.0, ry, row_w, 23.0);
+                let is_hovered = self
+                    .hovered_action_id
+                    .as_deref()
+                    .and_then(|h| h.strip_prefix("opt_rel_row:"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    == Some(idx);
+                if self.selected_release_index == Some(idx) {
+                    draw_list.fill_rect(row_rect, ColorToken::GridRowSelectedFill);
+                } else if is_hovered {
+                    draw_list.fill_rect(row_rect, ColorToken::DropdownItemHover);
+                }
+                let dir = rel.direction.unwrap_or_else(|| {
+                    if rel.is_current {
+                        VersionSwitchDirection::Reinstall
+                    } else {
+                        classify_version_switch(&rel.version, &cur_ver)
+                    }
+                });
+                let (status_label, status_col) = if rel.is_current && rel.is_latest {
+                    ("Current (Latest)", ColorToken::AccentCyan)
+                } else if rel.is_current {
+                    ("Current", ColorToken::AccentCyan)
+                } else if rel.is_latest && dir == VersionSwitchDirection::Upgrade {
+                    ("Latest / Upgrade", ColorToken::AccentGreen)
+                } else if dir == VersionSwitchDirection::Upgrade {
+                    ("Upgrade", ColorToken::AccentGreen)
+                } else if dir == VersionSwitchDirection::Rollback {
+                    ("Rollback", ColorToken::AccentAmber)
+                } else {
+                    ("Reinstall", ColorToken::TextSecondary)
+                };
+                let status_with_pre = if rel.is_prerelease {
+                    format!("{status_label} (Pre)")
+                } else {
+                    status_label.to_string()
+                };
+                let published = format_release_date_short(&rel.published_at);
+                let pkg_label = match rel.primary_asset.as_ref() {
+                    Some(asset) if asset.size > 0 => {
+                        format!("{} ({})", asset.name, format_bytes_compact(asset.size))
+                    }
+                    Some(asset) => asset.name.clone(),
+                    None => "No compatible asset".to_string(),
+                };
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 8.0, row_rect.y, 102.0, row_rect.height),
+                    &rel.tag_name,
+                    TextDrawStyle::default().with_size(11.5).with_weight(600),
+                    ColorToken::TextPrimary,
+                );
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 114.0, row_rect.y, 132.0, row_rect.height),
+                    &status_with_pre,
+                    TextDrawStyle::default().with_size(11.5).with_weight(600),
+                    status_col,
+                );
+                draw_list.draw_text(
+                    RectF::new(row_rect.x + 250.0, row_rect.y, 96.0, row_rect.height),
+                    published,
+                    TextDrawStyle::default().with_size(11.5),
+                    ColorToken::TextSecondary,
+                );
+                draw_list.draw_text(
+                    RectF::new(
+                        row_rect.x + 350.0,
+                        row_rect.y,
+                        (row_rect.width - 356.0).max(80.0),
+                        row_rect.height,
+                    ),
+                    &pkg_label,
+                    TextDrawStyle::default().with_size(11.5),
+                    if rel.primary_asset.is_some() {
+                        ColorToken::TextSecondary
+                    } else {
+                        ColorToken::AccentRed
+                    },
+                );
+                if let Some(vis) = intersect_rect(row_rect, table_clip) {
+                    super::record_action_hit(hits, vis, format!("opt_rel_row:{idx}"));
+                }
+                ry += row_h;
+            }
+            if needs_scroll {
+                let sb_rect = RectF::new(
+                    body_rect.right() - PAGE_SCROLLBAR_WIDTH,
+                    body_rect.y,
+                    PAGE_SCROLLBAR_WIDTH,
+                    body_rect.height,
+                );
+                draw_table_scrollbar(
+                    sb_rect,
+                    table_clip,
+                    self.releases_scroll_offset,
+                    visible_rows,
+                    total,
+                    "opt_rel_scroll_up",
+                    "opt_rel_scroll_down",
+                    draw_list,
+                    hits,
+                );
+            }
+        }
+        draw_list.pop_clip();
+
+        let info_rect = RectF::new(gx, table_rect.bottom() + 8.0, gw, 56.0);
+        draw_list.fill_rounded_rect(info_rect, 4.0, ColorToken::BackgroundCard);
+        draw_list.stroke_rounded_rect(info_rect, 4.0, 1.0, ColorToken::Border);
+
+        let selected = self.selected_release().cloned();
+        if let Some(ref rel) = selected {
+            let title_text = if rel.release_title.trim().is_empty() {
+                rel.tag_name.as_str()
+            } else {
+                rel.release_title.trim()
+            };
+            draw_list.draw_text(
+                RectF::new(
+                    info_rect.x + 8.0,
+                    info_rect.y + 5.0,
+                    (info_rect.width - 236.0).max(100.0),
+                    20.0,
+                ),
+                title_text,
+                TextDrawStyle::default().with_size(11.5).with_weight(600),
+                ColorToken::TextPrimary,
+            );
+            let has_sha = rel.has_verified_checksum_source();
+            let sha_tok = if has_sha {
+                ColorToken::AccentGreen
+            } else {
+                ColorToken::AccentRed
+            };
+            let sha_pill = RectF::new(info_rect.right() - 222.0, info_rect.y + 6.0, 112.0, 20.0);
+            draw_list.fill_rounded_rect(sha_pill, 4.0, ThemeColor::with_alpha(sha_tok, 0.16));
+            draw_list.stroke_rounded_rect(sha_pill, 4.0, 1.0, sha_tok);
+            draw_list.draw_text(
+                sha_pill,
+                if has_sha {
+                    "SHA-256 Verified"
+                } else {
+                    "Missing SHA-256"
+                },
+                TextDrawStyle::default()
+                    .with_size(10.5)
+                    .with_weight(700)
+                    .with_alignment(TextAlignment::Center),
+                sha_tok,
+            );
+            self.draw_button_clipped_enabled(
+                "opt_rel_github_notes",
+                "GitHub Notes",
+                ButtonVariant::Secondary,
+                !rel.html_url.trim().is_empty(),
+                RectF::new(info_rect.right() - 104.0, info_rect.y + 5.0, 98.0, 22.0),
+                clip,
+                palette,
+                draw_list,
+                hits,
+            );
+
+            let snippet = summarize_release_notes_line(&rel.release_notes);
+            draw_list.draw_text(
+                RectF::new(
+                    info_rect.x + 8.0,
+                    info_rect.y + 30.0,
+                    info_rect.width - 16.0,
+                    20.0,
+                ),
+                &snippet,
+                TextDrawStyle::default().with_size(11.0),
+                ColorToken::TextSecondary,
+            );
+        } else {
+            let hint = if self.update_status.fetching_releases {
+                "Fetching release details from GitHub..."
+            } else {
+                "Select a release above to inspect SHA-256 verification status and switch versions."
+            };
+            draw_list.draw_text(
+                RectF::new(
+                    info_rect.x + 8.0,
+                    info_rect.y + 16.0,
+                    info_rect.width - 16.0,
+                    24.0,
+                ),
+                hint,
+                TextDrawStyle::default().with_size(11.5),
+                ColorToken::TextSecondary,
+            );
+        }
+
+        let act_y = info_rect.bottom() + 8.0;
+        let is_busy = self.is_version_switch_busy();
+        let (switch_label, switch_variant, switch_enabled, missing_reason) =
+            if let Some(ref rel) = selected {
+                let dir = rel.direction.unwrap_or_else(|| {
+                    if rel.is_current {
+                        VersionSwitchDirection::Reinstall
+                    } else {
+                        classify_version_switch(&rel.version, &cur_ver)
+                    }
+                });
+                let ver_tag = if rel.tag_name.trim().is_empty() {
+                    format!("v{}", normalize_version_string(&rel.version))
+                } else {
+                    rel.tag_name.clone()
+                };
+                let (lbl, var) = match dir {
+                    VersionSwitchDirection::Upgrade => {
+                        (format!("Upgrade to {ver_tag}"), ButtonVariant::Primary)
+                    }
+                    VersionSwitchDirection::Rollback => {
+                        (format!("Rollback to {ver_tag}"), ButtonVariant::Secondary)
+                    }
+                    VersionSwitchDirection::Reinstall => {
+                        (format!("Reinstall {ver_tag}"), ButtonVariant::Secondary)
+                    }
+                };
+                let has_asset = rel.primary_asset.is_some();
+                let has_sha = rel.has_verified_checksum_source();
+                let ready = has_asset && has_sha && !is_busy;
+                let reason = if !has_asset {
+                    Some("No package for install mode")
+                } else if !has_sha {
+                    Some("Missing SHA-256 checksum")
+                } else {
+                    None
+                };
+                (lbl, var, ready, reason)
+            } else {
+                (
+                    "Select a Version".to_string(),
+                    ButtonVariant::Secondary,
+                    false,
+                    None,
+                )
+            };
+
+        self.draw_button_clipped_enabled(
+            "opt_rel_switch",
+            &switch_label,
+            switch_variant,
+            switch_enabled,
+            RectF::new(gx, act_y, 196.0, 28.0),
+            clip,
+            palette,
+            draw_list,
+            hits,
+        );
+
+        let mut next_x = gx + 204.0;
+        if let Some(prev_ver) = self
+            .update_status
+            .previous_version
+            .as_deref()
+            .map(normalize_version_string)
+            .filter(|v| {
+                !v.is_empty() && !v.eq_ignore_ascii_case(&normalize_version_string(&cur_ver))
+            })
+        {
+            self.draw_button_clipped_enabled(
+                "opt_quick_rollback",
+                &format!("Quick Rollback to v{prev_ver}"),
+                ButtonVariant::Secondary,
+                !is_busy,
+                RectF::new(next_x, act_y, 198.0, 28.0),
+                clip,
+                palette,
+                draw_list,
+                hits,
+            );
+            next_x += 206.0;
+        }
+        let rem_w = (gx + gw) - next_x;
+        if rem_w > 84.0 {
+            if let Some(reason) = missing_reason {
+                draw_list.draw_text(
+                    RectF::new(next_x, act_y + 4.0, rem_w, 20.0),
+                    reason,
+                    TextDrawStyle::default().with_size(11.0),
+                    ColorToken::AccentRed,
+                );
+            } else if self.update_status.fetching_releases {
+                draw_list.draw_text(
+                    RectF::new(next_x, act_y + 4.0, rem_w, 20.0),
+                    "Refreshing...",
+                    TextDrawStyle::default().with_size(11.0),
+                    ColorToken::AccentCyan,
+                );
+            }
+        }
+
+        let p2p_grp = RectF::new(x, vm_grp.bottom() + 10.0, w, 184.0);
         draw_group_box(
             draw_list,
             p2p_grp,
@@ -6935,7 +8003,7 @@ impl OptionsDialog {
             hits,
         );
 
-        (p2p_grp.bottom() - page.y) + 12.0
+        ((p2p_grp.bottom() - page.y) + 12.0, table_rect)
     }
 }
 
@@ -7187,6 +8255,7 @@ fn sub_modal_bounds(kind: OptionsSubModalKind, outer: RectF) -> RectF {
         OptionsSubModalKind::DownloadPanels => (480.0, 265.0),
         OptionsSubModalKind::ArchivePasswords => (460.0, 265.0),
         OptionsSubModalKind::HostLimits => (520.0, 340.0),
+        OptionsSubModalKind::VersionSwitchConfirm => (520.0, 336.0),
         OptionsSubModalKind::OptionsHelp => (520.0, 280.0),
     };
     let w = pref_w.min((outer.width - 32.0).max(320.0));
@@ -7282,6 +8351,34 @@ fn build_browser_clb_items(cfg: &AppConfig) -> Vec<(String, bool)> {
         }
     }
     out
+}
+
+fn format_release_date_short(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+        &trimmed[..10]
+    } else if trimmed.is_empty() {
+        "\u{2014}"
+    } else {
+        trimmed
+    }
+}
+
+fn summarize_release_notes_line(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("No release notes provided.");
+    let cleaned = line.trim_start_matches(['#', '*', '-', ' ', '\t']);
+    let display = if cleaned.is_empty() { line } else { cleaned };
+    let mut chars = display.chars();
+    let snippet: String = chars.by_ref().take(110).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
 }
 
 fn extract_language_iso(raw: &str) -> &str {

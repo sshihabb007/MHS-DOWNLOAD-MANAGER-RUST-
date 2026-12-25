@@ -68,7 +68,16 @@ pub const DEVELOPER_EMAIL_MAILTO: &str =
     "mailto:sshihabb007@gmail.com?subject=MHS%20Download%20Manager";
 pub const DEVELOPER_ACCREDIBLE_URL: &str =
     "https://edu.google.accredible.com/profile/mehedihasanshihab922213/wallet";
-pub const PROJECT_REPO_URL: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER";
+pub const PROJECT_REPO_URL: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-";
+
+fn resolve_project_repo_slug(cfg: &AppConfig) -> &str {
+    let trimmed = cfg.update_repo_slug.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sshihabb007/MHS-DOWNLOAD-MANAGER") {
+        mhs_app::DEFAULT_REPO_SLUG
+    } else {
+        trimmed
+    }
+}
 
 type AsyncChecksumOutcome = Result<(Option<String>, String), String>;
 
@@ -688,12 +697,8 @@ pub struct AboutDialog {
 
 impl AboutDialog {
     pub fn new(cfg: &AppConfig, is_warp: bool, total_items: usize) -> Self {
-        let slug = if cfg.update_repo_slug.trim().is_empty() {
-            "sshihabb007/MHS-DOWNLOAD-MANAGER"
-        } else {
-            cfg.update_repo_slug.trim()
-        };
-        let repo_url = if slug.eq_ignore_ascii_case("sshihabb007/MHS-DOWNLOAD-MANAGER") {
+        let slug = resolve_project_repo_slug(cfg);
+        let repo_url = if slug.eq_ignore_ascii_case(mhs_app::DEFAULT_REPO_SLUG) {
             PROJECT_REPO_URL.to_string()
         } else {
             format!("https://github.com/{slug}")
@@ -1889,11 +1894,7 @@ pub struct RegistrationDialog {
 
 impl RegistrationDialog {
     pub fn new(cfg: &AppConfig) -> Self {
-        let slug = if cfg.update_repo_slug.trim().is_empty() {
-            "sshihabb007/MHS-DOWNLOAD-MANAGER"
-        } else {
-            cfg.update_repo_slug.trim()
-        };
+        let slug = resolve_project_repo_slug(cfg);
         let repo_url = format!("https://github.com/{slug}");
         let license_url = format!("{repo_url}/blob/main/LICENSE");
         let username = std::env::var("USERNAME")
@@ -2033,11 +2034,7 @@ pub struct TellAFriendDialog {
 
 impl TellAFriendDialog {
     pub fn new(cfg: &AppConfig) -> Self {
-        let slug = if cfg.update_repo_slug.trim().is_empty() {
-            "sshihabb007/MHS-DOWNLOAD-MANAGER"
-        } else {
-            cfg.update_repo_slug.trim()
-        };
+        let slug = resolve_project_repo_slug(cfg);
         let repo_url = format!("https://github.com/{slug}");
         let release_url = format!("{repo_url}/releases/latest");
         let invite_message = format!(

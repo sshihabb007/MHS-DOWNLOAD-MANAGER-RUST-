@@ -276,6 +276,18 @@ fn is_github_release_cdn_host(host_lower: &str) -> bool {
     )
 }
 
+fn is_official_mhs_github_path(path: &str) -> bool {
+    has_prefix_ci(path, "/sshihabb007/mhs-download-manager-rust-/")
+        || path.eq_ignore_ascii_case("/sshihabb007/mhs-download-manager-rust-")
+        || has_prefix_ci(path, "/sshihabb007/mhs-download-manager/")
+        || path.eq_ignore_ascii_case("/sshihabb007/mhs-download-manager")
+}
+
+fn is_official_mhs_api_path(path: &str) -> bool {
+    has_prefix_ci(path, "/repos/sshihabb007/mhs-download-manager-rust-/")
+        || has_prefix_ci(path, "/repos/sshihabb007/mhs-download-manager/")
+}
+
 /// Validates that `url` points strictly to HTTPS official MHS or managed helper GitHub endpoints.
 pub fn is_official_github_https_url(url: &str) -> bool {
     let Some(parsed) = parse_trusted_github_https(url) else {
@@ -288,8 +300,7 @@ pub fn is_official_github_https_url(url: &str) -> bool {
     let path = parsed.path();
 
     if host_lower == "github.com" {
-        return has_prefix_ci(path, "/sshihabb007/mhs-download-manager/")
-            || path.eq_ignore_ascii_case("/sshihabb007/mhs-download-manager")
+        return is_official_mhs_github_path(path)
             || has_prefix_ci(path, "/yt-dlp/")
             || has_prefix_ci(path, "/btbn/")
             || has_prefix_ci(path, "/gyand/")
@@ -297,7 +308,7 @@ pub fn is_official_github_https_url(url: &str) -> bool {
             || has_prefix_ci(path, "/mikf/");
     }
     if host_lower == "api.github.com" {
-        return has_prefix_ci(path, "/repos/sshihabb007/mhs-download-manager/")
+        return is_official_mhs_api_path(path)
             || has_prefix_ci(path, "/repos/yt-dlp/")
             || has_prefix_ci(path, "/repos/btbn/")
             || has_prefix_ci(path, "/repos/denoland/")
@@ -318,11 +329,10 @@ pub fn is_official_mhs_release_https_url(url: &str) -> bool {
     let path = parsed.path();
 
     if host_lower == "github.com" {
-        return has_prefix_ci(path, "/sshihabb007/mhs-download-manager/")
-            || path.eq_ignore_ascii_case("/sshihabb007/mhs-download-manager");
+        return is_official_mhs_github_path(path);
     }
     if host_lower == "api.github.com" {
-        return has_prefix_ci(path, "/repos/sshihabb007/mhs-download-manager/");
+        return is_official_mhs_api_path(path);
     }
     is_github_release_cdn_host(&host_lower)
 }

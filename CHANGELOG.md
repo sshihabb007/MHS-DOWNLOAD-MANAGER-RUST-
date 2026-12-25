@@ -2,7 +2,29 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v2.1.0` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+> **Live GitHub Releases:** [All Releases (`v2.2.0` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+
+---
+
+## [v2.2.0] — 2026-12-25
+
+### Built-In Version Manager & Zero-Bloat Rollback (`Settings → Updates & P2P`)
+- **Browse & Switch Releases Directly Inside Settings (`mhs-ui`, `mhs-app`, `mhs-media`)**:
+  - Added a scrollable **Version Manager & Rollback** catalog table (`Version`, `Status`, `Published`, `Package`) in **Settings → Updates & P2P** with live GitHub Releases discovery (REST API + rate-limit-free HTML `/releases` fallback), SHA-256 verification status badges, `[GitHub Notes]` links, dynamic **Upgrade / Rollback / Reinstall** actions, one-click **`Quick Rollback to v<prev>`**, and a confirmation modal (`VersionSwitchConfirm`).
+  - Upgraded `AutoUpdaterDialog` to be direction-aware (`Upgrade`, `Rollback`, `Reinstall`) with live `Downloading → Verifying SHA-256 → Swapping & Cleaning Old Files → Restarting` phases, explicit target preservation across cancel/retry, and live `UpdateStatusView` syncing into the standalone Settings window (`popup_host.rs`).
+  - Added 3 new CLI subcommands (`--json` supported, 34 total): `mdm.exe --cli versions`, `mdm.exe --cli switch-version <tag> [--verify-only]`, and `mdm.exe --cli clean-updates`.
+- **Zero-Bloat Swap, Staging Cleanup & Orphan File Pruning (`mhs-media`, `mhs-setup`, `mhs-uninstall`)**:
+  - **Stream-Verify-Swap-Purge (0 B Leftovers)**: Old binaries are never cached locally. Portable mode now performs an atomic in-place swap (`mdm.exe` → `mdm.exe.old` with pinned `.shihab_new` SHA-256 re-verification, safe `extension/` swap, automatic failure rollback, and immediate deletion of `%LOCALAPPDATA%\ShihabMehediIDM\updates\stage_<uuid>\` before exiting).
+  - Upgraded `tidy_old_update_artifacts()` to retry `*.old` locks (`5×150 ms`), recursively remove all stale `stage_*` folders (rejecting reparse points), delete empty `updates\` directories, and expose live `Update Staging: 0 B` readout + `[Clean Staging]` button in Settings.
+  - Added `<InstallDir>\install_manifest.json` (`< 2 KB`) in `Setup.exe` so rolling back or upgrading automatically prunes obsolete files and empty subdirectories removed in the target release (strict containment & reparse-point checks), added `--shihab-cleanup-stage`, scheduled elevated legacy `< v2.2.0` Setup stage cleanup via Win32 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` (zero `cmd.exe`/PowerShell subprocesses), and allowlisted `install_manifest.json` in `Uninstall.exe`.
+- **Smart Update Notification Cadence & Rollback Suppression**:
+  - Persists lightweight `<data_dir>\version_history.json` (`< 2 KB`, max 10 switch entries, never clobbered by legacy `v2.0.0`–`v2.1.0` binaries).
+  - **Rolled-back users** are never nagged about versions they intentionally rolled back from and receive **at most one notification** when a brand-new release (`> rollback baseline`) is published on GitHub.
+  - **Latest-track users** receive automatic update notifications only after each **4-day (`96 h`) gap** (`LATEST_USER_NOTIFICATION_GAP_SECS = 345_600`), while manual **Check for Updates Now...** always runs immediately and resolves status in place.
+- **`SEC-10` Security Preservation & Rust Repository Default**:
+  - Preserved strict anti-downgrade protection (`remote > current`) on automatic background updates (`UpdateIntent::AutomaticUpgrade`), while enforcing 100% of `SEC-10` (HTTPS origin allowlist, hop-by-hop redirect validation, fail-closed constant-time `SHA256SUMS.txt` verification, restricted ACL, non-inheritable `FILE_SHARE_READ` handle pinning, pinned re-hash, and Portable Setup-filename rejection) on explicit user-confirmed version switches (`UpdateIntent::ExplicitVersionSwitch`).
+  - Allowlisted both `sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-` and legacy `sshihabb007/MHS-DOWNLOAD-MANAGER` in `mhs-core` SSRF checks and switched all desktop, installer, UI, and MV3 browser extension defaults to `sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-` with transparent legacy default migration.
+  - Synchronized workspace crates, Win32 PE manifests, `audit_pe_hygiene.ps1`, and Chromium/Firefox MV3 extension manifests to **`v2.2.0`** (`328` workspace tests passing, `0` clippy warnings, `SEC-11` PE hygiene passing).
 
 ---
 

@@ -412,7 +412,10 @@ fn app_config_golden_full_bom_minimal_and_roundtrip() {
     assert!(min_cfg.set_server_file_timestamp);
     assert_eq!(min_cfg.local_bridge_port, 45779);
     assert!(min_cfg.auto_check_updates);
-    assert_eq!(min_cfg.update_repo_slug, "sshihabb007/MHS-DOWNLOAD-MANAGER");
+    assert_eq!(
+        min_cfg.update_repo_slug,
+        "sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-"
+    );
     assert_eq!(min_cfg.drop_target_x, -1);
     assert_eq!(min_cfg.drop_target_y, -1);
     assert_eq!(min_cfg.click_n_load_port, 9666);
@@ -1009,16 +1012,56 @@ fn ssrf_ip_hostname_github_allowlists_and_uri_validation() {
     assert!(!is_disallowed_hostname("cdn.example.com"));
     assert!(!is_disallowed_hostname("1.1.1.1"));
 
-    // Official GitHub URLs
-    assert!(is_official_mhs_release_https_url(
-        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest"
-    ));
-    assert!(is_official_mhs_release_https_url(
-        "https://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest"
-    ));
-    assert!(is_official_mhs_release_https_url(
-        "https://objects.githubusercontent.com/github-production-release-asset/123"
-    ));
+    // Official GitHub URLs (primary Rust repo + backward-compatible legacy repo)
+    for official_mhs in [
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest",
+        "https://github.com/sshihabb007/mhs-download-manager-rust-/releases/download/v2.2.0/MHS-Download-Manager-Portable-2.2.0-x64.exe",
+        "https://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases?per_page=30",
+        "https://api.github.com/repos/sshihabb007/mhs-download-manager-rust-/releases/latest",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest",
+        "https://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest",
+        "https://objects.githubusercontent.com/github-production-release-asset/123",
+        "https://release-assets.githubusercontent.com/123/asset.exe",
+        "https://github-releases.githubusercontent.com/123/asset.exe",
+    ] {
+        assert!(
+            is_official_mhs_release_https_url(official_mhs),
+            "expected official MHS release URL allowed: {official_mhs}"
+        );
+        assert!(
+            is_official_github_https_url(official_mhs),
+            "expected official GitHub URL allowed: {official_mhs}"
+        );
+    }
+
+    for rejected_mhs in [
+        "http://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "http://api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://user:pass@github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://github.com:8443/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://api.github.com:8443/repos/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-EVIL/releases/latest",
+        "https://github.com/sshihabb007/mhs-download-manager-rust-evil",
+        "https://api.github.com/repos/sshihabb007/mhs-download-manager-rust-evil/releases",
+        "https://github.com/sshihabb007/mhs-download-manager-evil/releases",
+        "https://api.github.com/repos/sshihabb007/mhs-download-manager-evil/releases",
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/../../attacker/repo",
+        "https://evil.example/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+        "https://github.com.evil.example/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases",
+    ] {
+        assert!(
+            !is_official_mhs_release_https_url(rejected_mhs),
+            "expected untrusted MHS release URL rejected: {rejected_mhs}"
+        );
+        assert!(
+            !is_official_github_https_url(rejected_mhs),
+            "expected untrusted GitHub URL rejected: {rejected_mhs}"
+        );
+    }
+
     assert!(!is_official_mhs_release_https_url(
         "https://github.com/yt-dlp/yt-dlp/releases/latest"
     ));
@@ -1602,4 +1645,30 @@ fn app_config_allow_private_network_downloads_defaults_and_roundtrip() {
     assert!(serialized.contains(r#""ShihabAllowPrivateNetworkDownloads":false"#));
     let roundtripped: AppConfig = serde_json::from_str(&serialized).unwrap();
     assert!(!roundtripped.allow_private_network_downloads);
+}
+
+#[test]
+fn app_config_default_rust_repo_slug_and_cross_version_compat() {
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.2.0");
+    let default_cfg = AppConfig::default();
+    assert_eq!(
+        default_cfg.update_repo_slug,
+        "sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-"
+    );
+
+    // Legacy v2.0.0-v2.1.0 config with legacy C# repo slug + unknown future fields round-trips cleanly.
+    let legacy_and_future_json = r#"{
+        "ShihabUpdateRepoSlug": "sshihabb007/MHS-DOWNLOAD-MANAGER",
+        "ShihabSkippedUpdateVersion": "2.1.0",
+        "FutureV25Setting": {"enabled": true, "cadenceDays": 4}
+    }"#;
+    let parsed: AppConfig = serde_json::from_str(legacy_and_future_json).unwrap();
+    assert_eq!(parsed.update_repo_slug, "sshihabb007/MHS-DOWNLOAD-MANAGER");
+    assert_eq!(parsed.skipped_update_version, "2.1.0");
+    assert_eq!(
+        parsed.extra.get("FutureV25Setting"),
+        Some(&serde_json::json!({"enabled": true, "cadenceDays": 4}))
+    );
+    let rt_json = serde_json::to_string(&parsed).unwrap();
+    assert!(rt_json.contains("FutureV25Setting"));
 }

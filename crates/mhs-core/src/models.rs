@@ -159,7 +159,7 @@ fn default_dial_up_connection_name() -> String {
     "Default System Connection".to_string()
 }
 fn default_update_repo_slug() -> String {
-    "sshihabb007/MHS-DOWNLOAD-MANAGER".to_string()
+    "sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-".to_string()
 }
 fn default_queue_name() -> String {
     "Main Download Queue".to_string()

@@ -206,8 +206,8 @@ fn golden_e3_startup_mode_priority_and_native_host_triggers() {
 }
 
 #[test]
-fn golden_e3_all_31_cli_subcommands_dispatch() {
-    let expected: [(&str, CliSubcommand); 31] = [
+fn golden_e3_all_34_cli_subcommands_dispatch() {
+    let expected: [(&str, CliSubcommand); 34] = [
         ("status", CliSubcommand::Status),
         ("list", CliSubcommand::List),
         ("get", CliSubcommand::Get),
@@ -224,6 +224,9 @@ fn golden_e3_all_31_cli_subcommands_dispatch() {
         ("check-update", CliSubcommand::CheckUpdate),
         ("check-updates", CliSubcommand::CheckUpdates),
         ("update", CliSubcommand::Update),
+        ("versions", CliSubcommand::Versions),
+        ("switch-version", CliSubcommand::SwitchVersion),
+        ("clean-updates", CliSubcommand::CleanUpdates),
         ("video-info", CliSubcommand::VideoInfo),
         ("playlist-info", CliSubcommand::PlaylistInfo),
         ("video-get", CliSubcommand::VideoGet),
@@ -1437,11 +1440,13 @@ async fn phase5_kernel_rss_polling_torrent_facades_and_ytdlp_wiring() {
 async fn updater_launch_args_custom_dir_check_for_updates_status_and_safe_delete_parity() {
     use mhs_app::{
         InstallMode, UpdateInstallState, build_verified_update_launch_args_for_dir,
-        delete_item_files_safely,
+        build_verified_update_launch_args_with_stage, delete_item_files_safely,
     };
 
-    // 1. Custom install-dir launch args parity for InstalledSetup vs Portable
+    // 1. Custom install-dir launch args parity for InstalledSetup (with/without stage) vs Portable
     let custom_dir = PathBuf::from(r"\\?\D:\Apps\My MHS");
+    let stage_dir =
+        PathBuf::from(r"\\?\C:\Users\Test\AppData\Local\ShihabMehediIDM\updates\stage_1234");
     let setup_args = build_verified_update_launch_args_for_dir(
         InstallMode::InstalledSetup,
         Some(&custom_dir),
@@ -1456,6 +1461,22 @@ async fn updater_launch_args_custom_dir_check_for_updates_status_and_safe_delete
         setup_args.contains("--shihab-install-dir \"D:\\Apps\\My MHS\""),
         "expected quoted stripped install-dir flag, got: {setup_args}"
     );
+    assert!(!setup_args.contains("--shihab-cleanup-stage"));
+
+    let setup_stage_args = build_verified_update_launch_args_with_stage(
+        InstallMode::InstalledSetup,
+        Some(&custom_dir),
+        "2.2.0",
+        4242,
+        Some(&stage_dir),
+    );
+    assert!(
+        setup_stage_args.contains(
+            "--shihab-cleanup-stage C:\\Users\\Test\\AppData\\Local\\ShihabMehediIDM\\updates\\stage_1234"
+        ),
+        "expected stripped --shihab-cleanup-stage flag, got: {setup_stage_args}"
+    );
+
     assert_eq!(
         build_verified_update_launch_args_for_dir(
             InstallMode::Portable,
@@ -1463,7 +1484,7 @@ async fn updater_launch_args_custom_dir_check_for_updates_status_and_safe_delete
             "2.0.0",
             4242,
         ),
-        ""
+        "--shihab-updated-from 2.0.0"
     );
 
     // 2. delete_item_files_safely deletes target & sibling .part under save_dir, blocks escapes
@@ -2519,5 +2540,291 @@ async fn wave1_backend_parity_commands_and_fail_closed_debrid_work() {
         "Debrid torrent unlock failure must fail closed"
     );
 
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn version_manager_notification_cadence_catalog_preservation_and_staging_cleanup() {
+    use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+    use mhs_app::{
+        UpdateInstallState, VersionSwitchDirection, load_version_history, record_version_switch,
+    };
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = make_test_store(&tmp);
+
+    // Local mock GitHub Releases server whose response body can be swapped dynamically per phase.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock releases server");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let make_release_json = |tag: &str, ver: &str| {
+        format!(
+            r#"{{
+  "tag_name": "{tag}",
+  "name": "MHS Download Manager {tag}",
+  "body": "Release notes for {tag}",
+  "html_url": "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/{tag}",
+  "published_at": "2026-12-20T12:00:00Z",
+  "prerelease": false,
+  "draft": false,
+  "assets": [
+    {{
+      "name": "MHS-Download-Manager-Portable-{ver}-x64.exe",
+      "size": 4096000,
+      "browser_download_url": "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/{tag}/MHS-Download-Manager-Portable-{ver}-x64.exe",
+      "content_type": "application/octet-stream"
+    }},
+    {{
+      "name": "SHA256SUMS.txt",
+      "size": 256,
+      "browser_download_url": "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/{tag}/SHA256SUMS.txt",
+      "content_type": "text/plain"
+    }}
+  ]
+}}"#
+        )
+    };
+
+    let catalog_json = format!(
+        "[{}, {}, {}]",
+        make_release_json("v2.3.0", "2.3.0"),
+        make_release_json("v2.2.0", "2.2.0"),
+        make_release_json("v2.0.1", "2.0.1")
+    );
+    let response_body = Arc::new(StdMutex::new(catalog_json));
+    let response_body_srv = Arc::clone(&response_body);
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = response_body_srv.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let manifest_url = format!("{origin}/releases");
+    let cfg = store.load_config().unwrap();
+    let nic = Arc::new(mhs_net::NicBindingManager::new(
+        cfg.bound_network_adapter.clone(),
+    ));
+    let test_policy = mhs_net::NetworkPolicyManager::with_components(
+        cfg.clone(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let test_updater = Arc::new(mhs_media::AutoUpdater::with_test_config(
+        test_policy,
+        manifest_url,
+        origin,
+        env!("CARGO_PKG_VERSION"),
+    ));
+
+    let kernel = AppKernel::with_store_runtime_and_updater(
+        store.clone(),
+        LoopbackPolicy::AllowLoopbackLiteral,
+        tokio::runtime::Handle::try_current().ok(),
+        Some(test_updater),
+    )
+    .expect("kernel init");
+
+    // 1. Create mock leftover staging + *.old files and verify hydration & clean_update_staging_for_exe
+    let fake_exe_dir = tmp.path().join("portable_app");
+    std::fs::create_dir_all(&fake_exe_dir).unwrap();
+    let fake_exe = fake_exe_dir.join("mdm.exe");
+    let fake_old = fake_exe_dir.join("mdm.exe.old");
+    std::fs::write(&fake_exe, b"current-exe").unwrap();
+    std::fs::write(&fake_old, vec![0xABu8; 2048]).unwrap();
+
+    let stage_dir = store.base_dir().join("updates").join("stage_deadbeef");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("Setup.exe"), vec![0xCDu8; 4096]).unwrap();
+
+    kernel.hydrate_update_status_from_disk(Some(&fake_exe));
+    assert_eq!(kernel.snapshot().update_status.staging_bytes, 6144);
+
+    // 2. Fetch release catalog and verify snapshot populates available_releases
+    let catalog = kernel
+        .fetch_release_catalog_async(None)
+        .await
+        .expect("fetch_release_catalog_async");
+    assert!(catalog.ok);
+    assert_eq!(catalog.releases.len(), 3);
+    assert_eq!(kernel.snapshot().update_status.available_releases.len(), 3);
+
+    // 3. Switch validation rejects reinstall when allow_reinstall == false, and NotFound for unknown tag
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let reinstall_err = kernel
+        .switch_to_version_async(&format!("v{cur_ver}"), false)
+        .await;
+    assert!(matches!(reinstall_err, Err(MhsError::Internal(_))));
+    assert!(matches!(
+        kernel.snapshot().update_status.install_state,
+        UpdateInstallState::Failed(_)
+    ));
+
+    // 4. Latest-track user notification cadence: first auto-check notifies, < 4 days suppresses,
+    //    manual check ALWAYS notifies, and >= 4 days notifies again — WITHOUT wiping available_releases!
+    *response_body.lock().unwrap() = make_release_json("v9.1.0", "9.1.0");
+    let mut ev_rx = kernel.subscribe_events();
+    let drain_notified = |rx: &mut tokio::sync::broadcast::Receiver<UiEvent>| -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let UiEvent::UpdateAvailableNotified { latest_version, .. } = ev {
+                out.push(latest_version);
+            }
+        }
+        out
+    };
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    let r1 = kernel
+        .check_for_updates_at(false, t0)
+        .await
+        .expect("auto check t0");
+    assert!(r1.ok && r1.update_available);
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.1.0".to_string()]);
+    assert_eq!(
+        kernel.snapshot().update_status.available_releases.len(),
+        3,
+        "check_for_updates must preserve available_releases"
+    );
+
+    // Day 1 & Day 3 (< 4 days): suppressed for automatic check
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(1))
+        .await
+        .expect("auto check day 1");
+    assert!(drain_notified(&mut ev_rx).is_empty());
+
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(3))
+        .await
+        .expect("auto check day 3");
+    assert!(drain_notified(&mut ev_rx).is_empty());
+
+    // Manual check on Day 2: ALWAYS notifies immediately
+    let _ = kernel
+        .check_for_updates_at(true, t0 + ChronoDuration::days(2))
+        .await
+        .expect("manual check day 2");
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.1.0".to_string()]);
+
+    // Day 4 (>= 4-day gap): notifies again
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(4))
+        .await
+        .expect("auto check day 4");
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.1.0".to_string()]);
+
+    // 5. Rolled-back user notification rule: silenced for baseline (v9.1.0), notified EXACTLY ONCE
+    //    when brand-new v9.2.0 ships on GitHub, suppressed forever after for v9.2.0, notified ONCE for v9.3.0!
+    record_version_switch(
+        store.base_dir(),
+        "9.1.0",
+        cur_ver,
+        VersionSwitchDirection::Rollback,
+        Some("9.1.0"),
+    )
+    .expect("seed rollback history");
+
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(10))
+        .await
+        .expect("rollback baseline auto check");
+    assert!(
+        drain_notified(&mut ev_rx).is_empty(),
+        "rolled-back user must NEVER be notified about baseline v9.1.0"
+    );
+    assert!(kernel.snapshot().update_status.rolled_back_mode);
+    assert_eq!(
+        kernel
+            .snapshot()
+            .update_status
+            .rollback_baseline_version
+            .as_deref(),
+        Some("9.1.0")
+    );
+
+    // Brand-new v9.2.0 ships -> notifies EXACTLY ONCE
+    *response_body.lock().unwrap() = make_release_json("v9.2.0", "9.2.0");
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(11))
+        .await
+        .expect("rollback new release v9.2.0 first check");
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.2.0".to_string()]);
+
+    // Even 10 days later, same v9.2.0 MUST stay suppressed for rolled-back user
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(21))
+        .await
+        .expect("rollback v9.2.0 repeat check");
+    assert!(
+        drain_notified(&mut ev_rx).is_empty(),
+        "rolled-back user must NOT be notified a second time for v9.2.0"
+    );
+
+    // Manual check while rolled back still notifies immediately
+    let _ = kernel
+        .check_for_updates_at(true, t0 + ChronoDuration::days(22))
+        .await
+        .expect("rollback manual check");
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.2.0".to_string()]);
+
+    // Another brand-new v9.3.0 ships -> notifies ONCE again, then suppresses on repeat
+    *response_body.lock().unwrap() = make_release_json("v9.3.0", "9.3.0");
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(23))
+        .await
+        .expect("rollback v9.3.0 first check");
+    assert_eq!(drain_notified(&mut ev_rx), vec!["9.3.0".to_string()]);
+    let _ = kernel
+        .check_for_updates_at(false, t0 + ChronoDuration::days(30))
+        .await
+        .expect("rollback v9.3.0 repeat check");
+    assert!(drain_notified(&mut ev_rx).is_empty());
+
+    // 6. ResetSkippedVersion clears skipped_update_version AND notification throttling markers
+    kernel
+        .modify_config(|c| c.skipped_update_version = "9.1.0".to_string())
+        .unwrap();
+    kernel
+        .dispatch(EngineCommand::ResetSkippedVersion)
+        .expect("ResetSkippedVersion");
+    assert!(kernel.config_snapshot().skipped_update_version.is_empty());
+    let hist_after_reset = load_version_history(store.base_dir());
+    assert!(hist_after_reset.rollback_notified_version.is_empty());
+    assert!(hist_after_reset.last_update_notification_utc.is_empty());
+
+    // 7. clean_update_staging_for_exe purges stage_deadbeef + mdm.exe.old -> 0 B remaining
+    let cleanup = kernel.clean_update_staging_for_exe(&fake_exe);
+    assert!(cleanup.files_removed >= 2);
+    assert!(cleanup.dirs_removed >= 1);
+    assert!(cleanup.bytes_reclaimed >= 6144);
+    assert_eq!(kernel.snapshot().update_status.staging_bytes, 0);
+    assert!(!fake_old.exists());
+    assert!(!stage_dir.exists());
+    assert!(!store.base_dir().join("updates").exists());
+
+    // 8. UpdateInstallState::Swapping round-trips cleanly in UiSnapshot
+    let mut swapping_status = kernel.snapshot().update_status.clone();
+    swapping_status.install_state = UpdateInstallState::Swapping;
+    kernel.set_update_status(swapping_status);
+    assert_eq!(
+        kernel.snapshot().update_status.install_state,
+        UpdateInstallState::Swapping
+    );
+
+    srv_handle.abort();
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

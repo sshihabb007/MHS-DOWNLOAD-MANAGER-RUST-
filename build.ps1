@@ -151,7 +151,7 @@ function Invoke-ShihabOptionalSign {
     if ([string]::IsNullOrWhiteSpace($st)) {
         throw "Authenticode signing was requested, but signtool.exe was not found."
     }
-    $signArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/d', $Description, '/du', 'https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER')
+    $signArgs = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/d', $Description, '/du', 'https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-')
     if (-not [string]::IsNullOrWhiteSpace($pfxPath)) {
         $signArgs += @('/f', $pfxPath)
         if (-not [string]::IsNullOrWhiteSpace($pfxPass)) {

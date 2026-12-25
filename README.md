@@ -2,7 +2,7 @@
 
 <img src="assets/mdm.png" width="96" height="96" alt="MHS Download Manager Logo" />
 
-# MHS Download Manager `v2.1.0` (Rust Native Edition)
+# MHS Download Manager `v2.2.0` (Rust Native Edition)
 
 **Native Rust + Win32/Direct2D Windows x64 Download Accelerator, Full BitTorrent P2P Client, Smart Browser Stream Sniffer, Lossless Media Muxer & 16-Tool MCP Server**
 
@@ -17,18 +17,27 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 
 <br />
 
-[![Download Setup Installer](https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD%20SETUP%20INSTALLER%20(x64%20Recommended)-v2.1.0-0D74E7?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.1.0-x64.exe)
-[![Download Portable ZIP](https://img.shields.io/badge/%E2%AC%87%20Download%20Portable%20ZIP%20(x64)-v2.1.0-1E293B?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.1.0-x64.zip)
-[![Download Extension ZIP](https://img.shields.io/badge/%E2%AC%87%20Browser%20Extension%20ZIP-v2.1.0-7C3AED?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Browser-Extension-2.1.0.zip)
+[![Download Setup Installer](https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD%20SETUP%20INSTALLER%20(x64%20Recommended)-v2.2.0-0D74E7?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.2.0-x64.exe)
+[![Download Portable ZIP](https://img.shields.io/badge/%E2%AC%87%20Download%20Portable%20ZIP%20(x64)-v2.2.0-1E293B?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.2.0-x64.zip)
+[![Download Extension ZIP](https://img.shields.io/badge/%E2%AC%87%20Browser%20Extension%20ZIP-v2.2.0-7C3AED?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Browser-Extension-2.2.0.zip)
 
-[**🚀 What's New in v2.1.0**](#whats-new-v2) · [**⬇ Download & Install**](#download-installer) · [**🌐 Browser Extension**](#extension-setup) · [**✨ Features**](#key-features) · [**🏗️ Rust Architecture**](#architecture) · [**🛡️ Security**](#security-and-hygiene) · [**🛠️ Build from Source**](#build-from-source) · [**⌨️ CLI & MCP**](#cli-reference) · [**📜 History**](#release-history) · [**👨‍💻 Developer**](#developer)
+[**🚀 What's New in v2.2.0**](#whats-new-v2) · [**⬇ Download & Install**](#download-installer) · [**🌐 Browser Extension**](#extension-setup) · [**✨ Features**](#key-features) · [**🏗️ Rust Architecture**](#architecture) · [**🛡️ Security**](#security-and-hygiene) · [**🛠️ Build from Source**](#build-from-source) · [**⌨️ CLI & MCP**](#cli-reference) · [**📜 History**](#release-history) · [**👨‍💻 Developer**](#developer)
 
 </div>
 
 ---
 
 <a id="whats-new-v2"></a>
-## 🚀 What's New in `v2.0.0` (Pure-Rust Native Rewrite)
+## 🚀 What's New in `v2.2.0` (Version Manager & Zero-Bloat Rollback)
+
+**MHS Download Manager `v2.2.0`** introduces a built-in, security-hardened **Version Manager & Rollback** suite inside **Settings → Updates & P2P** — letting you move cleanly back and forth between published releases with **0 B of leftover installation/staging bloat** and non-intrusive smart update notifications:
+
+- **In-App Version Manager & One-Click Rollback:** Browse all published GitHub Releases (`Version`, `Status`, `Published`, `Package`) directly in **Settings → Updates & P2P**, inspect SHA-256 verification badges and release notes, and **Upgrade**, **Rollback**, or **Reinstall** any release (or click **`Quick Rollback`**) while preserving all downloads, settings, and DPAPI secrets.
+- **Zero-Bloat Stream-Verify-Swap-Purge Architecture:** Old release binaries are never cached locally. Portable mode swaps `mdm.exe` and `extension/` atomically in place and deletes `updates\stage_<uuid>\` before exit (`0 B` leftover); Setup mode tracks `<InstallDir>\install_manifest.json` (`< 2 KB`) to automatically prune obsolete files and empty subdirectories on rollback, and Settings exposes a live `Update Staging: 0 B` readout + `[Clean Staging]` action.
+- **Smart Notification Cadence:** Rolled-back users are never nagged about versions they rolled back from and receive **only one notification** when a brand-new release ships on GitHub; latest-track users receive automatic update notifications only after each **4-day gap** (while manual **Check for Updates Now...** always runs immediately).
+- **Full `SEC-10` Verification & CLI Parity:** Keeps strict anti-downgrade checks on automatic updates, enforces official HTTPS origin + constant-time `SHA256SUMS.txt` + non-inheritable pinned-handle re-hashing on every explicit switch, updates all desktop/installer/extension defaults to `sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-`, and adds `mdm.exe --cli versions`, `switch-version <tag>`, and `clean-updates` (34 CLI subcommands total).
+
+### Core Pure-Rust Native Architecture (`v2.0.0`+)
 
 **MHS Download Manager `v2.0.0`** is a ground-up, clean-room rewrite of the entire desktop application, transfer engines, BitTorrent stack, lossless media muxer, local servers, Setup Wizard, and Uninstaller in **Rust (Edition 2024)** — delivering true native Win32/Direct2D performance with **zero `.NET Framework` and zero VC++ Redistributable dependencies** (`+crt-static`), while preserving **100% drop-in upgrade compatibility** with existing `v1.2.4` user settings, download history, DPAPI secrets, CLI switches, and browser extension workflows.
 
@@ -42,39 +51,39 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 ---
 
 <a id="download-installer"></a>
-## ⬇️ Download & Install MHS Download Manager `v2.1.0` (Windows x64)
+## ⬇️ Download & Install MHS Download Manager `v2.2.0` (Windows x64)
 
 > [!TIP]
-> ### ⭐ Recommended: Official Windows x64 Setup Installer (`v2.1.0`)
+> ### ⭐ Recommended: Official Windows x64 Setup Installer (`v2.2.0`)
 >
-> 👉 **[Download `MHS-Download-Manager-Setup-2.1.0-x64.exe` (Latest Official Setup Installer)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.1.0-x64.exe)**
+> 👉 **[Download `MHS-Download-Manager-Setup-2.2.0-x64.exe` (Latest Official Setup Installer)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.2.0-x64.exe)**
 >
-> - **All-in-One Program Files Setup:** Installs cleanly into `C:\Program Files (x86)\MHS Download Manager` (using `asInvoker` + targeted UAC elevation when writing to Program Files) with native Rust `mdm.exe`, dedicated payload-free `Uninstall.exe` (`~348 KB`), Desktop & Start Menu shortcuts, `magnet:` & `.torrent` associations, 14+ browser Native Messaging host registration, and an atomically updated **`<InstallDir>\extension\`** folder on every upgrade.
-> - **Built-in SHA-256 Auto-Updater & SLSA Provenance:** Checks GitHub Releases automatically (`REST API` + rate-limit-free `GitHub Web` fallback), verifies `SHA256SUMS.txt` under a non-inheritable read lock, and upgrades silently in place. See [`docs/CODE_SIGNING_AND_TRUST.md`](docs/CODE_SIGNING_AND_TRUST.md) for Authenticode signing and SmartScreen trust setup.
+> - **All-in-One Program Files Setup:** Installs cleanly into `C:\Program Files (x86)\MHS Download Manager` (using `asInvoker` + targeted UAC elevation when writing to Program Files) with native Rust `mdm.exe`, dedicated payload-free `Uninstall.exe` (`~348 KB`), Desktop & Start Menu shortcuts, `magnet:` & `.torrent` associations, 14+ browser Native Messaging host registration, clean-state `install_manifest.json` orphan pruning on upgrade/rollback, and an atomically updated **`<InstallDir>\extension\`** folder on every switch.
+> - **Built-in SHA-256 Auto-Updater, Version Rollback & SLSA Provenance:** Checks GitHub Releases automatically (`REST API` + rate-limit-free `GitHub Web` fallback), verifies `SHA256SUMS.txt` under a non-inheritable read lock, supports clean upgrades/rollbacks/reinstalls from Settings with `0 B` staging leftovers, and ships with GitHub SLSA provenance. See [`docs/CODE_SIGNING_AND_TRUST.md`](docs/CODE_SIGNING_AND_TRUST.md) for Authenticode signing and SmartScreen trust setup.
 
 ### Official Release Downloads
 
-| Release Asset | Recommended For | Direct Download (`v2.1.0`) | What It Contains |
+| Release Asset | Recommended For | Direct Download (`v2.2.0`) | What It Contains |
 | :--- | :--- | :--- | :--- |
-| **`MHS-Download-Manager-Setup-2.1.0-x64.exe`** | **⭐ Standard Desktop Install *(Recommended)*** | [**⬇ Download Setup `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.1.0-x64.exe) | Native Rust x64 Setup Wizard (`mdm.exe` + unpacked `<InstallDir>\extension\` + dedicated `Uninstall.exe` + shortcuts + `magnet:`/`.torrent` associations + Native Messaging). |
-| **`MHS-Download-Manager-Portable-2.1.0-x64.zip`** | **Portable Bundle (App + Extension)** | [**⬇ Download Portable `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.1.0-x64.zip) | Ready-to-extract portable bundle containing `mdm.exe`, unpacked `extension\` (`v2.1.0`), `README.md`, and `LICENSE`. |
-| **`MHS-Download-Manager-Portable-2.1.0-x64.exe`** | **Single-File Portable EXE** | [**⬇ Download Portable `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.1.0-x64.exe) | Standalone zero-install `mdm.exe` executable. Run from any folder (auto-registers per-user Native Messaging for browser integration). |
-| **`MHS-Browser-Extension-2.1.0.zip`** | **Standalone Extension Archive** | [**⬇ Download Extension `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Browser-Extension-2.1.0.zip) | Unpacked Manifest V3 browser extension archive (`v2.1.0`) for Chromium & Firefox *(Setup `.exe` and Portable `.zip` users already have `extension\`)*. |
+| **`MHS-Download-Manager-Setup-2.2.0-x64.exe`** | **⭐ Standard Desktop Install *(Recommended)*** | [**⬇ Download Setup `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.2.0-x64.exe) | Native Rust x64 Setup Wizard (`mdm.exe` + unpacked `<InstallDir>\extension\` + dedicated `Uninstall.exe` + shortcuts + `magnet:`/`.torrent` associations + Native Messaging). |
+| **`MHS-Download-Manager-Portable-2.2.0-x64.zip`** | **Portable Bundle (App + Extension)** | [**⬇ Download Portable `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.2.0-x64.zip) | Ready-to-extract portable bundle containing `mdm.exe`, unpacked `extension\` (`v2.2.0`), `README.md`, and `LICENSE`. |
+| **`MHS-Download-Manager-Portable-2.2.0-x64.exe`** | **Single-File Portable EXE** | [**⬇ Download Portable `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.2.0-x64.exe) | Standalone zero-install `mdm.exe` executable. Run from any folder (auto-registers per-user Native Messaging for browser integration). |
+| **`MHS-Browser-Extension-2.2.0.zip`** | **Standalone Extension Archive** | [**⬇ Download Extension `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Browser-Extension-2.2.0.zip) | Unpacked Manifest V3 browser extension archive (`v2.2.0`) for Chromium & Firefox *(Setup `.exe` and Portable `.zip` users already have `extension\`)*. |
 | **`SHA256SUMS.txt`** | **Cryptographic Integrity Check** | [**⬇ View `SHA256SUMS.txt`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/SHA256SUMS.txt) | Official SHA-256 checksums used both for manual verification and the built-in fail-closed Auto-Updater. |
 
 ### Option A — Install Using the Setup `.exe` *(Recommended)*
 
-1. Download **[`MHS-Download-Manager-Setup-2.1.0-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.1.0-x64.exe)** from [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases).
-2. Double-click `MHS-Download-Manager-Setup-2.1.0-x64.exe` to launch the Setup Wizard.
-3. Choose your installation folder (default preserves seamless `v1.2.4` / `v2.0.x` → `v2.1.0` in-place upgrades):
+1. Download **[`MHS-Download-Manager-Setup-2.2.0-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Setup-2.2.0-x64.exe)** from [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases).
+2. Double-click `MHS-Download-Manager-Setup-2.2.0-x64.exe` to launch the Setup Wizard.
+3. Choose your installation folder (default preserves seamless `v1.2.4` / `v2.0.x` / `v2.1.0` → `v2.2.0` in-place upgrades):
    ```text
    C:\Program Files (x86)\MHS Download Manager
    ```
-4. Click **Install Now**. Setup installs the desktop app and places the ready-to-load `v2.1.0` browser extension inside `<InstallDir>\extension\`:
+4. Click **Install Now**. Setup installs the desktop app and places the ready-to-load `v2.2.0` browser extension inside `<InstallDir>\extension\`:
    ```text
    <InstallDir>\
-   ├── mdm.exe                      # MHS Download Manager 2.1.0 (Native Rust x64 Desktop App)
-   ├── extension\                   # Unpacked Browser Extension v2.1.0 (load this folder in your browser!)
+   ├── mdm.exe                      # MHS Download Manager 2.2.0 (Native Rust x64 Desktop App)
+   ├── extension\                   # Unpacked Browser Extension v2.2.0 (load this folder in your browser!)
    │   ├── manifest.json            # Chromium MV3 manifest (Chrome / Brave / Edge / Opera / Vivaldi)
    │   ├── manifest.firefox.json    # Firefox / Gecko MV3 manifest
    │   ├── mehedi_content.js        # Floating 'Download Video' pill, sniffer, page relay & update toast
@@ -90,22 +99,22 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
    ├── README.md                    # Documentation
    └── LICENSE                      # MIT License
    ```
-5. Keep **"Launch MHS Download Manager 2.1.0 now"** checked and click **Finish**.
+5. Keep **"Launch MHS Download Manager 2.2.0 now"** checked and click **Finish**.
 
 ### Option B — Run Portable *(Zero Installation)*
 
-1. Download **[`MHS-Download-Manager-Portable-2.1.0-x64.zip`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.1.0-x64.zip)** and extract it into any permanent folder (e.g., `D:\Tools\MHS-Download-Manager\`).
+1. Download **[`MHS-Download-Manager-Portable-2.2.0-x64.zip`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/latest/download/MHS-Download-Manager-Portable-2.2.0-x64.zip)** and extract it into any permanent folder (e.g., `D:\Tools\MHS-Download-Manager\`).
 2. Run `mdm.exe`. It starts the local loopback bridge automatically on `http://127.0.0.1:45779` and registers per-user HKCU Native Messaging for your installed browsers.
 3. Load the extracted `extension\` folder in your browser using the steps below.
 
 ---
 
 <a id="extension-setup"></a>
-## 🌐 Browser Extension Setup (`v2.1.0` MV3)
+## 🌐 Browser Extension Setup (`v2.2.0` MV3)
 
 > [!IMPORTANT]
 > **No Web Store account required — takes 30 seconds!**
-> When installed via **`MHS-Download-Manager-Setup-2.1.0-x64.exe`**, the unpacked `v2.1.0` extension is already ready at:
+> When installed via **`MHS-Download-Manager-Setup-2.2.0-x64.exe`**, the unpacked `v2.2.0` extension is already ready at:
 > ```text
 > C:\Program Files (x86)\MHS Download Manager\extension
 > ```
@@ -136,25 +145,25 @@ Use **any** of these 3 instant methods:
 3. Click **Load unpacked**.
 4. Paste `C:\Program Files (x86)\MHS Download Manager\extension` into the folder dialog address bar, press **Enter**, verify you are inside the **`extension`** folder (containing `manifest.json`), and click **Select Folder**.
 5. Pin **MHS Download Manager Integration Module** from the browser Extensions puzzle menu.
-6. Click the pinned **MHS** icon — when `mdm.exe` is running, the status dot turns green and shows **`Connected · mdm.exe v2.1.0`**.
+6. Click the pinned **MHS** icon — when `mdm.exe` is running, the status dot turns green and shows **`Connected · mdm.exe v2.2.0`**.
 
 > [!TIP]
-> **Upgrading from `v1.2.4` / `v2.0.x` → `v2.1.0`:**
-> - After upgrading `mdm.exe`, open `chrome://extensions` (or `brave://extensions` / `edge://extensions`) and click **Reload (`↻`)** on the MHS Download Manager card so the browser activates the updated `v2.1.0` scripts.
+> **Upgrading from `v1.2.4` / `v2.0.x` / `v2.1.0` → `v2.2.0`:**
+> - After upgrading `mdm.exe`, open `chrome://extensions` (or `brave://extensions` / `edge://extensions`) and click **Reload (`↻`)** on the MHS Download Manager card so the browser activates the updated `v2.2.0` scripts.
 > - **Private / Incognito Windows:** Enable *"Allow in Incognito"* / *"Allow in Private"* on the extension card if you want private-window capture — MHS strictly isolates Incognito cookie stores (`inc:` vs `std:`) and never persists private download metadata unless you opt in.
 
 ---
 
 <a id="auto-updater"></a>
-## 🔄 Automatic Updates & Verification
+## 🔄 Automatic Updates, Version Manager & Zero-Bloat Rollback
 
-MHS Download Manager includes a built-in, fail-closed **GitHub Releases Auto-Updater**:
-- **Automatic & Manual Checks:** Checks on startup (`5s` after launch), every `6 hours`, on network reconnect, via **Help → Check for Updates (`Ctrl+U`)**, or via CLI (`mdm.exe --cli check-update` / `mdm.exe --cli update`).
-- **Rate-Limit Resilient:** Queries `api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest` first and falls back to `https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest` + `SHA256SUMS.txt` if unauthenticated GitHub REST API limits (`403`/`429`) are encountered.
-- **Fail-Closed Cryptographic Verification:** Streams the release asset to a `.download` staging file, enforces constant-time SHA-256 verification against `SHA256SUMS.txt` under an active non-inheritable read lock, enforces anti-downgrade protection, and deletes any tampered or mismatched file immediately.
-- **One-Click In-Place Upgrade:**
-  - **Installed Setup Mode:** Launches verified `MHS-Download-Manager-Setup-*-x64.exe` silently (`--shihab-update-mode`), waits for the exiting PID, updates `mdm.exe`, `<InstallDir>\extension\`, `Uninstall.exe`, shortcuts, and icon cache, and relaunches `mdm.exe` at Medium integrity.
-  - **Portable Mode:** Atomically swaps `mdm.exe`, refreshes a sibling `extension\` folder when present, and relaunches cleanly.
+MHS Download Manager includes a built-in, fail-closed **GitHub Releases Auto-Updater & Version Manager** in **Settings → Updates & P2P**:
+- **Smart Notification Cadence:** Checks GitHub Releases in the background while respecting non-intrusive notification rules — **latest-track users** receive automatic update notifications only after each **4-day gap**, **rolled-back users** are notified **only once** when a brand-new release ships on GitHub, and manual **Check for Updates Now... (`Ctrl+U`)** or CLI (`mdm.exe --cli check-update` / `versions` / `switch-version` / `clean-updates`) always executes immediately.
+- **Rate-Limit Resilient:** Queries `api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases` first and falls back to `https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases` + `SHA256SUMS.txt` if unauthenticated GitHub REST API limits (`403`/`429`) are encountered.
+- **Fail-Closed Cryptographic Verification (`SEC-10`):** Streams the release asset to a staging file, enforces constant-time SHA-256 verification against `SHA256SUMS.txt` under an active non-inheritable read lock, preserves strict anti-downgrade protection on automatic upgrades, and deletes any tampered or mismatched file immediately.
+- **Zero-Bloat In-Place Upgrade & Rollback (`0 B` Leftovers):**
+  - **Installed Setup Mode:** Launches verified `MHS-Download-Manager-Setup-*-x64.exe` silently (`--shihab-update-mode`, `--shihab-cleanup-stage`), waits for the exiting PID, updates `mdm.exe`, `<InstallDir>\extension\`, `Uninstall.exe`, prunes obsolete files removed in the target version via `<InstallDir>\install_manifest.json`, and relaunches `mdm.exe` at Medium integrity.
+  - **Portable Mode:** Atomically swaps `mdm.exe` in place (with pinned re-hash and rollback on error), refreshes a sibling `extension\` folder when present, deletes `updates\stage_<uuid>\` immediately before exit (`0 B` leftover), and cleans `mdm.exe.old` on restart.
 
 ---
 
@@ -280,9 +289,9 @@ Every security boundary is enforced in code and covered by automated workspace r
 ### Clone & Build Official Release Binaries
 
 ```powershell
-# Clone the Rust v2.0.0 branch
-git clone -b rust https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER.git
-cd MHS-DOWNLOAD-MANAGER
+# Clone the Rust Native Edition repository
+git clone https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-.git
+cd MHS-DOWNLOAD-MANAGER-RUST-
 
 # Build mdm.exe, Uninstall.exe, Portable ZIP, Setup .exe & SHA256SUMS.txt into bin\
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
@@ -294,14 +303,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\audit_pe_hygiene.p
 Build outputs generated in `bin\`:
 - `bin\mdm.exe` — Native Rust x64 desktop application
 - `bin\Uninstall.exe` — Dedicated payload-free native Rust uninstaller (`~348 KB`)
-- `bin\MHS-Download-Manager-Portable-2.1.0-x64.zip` — Portable bundle (`mdm.exe` + `extension\` + `README.md` + `LICENSE`)
-- `bin\MHS-Download-Manager-Setup-2.1.0-x64.exe` — Graphical Windows x64 Setup Wizard (embeds payload ZIP in `.rsrc` `RT_RCDATA`)
+- `bin\MHS-Download-Manager-Portable-2.2.0-x64.zip` — Portable bundle (`mdm.exe` + `extension\` + `README.md` + `LICENSE`)
+- `bin\MHS-Download-Manager-Setup-2.2.0-x64.exe` — Graphical Windows x64 Setup Wizard (embeds payload ZIP in `.rsrc` `RT_RCDATA`)
 - `bin\SHA256SUMS.txt` — SHA-256 verification manifest
 
 ### Developer Quality Gates
 
 ```powershell
-# Format check, zero-warning Clippy lint, headless feature check & full workspace tests (233 tests)
+# Format check, zero-warning Clippy lint, headless feature check & full workspace tests (328 tests)
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo check --locked -p mhs-desktop --no-default-features
@@ -321,7 +330,7 @@ Get-ChildItem .\extension\*.js | ForEach-Object { node --check $_.FullName }
 
 ### Application CLI (`mdm.exe`)
 
-Supports legacy IDM switches, all **31 modern CLI subcommands** (via `mdm.exe --cli <cmd>` or direct `mdm.exe <cmd>`), headless daemon mode, and JSON-RPC 2.0 MCP stdio mode:
+Supports legacy IDM switches, all **34 modern CLI subcommands** (via `mdm.exe --cli <cmd>` or direct `mdm.exe <cmd>`), headless daemon mode, and JSON-RPC 2.0 MCP stdio mode:
 
 ```text
 mdm.exe /d <URL> [/p <LocalPath>] [/f <LocalFileName>] [/n] [/q] [/a] [/s] [/fromhost]
@@ -339,6 +348,7 @@ mdm.exe --cli <subcommand> [options] [--json] [--shihab-config-dir <Dir>]
 | `install-ytdlp` / `install-ffmpeg` / `install-deno` / `install-gallery-dl` | Install or update managed helper tools into `%LOCALAPPDATA%\ShihabMehediIDM\tools\` |
 | `torrent-info <target>` / `torrent-get <target>` / `torrent-create <src>` | Inspect, download, or create `.torrent` files and `magnet:` links |
 | `check-update` / `check-updates` `[--json]` / `update [--verify-only]` | Check, cryptographically verify (`SHA256SUMS.txt`), and apply GitHub Releases |
+| `versions [--json]` / `switch-version <tag> [--verify-only]` / `clean-updates [--json]` | List published releases, upgrade/rollback/reinstall any verified release tag, or purge update staging leftovers (`0 B`) |
 | `pair [--json]` / `api [on\|off]` | Generate LAN Remote pairing code + QR, or toggle Local Automation API |
 | `--mcp` | Run the Model Context Protocol (`MCP`) JSON-RPC 2.0 stdio server (**16 tools**) |
 | `--headless` | Run background download engine, bridge, Click'n'Load 2, Remote UI & scheduler without GUI |
@@ -362,10 +372,10 @@ Launch `mdm.exe --mcp` as a stdio MCP server (`protocolVersion: "2024-11-05"`, s
 
 Exposed tools (16): `list_downloads`, `add_download`, `pause_downloads`, `resume_downloads`, `remove_downloads`, `start_queue`, `stop_queue`, `probe_url`, `video_info`, `playlist_info`, `torrent_info`, `start_video`, `start_playlist`, `start_gallery`, `start_torrent`, `check_updates`.
 
-### Setup Installer CLI (`MHS-Download-Manager-Setup-2.1.0-x64.exe`)
+### Setup Installer CLI (`MHS-Download-Manager-Setup-2.2.0-x64.exe`)
 
 ```text
-MHS-Download-Manager-Setup-2.1.0-x64.exe [--shihab-silent] [--shihab-install-dir <Path>] [--shihab-no-registry]
+MHS-Download-Manager-Setup-2.2.0-x64.exe [--shihab-silent] [--shihab-install-dir <Path>] [--shihab-no-registry]
 ```
 
 | Flag | Description |
@@ -373,7 +383,7 @@ MHS-Download-Manager-Setup-2.1.0-x64.exe [--shihab-silent] [--shihab-install-dir
 | `--shihab-silent` / `/S` / `--silent` / `/quiet` | Perform an unattended silent installation (or silent uninstallation with `Uninstall.exe`) |
 | `--shihab-install-dir <Path>` / `/D <Path>` | Install into a custom target directory |
 | `--shihab-no-registry` | Extract files without writing `HKLM`/`HKCU` shortcuts, Startup, associations, or Uninstall registry keys |
-| `--shihab-update-mode` / `--update` | In-place silent upgrade mode used automatically by the Auto-Updater (`--shihab-wait-pid`, `--shihab-relaunch`, `--shihab-updated-from`) |
+| `--shihab-update-mode` / `--update` | In-place silent upgrade/rollback mode used automatically by the Auto-Updater (`--shihab-wait-pid`, `--shihab-relaunch`, `--shihab-updated-from`, `--shihab-cleanup-stage`) |
 | `--shihab-uninstall` / `/uninstall` | Run uninstallation routine (also invoked automatically by `<InstallDir>\Uninstall.exe`) |
 
 ---
@@ -381,10 +391,11 @@ MHS-Download-Manager-Setup-2.1.0-x64.exe [--shihab-silent] [--shihab-install-dir
 <a id="release-history"></a>
 ## 📜 Release History (Reverse Chronological — Latest First)
 
-Browse all full release downloads on [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases) or read the detailed version log in [**CHANGELOG.md**](CHANGELOG.md).
+Browse all full release downloads on [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases) or read the detailed version log in [**CHANGELOG.md**](CHANGELOG.md).
 
 | Version | Date | Key Highlights | Key Bug Fixes & Hardening |
 | :--- | :--- | :--- | :--- |
+| [**`v2.2.0`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.2.0) | 2026-12-25 | **In-App Version Manager & Zero-Bloat Rollback (`Settings → Updates & P2P`)**, scrollable release catalog + `Quick Rollback`, direction-aware `AutoUpdaterDialog`, Setup `install_manifest.json` orphan-file pruning, **smart update notification cadence** (1x per new release when rolled back; 4-day gap for latest-track users), and 3 new CLI commands (`versions`, `switch-version`, `clean-updates`) | Fixed Portable in-place swap (re-hashed `.shihab_new` + immediate `updates\stage_<uuid>\` deletion leaving `0 B`), prevented Setup-only releases from overwriting Portable `mdm.exe`, fixed `tidy_old_update_artifacts()` to clean stale `stage_*` folders + retry `*.old` locks, switched desktop/installer/MV3 extension update origins to `MHS-DOWNLOAD-MANAGER-RUST-` with dual-slug SSRF allowlist, and preserved strict `SEC-10` verification across all explicit switches |
 | [**`v2.1.0`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.1.0) | 2026-12-19 | **Full Settings UI & Feature Parity with `v1.2.4`**, standalone 11-tab modal Options window with 1:1 `80%–200%` Direct2D UI scaling, native Win32 Open/Save/Folder pickers, 14-language i18n + RTL, secondary dialog parity, live engine/server/hotkey/theme rebinding, and **universal floating download icon fix (`v2.1.0` MV3 extension)** | Switched floating pill & update toast hosts from `<div>` to `<mhs-video-panel>`/`<mhs-update-toast>` custom elements with `!important` visibility to bypass Stands AdBlocker (`STYLE#stndz-general-13`) and EasyList `head ~ div[style*="z-index"]` popunder rules; fixed hidden overlapping `<video>` deadlock, transparent `role="dialog"` false-hides, `display: contents` clipping, fade-in/skeleton/YouTube Shorts recovery, large preview-wrapper & playing-video occlusion false-hides, YouTube masthead overlap, stream-collection `try/catch`, and frame-0 fallback open-tab re-injection; enforced fail-closed Debrid offload, shared `GcraLimiter`, safe `7z.exe`/HatchZip extraction, and `SEC-11` Clippy/lint compliance |
 | [**`v2.0.1`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.1) | 2026-12-12 | **Facebook & Instagram Floating `"Download Video"` Button Stability Fix**, synced `v2.0.1` binaries & MV3 extension, and green GitHub Actions CI + SLSA Provenance pipeline | Fixed floating download pill moving/jumping with the mouse pointer on Facebook & Instagram via paint-order modal occlusion detection (`document.elementsFromPoint`), ancestor `opacity`/`visibility`/`overflow` clipping, landscape & portrait seekbar preview filtering, pointer stability lock + `20px` pill bridge corridor, `<html>` fixed-host mounting, `10px` placement hysteresis, and `3px` deadband; fixed Windows 8.3 short-path canonicalization in `mhs-servers` bridge test |
 | [**`v2.0.0`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.0) | 2026-12-06 | **Complete Pure-Rust Native Rewrite (Edition 2024, 14-crate workspace, zero `.NET`/VC++ runtime dependencies)** — native Win32 + Direct2D + DirectWrite + Taffy UI matching `v1.2.4` pixel-for-pixel, standalone Win32 download popups + dual-bar Progress dialog (Overall + Dynamic Segmentation Map + sparkline + live Connections table), pure-Rust async `1–128` sparse engine, BitTorrent P2P client, lossless MP4/MKV muxer, parallel companion audio, 16-tool MCP server, native Rust Setup Wizard & dedicated `348 KB` `Uninstall.exe`, `SEC-11` PE hygiene verification, and **Browser Extension `v2.0.0`** | Reconciled authoritative HTTP probe `Content-Length` over extension DASH bitrate estimates (fixing Facebook `fbcdn.net` `HTTP 206 Content-Range total mismatch` and companion audio size errors); added Rust `fbcdn.net`/`cdninstagram.com` `bytestart`/`byteend`/`alr` sanitization preserving base64 `efg=...==`; fixed YouTube 1080p 99.6% companion-audio stall with 4-worker parallel ranged audio + `VISIONOS`/`ANDROID`/`IOS`/`ANDROID_VR` InnerTube heal-before-relay; added post-probe HLS routing, `HEAD` & `416` fallbacks, and companion audio `BrowserRelayHub` fallback; added MV3 `chrome.storage.session` bridge token persistence, `401`/`403` auto-recovery, structured JSON error surfacing, resilient relay long-polling, and Native Host `yt-streams` `force` forwarding |
@@ -411,7 +422,7 @@ Browse all full release downloads on [**GitHub Releases**](https://github.com/ss
 | **Portfolio** | [https://sshihabb007.github.io/](https://sshihabb007.github.io/) |
 | **LinkedIn** | [linkedin.com/in/mehedi-hasan-shihab](https://www.linkedin.com/in/mehedi-hasan-shihab) |
 | **Email** | [sshihabb007@gmail.com](mailto:sshihabb007@gmail.com) |
-| **Project Repository** | [github.com/sshihabb007/MHS-DOWNLOAD-MANAGER](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER) |
+| **Project Repository** | [github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-) |
 
 <div align="center">
 

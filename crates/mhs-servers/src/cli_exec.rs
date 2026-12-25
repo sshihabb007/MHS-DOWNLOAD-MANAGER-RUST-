@@ -4,9 +4,12 @@ use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use mhs_app::{
-    CliCommand, CliSubcommand, ParsedCliArgs, check_for_updates_blocking, create_torrent_blocking,
-    download_verify_and_apply_update_blocking, inspect_torrent_target_blocking,
-    install_media_helper_blocking, probe_video_info_blocking,
+    CliCommand, CliSubcommand, ParsedCliArgs, ReleaseCatalogResult, UpdateCleanupReport,
+    VersionSwitchDirection, check_for_updates_blocking, clean_update_staging_blocking,
+    create_torrent_blocking, download_verify_and_apply_update_blocking,
+    inspect_torrent_target_blocking, install_media_helper_blocking, list_releases_blocking,
+    load_version_history, measure_update_staging_bytes, previous_switch_version,
+    probe_video_info_blocking, switch_to_version_blocking,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::format::format_bytes;
@@ -29,6 +32,14 @@ use crate::remote_ui::{get_primary_lan_ip, is_pairing_code_valid_not_expired, re
 pub type CliTorrentCreateFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 /// Optional Phase 5 / test hook for CLI `install-{ytdlp,ffmpeg,deno,gallery-dl}`.
 pub type CliInstallHelperFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// Optional test hook for CLI `versions`.
+pub type CliListReleasesFn =
+    Arc<dyn Fn(Option<bool>) -> Result<ReleaseCatalogResult, String> + Send + Sync>;
+/// Optional test hook for CLI `switch-version <tag> [--verify-only]`.
+pub type CliSwitchVersionFn = Arc<dyn Fn(&str, bool, bool) -> Result<String, String> + Send + Sync>;
+/// Optional test hook for CLI `clean-updates`.
+pub type CliCleanUpdatesFn =
+    Arc<dyn Fn() -> Result<(UpdateCleanupReport, u64), String> + Send + Sync>;
 
 /// Configuration and optional hooks for [`run_cli_subcommand_with_io`].
 #[derive(Clone, Default)]
@@ -41,6 +52,9 @@ pub struct CliExecOptions {
     pub check_updates_hook: Option<McpCheckUpdatesFn>,
     pub torrent_create_hook: Option<CliTorrentCreateFn>,
     pub install_helper_hook: Option<CliInstallHelperFn>,
+    pub list_releases_hook: Option<CliListReleasesFn>,
+    pub switch_version_hook: Option<CliSwitchVersionFn>,
+    pub clean_updates_hook: Option<CliCleanUpdatesFn>,
 }
 
 impl CliExecOptions {
@@ -62,7 +76,7 @@ impl CliExecOptions {
     }
 }
 
-/// Executes any of the 31 parsed CLI subcommands against stdout/stderr using `custom_config_dir`.
+/// Executes any of the 34 parsed CLI subcommands against stdout/stderr using `custom_config_dir`.
 pub fn run_cli_subcommand(cmd: &CliCommand, custom_config_dir: Option<&Path>) -> MhsResult<i32> {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
@@ -70,7 +84,7 @@ pub fn run_cli_subcommand(cmd: &CliCommand, custom_config_dir: Option<&Path>) ->
     run_cli_subcommand_with_io(cmd, &opts, stdout.lock(), stderr.lock())
 }
 
-/// Executes any of the 31 parsed CLI subcommands over explicit `Write` streams.
+/// Executes any of the 34 parsed CLI subcommands over explicit `Write` streams.
 pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
     cmd: &CliCommand,
     options: &CliExecOptions,
@@ -525,6 +539,237 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                 }
             }
         }
+        CliSubcommand::Versions => {
+            let include_prereleases = if cmd.args.iter().any(|a| {
+                a.eq_ignore_ascii_case("--include-prereleases")
+                    || a.eq_ignore_ascii_case("--prereleases")
+            }) {
+                Some(true)
+            } else {
+                None
+            };
+            let catalog_res = if let Some(ref hook) = options.list_releases_hook {
+                hook(include_prereleases)
+            } else {
+                list_releases_blocking(&cfg, include_prereleases)
+            };
+            match catalog_res {
+                Ok(cat) => {
+                    if !cat.ok {
+                        if cmd.output_json {
+                            writeln!(out, "{}", json!({"ok": false, "error": cat.error_message}))?;
+                        } else {
+                            writeln!(err_out, "Failed to list versions: {}", cat.error_message)?;
+                        }
+                        return Ok(1);
+                    }
+                    let exe_path = std::env::current_exe()
+                        .unwrap_or_else(|_| store.base_dir().join("mdm.exe"));
+                    let staging_bytes = measure_update_staging_bytes(&exe_path, store.base_dir());
+                    let history = load_version_history(store.base_dir());
+                    let previous_ver = previous_switch_version(&history, &cat.current_version);
+                    if cmd.output_json {
+                        let releases_json: Vec<Value> = cat
+                            .releases
+                            .iter()
+                            .map(|r| {
+                                let dir_str = match r.direction {
+                                    Some(VersionSwitchDirection::Upgrade) => "upgrade",
+                                    Some(VersionSwitchDirection::Rollback) => "rollback",
+                                    Some(VersionSwitchDirection::Reinstall) => "current",
+                                    None => "unknown",
+                                };
+                                json!({
+                                    "tagName": r.tag_name,
+                                    "version": r.version,
+                                    "title": r.release_title,
+                                    "publishedAt": r.published_at,
+                                    "htmlUrl": r.html_url,
+                                    "isPrerelease": r.is_prerelease,
+                                    "isCurrent": r.is_current,
+                                    "isLatest": r.is_latest,
+                                    "direction": dir_str,
+                                    "assetName": r.primary_asset.as_ref().map(|a| a.name.as_str()).unwrap_or(""),
+                                    "assetSize": r.primary_asset.as_ref().map_or(0, |a| a.size),
+                                    "hasSha256": r.has_verified_checksum_source(),
+                                })
+                            })
+                            .collect();
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "currentVersion": cat.current_version,
+                                "installMode": format!("{:?}", cat.install_mode),
+                                "stagingBytes": staging_bytes,
+                                "rolledBackMode": history.rolled_back_mode,
+                                "previousVersion": previous_ver,
+                                "releases": releases_json,
+                            })
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "Installed: v{} ({:?}) | Staging: {}",
+                            cat.current_version,
+                            cat.install_mode,
+                            format_bytes(i64::try_from(staging_bytes).unwrap_or(i64::MAX))
+                        )?;
+                        writeln!(
+                            out,
+                            "Tag          | Direction | Published  | Size       | SHA-256 | Asset"
+                        )?;
+                        writeln!(
+                            out,
+                            "-------------+-----------+------------+------------+---------+------------------------------"
+                        )?;
+                        for r in &cat.releases {
+                            let dir_lbl = match r.direction {
+                                Some(VersionSwitchDirection::Upgrade) => "upgrade",
+                                Some(VersionSwitchDirection::Rollback) => "rollback",
+                                Some(VersionSwitchDirection::Reinstall) => "current",
+                                None => "unknown",
+                            };
+                            let pub_date: String = r.published_at.chars().take(10).collect();
+                            let asset_name = r
+                                .primary_asset
+                                .as_ref()
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("N/A");
+                            let asset_size = r.primary_asset.as_ref().map_or(0, |a| a.size);
+                            let sha_lbl = if r.has_verified_checksum_source() {
+                                "OK"
+                            } else {
+                                "MISSING"
+                            };
+                            writeln!(
+                                out,
+                                "{:<12} | {:<9} | {:<10} | {:<10} | {:<7} | {asset_name}",
+                                r.tag_name,
+                                dir_lbl,
+                                pub_date,
+                                format_bytes(asset_size),
+                                sha_lbl
+                            )?;
+                        }
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": false, "error": e}))?;
+                    } else {
+                        writeln!(err_out, "Failed to list versions: {e}")?;
+                    }
+                    Ok(1)
+                }
+            }
+        }
+        CliSubcommand::SwitchVersion => {
+            let verify_only = cmd
+                .args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("--verify-only"));
+            let Some(target_tag) = cmd
+                .args
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                let msg = "Missing target release tag for 'switch-version' (e.g. v2.1.0).";
+                if cmd.output_json {
+                    writeln!(out, "{}", json!({"ok": false, "error": msg}))?;
+                } else {
+                    writeln!(err_out, "{msg}")?;
+                }
+                return Ok(1);
+            };
+            let res = if let Some(ref hook) = options.switch_version_hook {
+                hook(target_tag, true, verify_only)
+            } else {
+                switch_to_version_blocking(&store, &cfg, target_tag, true, verify_only)
+            };
+            match res {
+                Ok(msg) => {
+                    if cmd.output_json {
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "tag": target_tag,
+                                "verifyOnly": verify_only,
+                                "message": msg,
+                            })
+                        )?;
+                    } else {
+                        writeln!(out, "{msg}")?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cmd.output_json {
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({
+                                "ok": false,
+                                "tag": target_tag,
+                                "verifyOnly": verify_only,
+                                "error": e,
+                            })
+                        )?;
+                    } else {
+                        writeln!(err_out, "Version switch failed: {e}")?;
+                    }
+                    Ok(1)
+                }
+            }
+        }
+        CliSubcommand::CleanUpdates => {
+            let res = if let Some(ref hook) = options.clean_updates_hook {
+                hook()
+            } else {
+                clean_update_staging_blocking(&store)
+            };
+            match res {
+                Ok((report, remaining_bytes)) => {
+                    if cmd.output_json {
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "filesRemoved": report.files_removed,
+                                "dirsRemoved": report.dirs_removed,
+                                "bytesReclaimed": report.bytes_reclaimed,
+                                "remainingStagingBytes": remaining_bytes,
+                                "errors": report.errors,
+                            })
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "Cleaned update staging: removed {} file(s), {} dir(s), reclaimed {} (remaining: {}).",
+                            report.files_removed,
+                            report.dirs_removed,
+                            format_bytes(i64::try_from(report.bytes_reclaimed).unwrap_or(i64::MAX)),
+                            format_bytes(i64::try_from(remaining_bytes).unwrap_or(i64::MAX)),
+                        )?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": false, "error": e}))?;
+                    } else {
+                        writeln!(err_out, "Clean updates failed: {e}")?;
+                    }
+                    Ok(1)
+                }
+            }
+        }
     }
 }
 
@@ -973,6 +1218,18 @@ fn print_cli_help<W: Write>(out: &mut W) -> MhsResult<()> {
     writeln!(
         out,
         "  mdm.exe --cli update [--verify-only]          Download, SHA-256 verify, and apply update"
+    )?;
+    writeln!(
+        out,
+        "  mdm.exe --cli versions [--json]               List available GitHub releases and staging footprint"
+    )?;
+    writeln!(
+        out,
+        "  mdm.exe --cli switch-version <tag> [--verify-only] [--json]  Upgrade, rollback, or reinstall release"
+    )?;
+    writeln!(
+        out,
+        "  mdm.exe --cli clean-updates [--json]          Purge leftover update staging files and *.old artifacts"
     )?;
     writeln!(
         out,

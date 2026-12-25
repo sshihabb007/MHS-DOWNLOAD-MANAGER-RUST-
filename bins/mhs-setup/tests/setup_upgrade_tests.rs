@@ -5,10 +5,13 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use mhs_setup::install_ops::{
-    SetupOptions, collect_json_string_array, compute_chromium_unpacked_ext_id, escape_json_literal,
-    extract_payload_zip_safely, install_from_payload_zip_reader_with_data_dir,
-    is_owned_uninstall_dir_with_locations, is_safe_install_dir, parse_setup_args,
-    read_pinned_bounded_bytes, sync_installer_startup_config_flag, sync_startup_config_if_allowed,
+    INSTALL_MANIFEST_FILE_NAME, INSTALL_MANIFEST_SCHEMA_VERSION, InstallManifest, SetupOptions,
+    URL_INFO_ABOUT, cleanup_stale_update_staging_dirs, collect_json_string_array,
+    compute_chromium_unpacked_ext_id, escape_json_literal, extract_payload_zip_safely,
+    install_from_payload_zip_reader_with_data_dir, is_owned_uninstall_dir_with_locations,
+    is_safe_install_dir, normalize_manifest_relative_path, parse_install_manifest_json,
+    parse_setup_args, read_install_manifest, read_pinned_bounded_bytes,
+    sync_installer_startup_config_flag, sync_startup_config_if_allowed,
     validate_and_cleanup_uninstall_fallback_dir, write_native_host_manifests,
 };
 use zip::CompressionMethod;
@@ -854,5 +857,576 @@ fn sec08_rejects_spoofed_central_directory_compressed_size_on_large_deflate_entr
     assert!(
         err_small.contains("Spoofed ZIP"),
         "expected spoofed compressed_size error, got: {err_small}"
+    );
+}
+
+#[test]
+fn url_info_about_targets_rust_repo_and_cleanup_stage_flag_parses() {
+    assert_eq!(
+        URL_INFO_ABOUT,
+        "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-"
+    );
+
+    let two_token: Vec<OsString> = vec![
+        "Setup.exe",
+        "--shihab-silent",
+        "--shihab-cleanup-stage",
+        r"C:\Users\Alice\AppData\Local\ShihabMehediIDM\updates\stage_1234",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let parsed_two = parse_setup_args(&two_token).expect("parse two-token --shihab-cleanup-stage");
+    assert_eq!(
+        parsed_two.cleanup_stage_dir.as_deref(),
+        Some(Path::new(
+            r"C:\Users\Alice\AppData\Local\ShihabMehediIDM\updates\stage_1234"
+        ))
+    );
+
+    let eq_token: Vec<OsString> = vec![
+        "Setup.exe",
+        r"--SHIHAB-CLEANUP-STAGE=D:\Data\updates\stage_abcd",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let parsed_eq = parse_setup_args(&eq_token).expect("parse --shihab-cleanup-stage=");
+    assert_eq!(
+        parsed_eq.cleanup_stage_dir.as_deref(),
+        Some(Path::new(r"D:\Data\updates\stage_abcd"))
+    );
+
+    for bad in [
+        vec!["Setup.exe", "--shihab-cleanup-stage"],
+        vec!["Setup.exe", "--shihab-cleanup-stage", "   "],
+        vec!["Setup.exe", "--shihab-cleanup-stage="],
+        vec!["Setup.exe", "--shihab-cleanup-stage=   "],
+    ] {
+        let os_bad: Vec<OsString> = bad.into_iter().map(OsString::from).collect();
+        assert!(
+            parse_setup_args(&os_bad).is_err(),
+            "expected error for {os_bad:?}"
+        );
+    }
+}
+
+#[test]
+fn rollback_prunes_obsolete_files_and_empty_subdirs_and_updates_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("MHS Download Manager");
+    let data_dir = tmp.path().join("DataDir");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let v220_zip = build_zip_bytes([
+        ("mdm.exe", b"MZ-V220-MDM".as_slice(), None, false),
+        ("Uninstall.exe", b"MZ-V220-UNINST".as_slice(), None, false),
+        (
+            "extension/manifest.json",
+            br#"{"version":"2.2.0"}"#.as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_content.js",
+            b"// content v220".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_page_hook.js",
+            b"// hook v220".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_background.js",
+            b"// bg v220".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_popup.html",
+            b"<html>v220</html>".as_slice(),
+            None,
+            false,
+        ),
+        ("README.md", b"# v2.2.0".as_slice(), None, false),
+        ("LICENSE", b"MIT".as_slice(), None, false),
+        ("extra_v22.dat", b"only-in-v220".as_slice(), None, false),
+        (
+            "sub/old_only.dat",
+            b"nested-only-in-v220".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "deep/a/b/v22_only.dat",
+            b"deep-only-in-v220".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "mixed_sub/old_v22.dat",
+            b"mixed-obsolete".as_slice(),
+            None,
+            false,
+        ),
+    ]);
+
+    let opts = SetupOptions {
+        silent: true,
+        no_registry: true,
+        install_dir: Some(install_dir.clone()),
+        update_mode: true,
+        ..SetupOptions::default()
+    };
+
+    install_from_payload_zip_reader_with_data_dir(
+        Cursor::new(v220_zip),
+        &install_dir,
+        &opts,
+        Some(&data_dir),
+        &mut |_, _| {},
+    )
+    .expect("install mock v2.2.0 payload");
+
+    let manifest_path = install_dir.join(INSTALL_MANIFEST_FILE_NAME);
+    assert!(manifest_path.is_file(), "install_manifest.json must exist");
+    let raw_v220_manifest = std::fs::read(&manifest_path).unwrap();
+    assert!(
+        raw_v220_manifest.len() < 2048,
+        "install_manifest.json should stay < 2 KB, got {} bytes",
+        raw_v220_manifest.len()
+    );
+    let parsed_v220 = read_install_manifest(&install_dir).expect("parse v2.2.0 manifest");
+    assert_eq!(parsed_v220.schema_version, INSTALL_MANIFEST_SCHEMA_VERSION);
+    assert!(!parsed_v220.app_version.is_empty());
+    assert!(
+        parsed_v220
+            .relative_files
+            .contains(&"extra_v22.dat".to_string())
+    );
+    assert!(
+        parsed_v220
+            .relative_files
+            .contains(&"sub/old_only.dat".to_string())
+    );
+    assert!(
+        !parsed_v220
+            .relative_files
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(INSTALL_MANIFEST_FILE_NAME))
+    );
+
+    // Plant unrelated user files alongside installed payload; rollback must never touch them.
+    std::fs::write(install_dir.join("user_notes.txt"), b"keep-root-note").unwrap();
+    std::fs::write(
+        install_dir.join("mixed_sub").join("user_keep.txt"),
+        b"keep-mixed-note",
+    )
+    .unwrap();
+
+    // Now roll back to mock v2.0.1 lacking extra_v22.dat, sub/old_only.dat, deep/..., mixed_sub/old_v22.dat.
+    let v201_zip = build_zip_bytes([
+        ("mdm.exe", b"MZ-V201-MDM".as_slice(), None, false),
+        ("Uninstall.exe", b"MZ-V201-UNINST".as_slice(), None, false),
+        (
+            "extension/manifest.json",
+            br#"{"version":"2.0.1"}"#.as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_content.js",
+            b"// content v201".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_page_hook.js",
+            b"// hook v201".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_background.js",
+            b"// bg v201".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_popup.html",
+            b"<html>v201</html>".as_slice(),
+            None,
+            false,
+        ),
+        ("README.md", b"# v2.0.1".as_slice(), None, false),
+        ("LICENSE", b"MIT".as_slice(), None, false),
+    ]);
+
+    install_from_payload_zip_reader_with_data_dir(
+        Cursor::new(v201_zip),
+        &install_dir,
+        &opts,
+        Some(&data_dir),
+        &mut |_, _| {},
+    )
+    .expect("rollback install mock v2.0.1 payload");
+
+    assert!(!install_dir.join("extra_v22.dat").exists());
+    assert!(!install_dir.join("sub").join("old_only.dat").exists());
+    assert!(
+        !install_dir.join("sub").exists(),
+        "now-empty sub/ directory must be pruned automatically"
+    );
+    assert!(
+        !install_dir.join("deep").exists(),
+        "now-empty nested deep/a/b/ chain must be pruned automatically"
+    );
+    assert!(!install_dir.join("mixed_sub").join("old_v22.dat").exists());
+    assert_eq!(
+        std::fs::read(install_dir.join("mixed_sub").join("user_keep.txt")).unwrap(),
+        b"keep-mixed-note"
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("user_notes.txt")).unwrap(),
+        b"keep-root-note"
+    );
+
+    assert_eq!(
+        std::fs::read(install_dir.join("mdm.exe")).unwrap(),
+        b"MZ-V201-MDM"
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("Uninstall.exe")).unwrap(),
+        b"MZ-V201-UNINST"
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("extension").join("manifest.json")).unwrap(),
+        br#"{"version":"2.0.1"}"#
+    );
+
+    let parsed_v201 = read_install_manifest(&install_dir).expect("parse updated v2.0.1 manifest");
+    assert_eq!(parsed_v201.schema_version, INSTALL_MANIFEST_SCHEMA_VERSION);
+    let expected_v201 = vec![
+        "extension/manifest.json".to_string(),
+        "extension/mehedi_content.js".to_string(),
+        "extension/mehedi_page_hook.js".to_string(),
+        "extension/shihab_background.js".to_string(),
+        "extension/shihab_popup.html".to_string(),
+        "LICENSE".to_string(),
+        "mdm.exe".to_string(),
+        "README.md".to_string(),
+        "Uninstall.exe".to_string(),
+    ];
+    assert_eq!(parsed_v201.relative_files, expected_v201);
+
+    // Fallback uninstall must also clean install_manifest.json cleanly.
+    std::fs::remove_file(install_dir.join("user_notes.txt")).unwrap();
+    std::fs::remove_dir_all(install_dir.join("mixed_sub")).unwrap();
+    let removed_dir = validate_and_cleanup_uninstall_fallback_dir(&install_dir, &[], None)
+        .expect("fallback uninstall cleanup");
+    assert!(
+        removed_dir,
+        "install_dir including install_manifest.json must be removed"
+    );
+    assert!(!install_dir.exists());
+}
+
+#[test]
+fn manifest_pruning_rejects_traversal_reparse_and_handles_malformed_fail_soft() {
+    assert_eq!(
+        normalize_manifest_relative_path(r"sub\old_only.dat"),
+        Some("sub/old_only.dat".to_string())
+    );
+    for invalid in [
+        "",
+        "   ",
+        "../outside.txt",
+        r"sub\..\..\outside.txt",
+        "/leading.txt",
+        r"\leading.txt",
+        "trailing/",
+        r"C:\Windows\win.ini",
+        "C:rel.txt",
+        "file:ads",
+        "sub/./file.txt",
+        "CON.txt",
+        "bad.",
+        "bad ",
+        "has\0nul.txt",
+    ] {
+        assert_eq!(
+            normalize_manifest_relative_path(invalid),
+            None,
+            "expected invalid manifest path rejection for {invalid:?}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_secret = tmp.path().join("outside_secret.txt");
+    std::fs::write(&outside_secret, b"do-not-delete-outside").unwrap();
+
+    let external_dir = tmp.path().join("external_junc_target");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let external_victim = external_dir.join("victim.dat");
+    std::fs::write(&external_victim, b"do-not-follow-junction").unwrap();
+
+    let install_dir = tmp.path().join("ManifestSecurityDir");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::write(install_dir.join("mdm.exe"), b"OLD-MDM").unwrap();
+    std::fs::write(install_dir.join("Uninstall.exe"), b"KEEP-UNINST").unwrap();
+    std::fs::write(install_dir.join("legit_old.dat"), b"delete-me").unwrap();
+    create_junction(&install_dir.join("junc_sub"), &external_dir);
+
+    let crafted_manifest = format!(
+        "{{\r\n  \"schema_version\": 1,\r\n  \"app_version\": \"2.2.0\",\r\n  \"relative_files\": [\r\n    \"../outside_secret.txt\",\r\n    \"sub/../../outside_secret.txt\",\r\n    \"{}\",\r\n    \"/outside_secret.txt\",\r\n    \"junc_sub/victim.dat\",\r\n    \"install_manifest.json\",\r\n    \"Uninstall.exe\",\r\n    \"legit_old.dat\"\r\n  ]\r\n}}\r\n",
+        escape_json_literal(&outside_secret.to_string_lossy())
+    );
+    std::fs::write(
+        install_dir.join(INSTALL_MANIFEST_FILE_NAME),
+        &crafted_manifest,
+    )
+    .unwrap();
+
+    let minimal_zip = build_zip_bytes([("mdm.exe", b"NEW-MDM".as_slice(), None, false)]);
+    extract_payload_zip_safely(Cursor::new(minimal_zip), &install_dir, &mut |_, _, _| {})
+        .expect("extraction with crafted manifest entries must safely reject bad entries");
+
+    assert_eq!(
+        std::fs::read(&outside_secret).unwrap(),
+        b"do-not-delete-outside",
+        "path traversal and absolute paths must NEVER delete files outside install_dir"
+    );
+    assert_eq!(
+        std::fs::read(&external_victim).unwrap(),
+        b"do-not-follow-junction",
+        "junction ancestor must NEVER be traversed during manifest pruning"
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("Uninstall.exe")).unwrap(),
+        b"KEEP-UNINST",
+        "owned Uninstall.exe must never be deleted by obsolete pruning"
+    );
+    assert!(
+        !install_dir.join("legit_old.dat").exists(),
+        "valid obsolete file must still be pruned"
+    );
+    let updated = read_install_manifest(&install_dir).expect("manifest rewritten cleanly");
+    assert_eq!(updated.relative_files, vec!["mdm.exe".to_string()]);
+
+    // Malformed manifests must fail soft (allowing first upgrades / recovery cleanly).
+    for (idx, malformed) in [
+        "{not-valid-json",
+        "[]",
+        r#"{"schema_version":99,"app_version":"2.2.0","relative_files":["extra.dat"]}"#,
+        r#"{"schema_version":1,"app_version":"2.2.0","relative_files":"not-array"}"#,
+        r#"{"schema_version":1,"app_version":"","relative_files":[]}"#,
+        "",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            parse_install_manifest_json(malformed),
+            None,
+            "malformed manifest should return None: {malformed:?}"
+        );
+        let dir = tmp.path().join(format!("MalformedRecover_{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("preexisting.dat"), b"untouched").unwrap();
+        std::fs::write(dir.join(INSTALL_MANIFEST_FILE_NAME), malformed).unwrap();
+
+        assert_eq!(read_install_manifest(&dir), None);
+        let ok_zip = build_zip_bytes([("mdm.exe", b"MZ-OK".as_slice(), None, false)]);
+        extract_payload_zip_safely(Cursor::new(ok_zip), &dir, &mut |_, _, _| {})
+            .expect("malformed manifest must fail soft and allow extraction");
+        assert_eq!(
+            std::fs::read(dir.join("preexisting.dat")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(
+            read_install_manifest(&dir),
+            Some(InstallManifest {
+                schema_version: INSTALL_MANIFEST_SCHEMA_VERSION,
+                app_version: mhs_setup::install_ops::APP_VERSION.to_string(),
+                relative_files: vec!["mdm.exe".to_string()],
+            })
+        );
+    }
+
+    // Missing manifest (first upgrade from v2.0.0-v2.1.0) must also work smoothly.
+    let first_upgrade_dir = tmp.path().join("FirstUpgradeNoManifest");
+    std::fs::create_dir_all(&first_upgrade_dir).unwrap();
+    std::fs::write(first_upgrade_dir.join("mdm.exe"), b"OLD-V210").unwrap();
+    assert_eq!(read_install_manifest(&first_upgrade_dir), None);
+    let upgrade_zip = build_zip_bytes([("mdm.exe", b"NEW-V220".as_slice(), None, false)]);
+    extract_payload_zip_safely(
+        Cursor::new(upgrade_zip),
+        &first_upgrade_dir,
+        &mut |_, _, _| {},
+    )
+    .expect("first upgrade without prior install_manifest.json must succeed");
+    assert_eq!(
+        std::fs::read(first_upgrade_dir.join("mdm.exe")).unwrap(),
+        b"NEW-V220"
+    );
+    assert_eq!(
+        read_install_manifest(&first_upgrade_dir),
+        Some(InstallManifest {
+            schema_version: INSTALL_MANIFEST_SCHEMA_VERSION,
+            app_version: mhs_setup::install_ops::APP_VERSION.to_string(),
+            relative_files: vec!["mdm.exe".to_string()],
+        })
+    );
+}
+
+#[test]
+fn stale_update_staging_cleanup_skips_active_and_self_and_rejects_reparse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("LocalAppData").join("ShihabMehediIDM");
+    let updates_dir = data_dir.join("updates");
+
+    let stage_stale_1 = updates_dir.join("stage_old_1");
+    let stage_stale_2 = updates_dir.join("stage_old_2").join("nested");
+    let stage_active = updates_dir.join("stage_active_flag");
+    let stage_self = updates_dir.join("stage_running_self");
+    let stage_with_inner_junc = updates_dir.join("stage_inner_junc");
+    let non_stage_dir = updates_dir.join("custom_notes");
+    let external_secret = tmp.path().join("external_stage_secret");
+
+    for d in [
+        &stage_stale_1,
+        &stage_stale_2,
+        &stage_active,
+        &stage_self,
+        &stage_with_inner_junc,
+        &non_stage_dir,
+        &external_secret,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let secret_file = external_secret.join("keep.txt");
+    std::fs::write(&secret_file, b"must-survive-stage-cleanup").unwrap();
+    std::fs::write(stage_stale_1.join("Setup-old.exe"), b"old1").unwrap();
+    std::fs::write(stage_stale_2.join("payload.bin"), b"old2").unwrap();
+    let active_setup = stage_active.join("Setup-2.2.0-x64.exe");
+    std::fs::write(&active_setup, b"active-flag-setup").unwrap();
+    let self_exe = stage_self.join("Setup-running.exe");
+    std::fs::write(&self_exe, b"running-setup").unwrap();
+    std::fs::write(non_stage_dir.join("readme.txt"), b"keep-non-stage").unwrap();
+
+    // Plant both a top-level reparse stage_* dir AND an inner junction inside a stale stage_* dir.
+    let stage_evil_junc = updates_dir.join("stage_evil_junc");
+    create_junction(&stage_evil_junc, &external_secret);
+    create_junction(&stage_with_inner_junc.join("inner_junc"), &external_secret);
+
+    let deleted =
+        cleanup_stale_update_staging_dirs(&data_dir, Some(&stage_active), Some(&self_exe));
+    assert_eq!(deleted, 3, "expected 3 stale stage_* dirs deleted");
+    assert!(!stage_stale_1.exists());
+    assert!(!updates_dir.join("stage_old_2").exists());
+    assert!(!stage_with_inner_junc.exists());
+    assert!(
+        active_setup.exists(),
+        "active --shihab-cleanup-stage dir must be preserved"
+    );
+    assert!(
+        self_exe.exists(),
+        "stage dir containing running Setup.exe must be preserved"
+    );
+    assert!(non_stage_dir.join("readme.txt").exists());
+    assert!(
+        stage_evil_junc.exists(),
+        "top-level reparse stage_* directory must be rejected without traversing"
+    );
+    assert_eq!(
+        std::fs::read(&secret_file).unwrap(),
+        b"must-survive-stage-cleanup"
+    );
+
+    // End-to-end Setup execution with --shihab-cleanup-stage cleans sibling stale stage_* dirs
+    // while keeping its own active stage dir, then removes empty updates/ when nothing remains.
+    let e2e_data_dir = tmp.path().join("E2EDataDir");
+    let e2e_updates = e2e_data_dir.join("updates");
+    let e2e_active = e2e_updates.join("stage_current_e2e");
+    let e2e_stale = e2e_updates.join("stage_abandoned_99");
+    let e2e_install_dir = tmp.path().join("E2EInstall");
+    std::fs::create_dir_all(&e2e_active).unwrap();
+    std::fs::create_dir_all(&e2e_stale).unwrap();
+    std::fs::write(e2e_active.join("Setup-2.2.0-x64.exe"), b"running").unwrap();
+    std::fs::write(e2e_stale.join("stale.exe"), b"stale").unwrap();
+
+    let payload_zip = build_zip_bytes([
+        ("mdm.exe", b"MZ-MDM".as_slice(), None, false),
+        ("Uninstall.exe", b"MZ-UNINST".as_slice(), None, false),
+        ("extension/manifest.json", b"{}".as_slice(), None, false),
+        (
+            "extension/mehedi_content.js",
+            b"// c".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_page_hook.js",
+            b"// h".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_background.js",
+            b"// b".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_popup.html",
+            b"<html></html>".as_slice(),
+            None,
+            false,
+        ),
+    ]);
+    let opts = SetupOptions {
+        silent: true,
+        no_registry: true,
+        install_dir: Some(e2e_install_dir.clone()),
+        cleanup_stage_dir: Some(e2e_active.clone()),
+        ..SetupOptions::default()
+    };
+    install_from_payload_zip_reader_with_data_dir(
+        Cursor::new(&payload_zip),
+        &e2e_install_dir,
+        &opts,
+        Some(&e2e_data_dir),
+        &mut |_, _| {},
+    )
+    .expect("e2e install cleans stale stage_* dirs while preserving active stage");
+    assert!(!e2e_stale.exists());
+    assert!(
+        e2e_active.join("Setup-2.2.0-x64.exe").exists(),
+        "active stage dir passed via --shihab-cleanup-stage must be preserved during Setup run"
+    );
+
+    // Without cleanup_stage_dir, a subsequent cleanup removes the now-stale folder and empty updates/.
+    let opts_no_active = SetupOptions {
+        silent: true,
+        no_registry: true,
+        install_dir: Some(e2e_install_dir.clone()),
+        ..SetupOptions::default()
+    };
+    install_from_payload_zip_reader_with_data_dir(
+        Cursor::new(&payload_zip),
+        &e2e_install_dir,
+        &opts_no_active,
+        Some(&e2e_data_dir),
+        &mut |_, _| {},
+    )
+    .expect("e2e install removes remaining stale stage and empty updates dir");
+    assert!(!e2e_active.exists());
+    assert!(
+        !e2e_updates.exists(),
+        "empty updates/ folder should be removed after deleting all stale stage_* dirs"
     );
 }

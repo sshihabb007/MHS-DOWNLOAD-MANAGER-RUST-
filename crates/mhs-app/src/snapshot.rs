@@ -207,6 +207,7 @@ pub enum UpdateInstallState {
         total_bytes: u64,
     },
     VerifyingSha256,
+    Swapping,
     ReadyToRestart,
     Failed(String),
 }
@@ -224,6 +225,24 @@ pub struct UpdateStatusView {
     pub latest_result: Option<mhs_media::UpdateCheckResult>,
     #[serde(default)]
     pub install_state: UpdateInstallState,
+    #[serde(default)]
+    pub available_releases: Vec<mhs_media::ReleaseCatalogEntry>,
+    #[serde(default)]
+    pub fetching_releases: bool,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub target_direction: Option<mhs_media::VersionSwitchDirection>,
+    #[serde(default)]
+    pub staging_bytes: u64,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub install_mode: mhs_media::InstallMode,
+    #[serde(default)]
+    pub rolled_back_mode: bool,
+    #[serde(default)]
+    pub rollback_baseline_version: Option<String>,
 }
 
 impl Default for UpdateStatusView {
@@ -237,6 +256,15 @@ impl Default for UpdateStatusView {
             last_error: None,
             latest_result: None,
             install_state: UpdateInstallState::Idle,
+            available_releases: Vec::new(),
+            fetching_releases: false,
+            target_version: None,
+            target_direction: None,
+            staging_bytes: 0,
+            previous_version: None,
+            install_mode: mhs_media::InstallMode::Portable,
+            rolled_back_mode: false,
+            rollback_baseline_version: None,
         }
     }
 }
@@ -341,6 +369,14 @@ pub enum EngineCommand {
         force: bool,
     },
     ApplyVerifiedUpdate,
+    FetchReleaseCatalog {
+        include_prereleases: Option<bool>,
+    },
+    SwitchToVersion {
+        tag_name: String,
+        allow_reinstall: bool,
+    },
+    CleanUpdateStaging,
     ShowMainWindow,
     OpenUpdater,
     Shutdown,

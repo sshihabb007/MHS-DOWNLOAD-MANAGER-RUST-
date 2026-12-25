@@ -69,7 +69,11 @@ pub const PRODUCT_TITLE: &str = concat!(
     " (Mehedi Hasan Shihab)"
 );
 pub const PUBLISHER_NAME: &str = "Mehedi Hasan Shihab";
-pub const URL_INFO_ABOUT: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER";
+pub const URL_INFO_ABOUT: &str = "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-";
+pub const INSTALL_MANIFEST_FILE_NAME: &str = "install_manifest.json";
+pub const INSTALL_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const MAX_INSTALL_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_JSON_DEPTH: usize = 16;
 const APP_DATA_DIR_NAME: &str = "ShihabMehediIDM";
 const DEFAULT_BRIDGE_PORT: u16 = 45779;
 const PAYLOAD_RESOURCE_NAME: &str = "MHS_INSTALL_PAYLOAD";
@@ -130,6 +134,7 @@ pub struct SetupOptions {
     pub wait_pid: Option<u32>,
     pub relaunch: bool,
     pub updated_from: Option<String>,
+    pub cleanup_stage_dir: Option<PathBuf>,
     pub elevated_worker: bool,
     pub uninstall_mode: bool,
     pub desktop_shortcut: bool,
@@ -151,6 +156,7 @@ impl Default for SetupOptions {
             wait_pid: None,
             relaunch: false,
             updated_from: None,
+            cleanup_stage_dir: None,
             elevated_worker: false,
             uninstall_mode: false,
             desktop_shortcut: true,
@@ -258,6 +264,21 @@ pub fn parse_setup_args(args: &[OsString]) -> Result<SetupOptions, &'static str>
                 return Err("empty version after --shihab-updated-from");
             }
             opts.updated_from = Some(ver.to_string());
+        } else if trimmed.eq_ignore_ascii_case("--shihab-cleanup-stage") {
+            if i + 1 >= args.len() {
+                return Err("missing directory path after --shihab-cleanup-stage");
+            }
+            i += 1;
+            let val = args[i].to_string_lossy();
+            if val.trim().is_empty() {
+                return Err("empty directory path after --shihab-cleanup-stage");
+            }
+            opts.cleanup_stage_dir = Some(PathBuf::from(&args[i]));
+        } else if let Some(val) = split_flag_value_ci(trimmed, "--shihab-cleanup-stage=") {
+            if val.trim().is_empty() {
+                return Err("empty directory path after --shihab-cleanup-stage");
+            }
+            opts.cleanup_stage_dir = Some(PathBuf::from(val));
         } else if trimmed.eq_ignore_ascii_case("--shihab-elevated-worker") {
             opts.elevated_worker = true;
         } else if trimmed.eq_ignore_ascii_case("--shihab-uninstall")
@@ -801,6 +822,651 @@ fn check_zip_bomb_bounds(
     Ok(())
 }
 
+/// Tracks payload-owned relative files installed under `<install_dir>` (`install_manifest.json`)
+/// so upgrades and rollbacks prune obsolete files cleanly without touching user data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallManifest {
+    pub schema_version: u32,
+    pub app_version: String,
+    pub relative_files: Vec<String>,
+}
+
+/// Validates and normalizes a manifest-relative file path to forward slashes, rejecting
+/// traversal (`..`, `.`), drive prefixes, leading/trailing slashes, ADS (`:`), control chars,
+/// and Windows reserved device names.
+pub fn normalize_manifest_relative_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return None;
+    }
+    if raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.bytes().any(|b| b == 0)
+    {
+        return None;
+    }
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7F || ch == ':' {
+            return None;
+        }
+    }
+
+    let mut parts = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg.trim().is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return None;
+        }
+        if seg
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            return None;
+        }
+        if is_windows_reserved_device_name(seg) {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() || parts.len() > MAX_ZIP_DEPTH {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Serializes an [`InstallManifest`] as compact RFC 8259 JSON (`< 2 KB` typical).
+pub fn serialize_install_manifest_json(manifest: &InstallManifest) -> String {
+    let mut out = String::with_capacity(256 + manifest.relative_files.len() * 32);
+    out.push_str("{\r\n  \"schema_version\": ");
+    out.push_str(&manifest.schema_version.to_string());
+    out.push_str(",\r\n  \"app_version\": \"");
+    out.push_str(&escape_json_literal(&manifest.app_version));
+    out.push_str("\",\r\n  \"relative_files\": [");
+    if !manifest.relative_files.is_empty() {
+        out.push_str("\r\n");
+        out.push_str(&format_json_string_lines(&manifest.relative_files));
+        out.push_str("\r\n  ");
+    }
+    out.push_str("]\r\n}\r\n");
+    out
+}
+
+struct ManifestJsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl ManifestJsonParser {
+    fn new(raw: &str) -> Self {
+        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        Self {
+            chars: trimmed.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect_char(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.expect_char('"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(c) = self.next() {
+            if c == '"' {
+                return Some(out);
+            }
+            if (c as u32) < 0x20 {
+                return None;
+            }
+            if c == '\\' {
+                let esc = self.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0C'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let code1 = parse_hex4_u16(&self.chars, self.pos)?;
+                        self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code1) {
+                            if self.chars.get(self.pos) != Some(&'\\')
+                                || self.chars.get(self.pos + 1) != Some(&'u')
+                            {
+                                return None;
+                            }
+                            let code2 = parse_hex4_u16(&self.chars, self.pos + 2)?;
+                            if !(0xDC00..=0xDFFF).contains(&code2) {
+                                return None;
+                            }
+                            self.pos += 6;
+                            let combined = 0x10000
+                                + (((code1 as u32 - 0xD800) << 10) | (code2 as u32 - 0xDC00));
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code1) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(code1 as u32)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    }
+
+    fn parse_u32(&mut self) -> Option<u32> {
+        let first = self.peek()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val: u32 = 0;
+        if first == '0' {
+            self.pos += 1;
+            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        } else {
+            while let Some(d) = self.peek().filter(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+                val = val
+                    .checked_mul(10)?
+                    .checked_add((d as u32) - ('0' as u32))?;
+            }
+        }
+        if matches!(self.peek(), Some('.' | 'e' | 'E')) {
+            return None;
+        }
+        Some(val)
+    }
+
+    fn parse_string_array(&mut self) -> Option<Vec<String>> {
+        if !self.expect_char('[') {
+            return None;
+        }
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.expect_char(']') {
+            return Some(items);
+        }
+        loop {
+            if items.len() >= MAX_ZIP_ENTRIES {
+                return None;
+            }
+            items.push(self.parse_string()?);
+            self.skip_ws();
+            if self.expect_char(',') {
+                self.skip_ws();
+                continue;
+            }
+            if self.expect_char(']') {
+                return Some(items);
+            }
+            return None;
+        }
+    }
+
+    fn skip_keyword(&mut self, kw: &str) -> bool {
+        for expected in kw.chars() {
+            if self.next() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn skip_number(&mut self) -> bool {
+        if self.peek() == Some('-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some('0') => {
+                self.pos += 1;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+            }
+            Some('1'..='9') => {
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        if self.peek() == Some('.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        true
+    }
+
+    fn skip_value(&mut self, depth: usize) -> bool {
+        if depth > MAX_MANIFEST_JSON_DEPTH {
+            return false;
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some('"') => self.parse_string().is_some(),
+            Some('{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.expect_char('}') {
+                    return true;
+                }
+                loop {
+                    if self.parse_string().is_none() {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if !self.expect_char(':') || !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.expect_char(',') {
+                        self.skip_ws();
+                        continue;
+                    }
+                    return self.expect_char('}');
+                }
+            }
+            Some('[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.expect_char(']') {
+                    return true;
+                }
+                loop {
+                    if !self.skip_value(depth + 1) {
+                        return false;
+                    }
+                    self.skip_ws();
+                    if self.expect_char(',') {
+                        self.skip_ws();
+                        continue;
+                    }
+                    return self.expect_char(']');
+                }
+            }
+            Some('t') => self.skip_keyword("true"),
+            Some('f') => self.skip_keyword("false"),
+            Some('n') => self.skip_keyword("null"),
+            Some('-' | '0'..='9') => self.skip_number(),
+            _ => false,
+        }
+    }
+}
+
+/// Strictly parses RFC 8259 JSON into an [`InstallManifest`], returning `None` fail-soft
+/// on syntax errors, missing fields, wrong types, or unsupported schema versions.
+pub fn parse_install_manifest_json(raw: &str) -> Option<InstallManifest> {
+    if raw.len() > MAX_INSTALL_MANIFEST_BYTES {
+        return None;
+    }
+    let mut parser = ManifestJsonParser::new(raw);
+    parser.skip_ws();
+    if !parser.expect_char('{') {
+        return None;
+    }
+    parser.skip_ws();
+    if parser.expect_char('}') {
+        return None;
+    }
+
+    let mut schema_version: Option<u32> = None;
+    let mut app_version: Option<String> = None;
+    let mut relative_files: Option<Vec<String>> = None;
+
+    loop {
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        if !parser.expect_char(':') {
+            return None;
+        }
+        parser.skip_ws();
+
+        match key.as_str() {
+            "schema_version" => {
+                if schema_version.is_some() {
+                    return None;
+                }
+                schema_version = Some(parser.parse_u32()?);
+            }
+            "app_version" => {
+                if app_version.is_some() {
+                    return None;
+                }
+                app_version = Some(parser.parse_string()?);
+            }
+            "relative_files" => {
+                if relative_files.is_some() {
+                    return None;
+                }
+                relative_files = Some(parser.parse_string_array()?);
+            }
+            _ => {
+                if !parser.skip_value(0) {
+                    return None;
+                }
+            }
+        }
+
+        parser.skip_ws();
+        if parser.expect_char(',') {
+            parser.skip_ws();
+            continue;
+        }
+        if parser.expect_char('}') {
+            break;
+        }
+        return None;
+    }
+
+    parser.skip_ws();
+    if parser.peek().is_some() {
+        return None;
+    }
+
+    let schema_version = schema_version.filter(|&v| v == INSTALL_MANIFEST_SCHEMA_VERSION)?;
+    let app_version = app_version.filter(|v| !v.trim().is_empty())?;
+    let relative_files = relative_files?;
+
+    Some(InstallManifest {
+        schema_version,
+        app_version,
+        relative_files,
+    })
+}
+
+/// Reads `<install_dir>\install_manifest.json` fail-soft (returns `None` if missing,
+/// reparse-pointed, oversized, non-UTF-8, or malformed).
+#[inline(never)]
+pub fn read_install_manifest(install_dir: &Path) -> Option<InstallManifest> {
+    let clean_root = strip_verbatim_prefix(install_dir);
+    if !is_safe_install_dir(&clean_root) || has_reparse_point_in_path(&clean_root) {
+        return None;
+    }
+    let manifest_path = clean_root.join(INSTALL_MANIFEST_FILE_NAME);
+    if has_reparse_point_in_path(&manifest_path) {
+        return None;
+    }
+    let bytes = read_pinned_bounded_bytes(&manifest_path, MAX_INSTALL_MANIFEST_BYTES)?;
+    let text = String::from_utf8(bytes).ok()?;
+    parse_install_manifest_json(&text)
+}
+
+/// Atomically writes `<install_dir>\install_manifest.json` (temp file + atomic replace),
+/// rejecting reparse points and invalid relative paths.
+#[inline(never)]
+pub fn write_install_manifest_atomic(
+    install_dir: &Path,
+    manifest: &InstallManifest,
+) -> Result<(), String> {
+    let clean_root = strip_verbatim_prefix(install_dir);
+    if !is_safe_install_dir(&clean_root) || has_reparse_point_in_path(&clean_root) {
+        return Err(format!(
+            "Refused unsafe install directory for manifest write: {}",
+            clean_root.display()
+        ));
+    }
+
+    let mut normalized_files = Vec::with_capacity(manifest.relative_files.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(manifest.relative_files.len());
+    for raw in &manifest.relative_files {
+        let norm = normalize_manifest_relative_path(raw)
+            .ok_or_else(|| format!("Invalid install manifest relative path: {raw:?}"))?;
+        if norm.eq_ignore_ascii_case(INSTALL_MANIFEST_FILE_NAME) {
+            continue;
+        }
+        let key = norm.to_ascii_lowercase();
+        if seen.insert(key) {
+            normalized_files.push(norm);
+        }
+    }
+    normalized_files.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    let clean_manifest = InstallManifest {
+        schema_version: manifest.schema_version,
+        app_version: manifest.app_version.clone(),
+        relative_files: normalized_files,
+    };
+    let json = serialize_install_manifest_json(&clean_manifest);
+    if json.len() > MAX_INSTALL_MANIFEST_BYTES {
+        return Err(format!(
+            "Serialized install manifest exceeds maximum limit ({} bytes).",
+            json.len()
+        ));
+    }
+
+    let manifest_path = clean_root.join(INSTALL_MANIFEST_FILE_NAME);
+    write_file_atomic_in_dir(&manifest_path, json.as_bytes())
+}
+
+/// Deletes files present in `old_manifest.relative_files` that are absent from `new_relative_files`
+/// and prunes any now-empty parent subdirectories strictly beneath `install_dir`.
+///
+/// Strictly rejects traversal, absolute/drive paths, reparse points on any ancestor or leaf,
+/// and never deletes `install_manifest.json`, `Uninstall.exe`, or `install_dir` itself.
+#[inline(never)]
+pub fn prune_obsolete_manifest_files(
+    install_dir: &Path,
+    old_manifest: &InstallManifest,
+    new_relative_files: &[String],
+) -> Vec<String> {
+    let clean_root = strip_verbatim_prefix(install_dir);
+    if !is_safe_install_dir(&clean_root)
+        || !clean_root.is_dir()
+        || has_reparse_point_in_path(&clean_root)
+    {
+        return Vec::new();
+    }
+    let root_norm = normalize_wide_no_trailing(&clean_root);
+
+    let mut keep_keys: HashSet<String> = HashSet::with_capacity(new_relative_files.len());
+    for raw in new_relative_files {
+        if let Some(norm) = normalize_manifest_relative_path(raw) {
+            keep_keys.insert(norm.to_ascii_lowercase());
+        }
+    }
+
+    let mut seen_old: HashSet<String> = HashSet::new();
+    let mut pruned: Vec<String> = Vec::new();
+    for raw_old in &old_manifest.relative_files {
+        let Some(norm_old) = normalize_manifest_relative_path(raw_old) else {
+            continue;
+        };
+        let key = norm_old.to_ascii_lowercase();
+        if !seen_old.insert(key.clone()) || keep_keys.contains(&key) {
+            continue;
+        }
+        if key == INSTALL_MANIFEST_FILE_NAME || key == "uninstall.exe" {
+            continue;
+        }
+
+        let mut candidate = clean_root.clone();
+        let mut reparse_clean = !has_reparse_point_in_path(&candidate);
+        if reparse_clean {
+            for seg in norm_old.split('/') {
+                candidate.push(seg);
+                if has_reparse_point_in_path(&candidate) {
+                    reparse_clean = false;
+                    break;
+                }
+            }
+        }
+        if !reparse_clean {
+            continue;
+        }
+
+        let cand_norm = normalize_wide_no_trailing(&candidate);
+        if cand_norm.len() <= root_norm.len() || !wide_is_equal_or_under_ci(&cand_norm, &root_norm)
+        {
+            continue;
+        }
+
+        if delete_regular_file_no_follow(&candidate) {
+            pruned.push(norm_old);
+            prune_empty_ancestor_dirs_strictly_under(&candidate, &root_norm);
+        }
+    }
+
+    pruned
+}
+
+fn prune_empty_ancestor_dirs_strictly_under(deleted_file: &Path, root_norm: &[u16]) {
+    let mut cur = deleted_file.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        let dir_norm = normalize_wide_no_trailing(&dir);
+        if dir_norm.len() <= root_norm.len() || !wide_is_equal_or_under_ci(&dir_norm, root_norm) {
+            break;
+        }
+        if has_reparse_point_in_path(&dir) || !remove_empty_dir_no_follow(&dir) {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+/// Scans `<data_dir>\updates\` and safely deletes stale `stage_*` subdirectories,
+/// skipping any directory matching `active_stage_dir` or containing `current_exe`,
+/// and strictly rejecting all NTFS reparse points.
+#[inline(never)]
+pub fn cleanup_stale_update_staging_dirs(
+    data_dir: &Path,
+    active_stage_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> usize {
+    let clean_data = strip_verbatim_prefix(data_dir);
+    if clean_data.as_os_str().is_empty()
+        || !clean_data.is_dir()
+        || has_reparse_point_in_path(&clean_data)
+    {
+        return 0;
+    }
+    let updates_dir = clean_data.join("updates");
+    if !updates_dir.is_dir() || has_reparse_point_in_path(&updates_dir) {
+        return 0;
+    }
+
+    let updates_norm = normalize_wide_no_trailing(&updates_dir);
+    let active_norm = active_stage_dir
+        .map(strip_verbatim_prefix)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| normalize_wide_no_trailing(&p));
+    let self_exe_norm = current_exe
+        .map(strip_verbatim_prefix)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| normalize_wide_no_trailing(&p));
+
+    let Ok(entries) = fs::read_dir(&updates_dir) else {
+        return 0;
+    };
+
+    let mut deleted = 0usize;
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !ascii_starts_with_ci(&name, "stage_") || name.len() <= "stage_".len() {
+            continue;
+        }
+        if has_reparse_point_in_path(&child) {
+            continue;
+        }
+        let Ok(child_w) = to_wide_null(child.as_os_str()) else {
+            continue;
+        };
+        // SAFETY: `child_w` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(child_w.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES
+            || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            continue;
+        }
+
+        let child_norm = normalize_wide_no_trailing(&child);
+        if child_norm.len() <= updates_norm.len()
+            || !wide_is_equal_or_under_ci(&child_norm, &updates_norm)
+        {
+            continue;
+        }
+        if active_norm.as_deref().is_some_and(|act| {
+            wide_eq_ci(&child_norm, act) || wide_is_equal_or_under_ci(act, &child_norm)
+        }) {
+            continue;
+        }
+        if self_exe_norm
+            .as_deref()
+            .is_some_and(|se| wide_is_equal_or_under_ci(se, &child_norm))
+        {
+            continue;
+        }
+
+        if safe_delete_dir_no_follow(&child).is_ok() && !child.exists() {
+            deleted += 1;
+        }
+    }
+
+    let _ = remove_empty_dir_no_follow(&updates_dir);
+    deleted
+}
+
 struct StageDirGuard {
     path: PathBuf,
 }
@@ -918,6 +1584,8 @@ where
         return Err("Refused installation directory with NTFS reparse point.".to_string());
     }
 
+    let old_manifest = read_install_manifest(dest_root);
+
     let stage_name = format!(".shihab_stage_{}", std::process::id());
     let stage_root = dest_root.join(&stage_name);
     let _ = safe_delete_dir_no_follow(&stage_root);
@@ -929,6 +1597,7 @@ where
     let total_entries = plans.len().max(1);
     let mut total_written = 0u64;
     let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut extracted_rel_files: Vec<String> = Vec::new();
     let mut created_dirs: Vec<Vec<String>> = Vec::new();
     let mut buf = vec![0u8; 65_536];
 
@@ -994,6 +1663,10 @@ where
             .map_err(|e| format!("Flush error staging {}: {e}", plan.rel_display))?;
         drop(out_file);
 
+        let rel_norm = plan.segments.join("/");
+        if !rel_norm.eq_ignore_ascii_case(INSTALL_MANIFEST_FILE_NAME) {
+            extracted_rel_files.push(rel_norm);
+        }
         staged_files.push((staged_path, final_path));
     }
 
@@ -1025,6 +1698,33 @@ where
         }
         replace_file_atomically(&staged_path, &final_path)?;
     }
+
+    let mut new_relative_files: Vec<String> = Vec::with_capacity(extracted_rel_files.len());
+    let mut seen_new: HashSet<String> = HashSet::with_capacity(extracted_rel_files.len());
+    for raw in extracted_rel_files {
+        if let Some(norm) = normalize_manifest_relative_path(&raw) {
+            let key = norm.to_ascii_lowercase();
+            if seen_new.insert(key) {
+                new_relative_files.push(norm);
+            }
+        }
+    }
+    new_relative_files.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    if let Some(ref old) = old_manifest {
+        let _ = prune_obsolete_manifest_files(dest_root, old, &new_relative_files);
+    }
+
+    let new_manifest = InstallManifest {
+        schema_version: INSTALL_MANIFEST_SCHEMA_VERSION,
+        app_version: APP_VERSION.to_string(),
+        relative_files: new_relative_files,
+    };
+    write_install_manifest_atomic(dest_root, &new_manifest)?;
 
     clean_stale_install_temp_and_old_files(dest_root);
     Ok(total_written)
@@ -1222,6 +1922,17 @@ where
             prior_installed,
             opts,
             progress_cb,
+        );
+    }
+
+    if !opts.elevated_worker
+        && let Some(ref dd) = data_dir
+    {
+        let self_exe = current_module_path();
+        let _ = cleanup_stale_update_staging_dirs(
+            dd,
+            opts.cleanup_stage_dir.as_deref(),
+            self_exe.as_deref(),
         );
     }
 
@@ -1912,6 +2623,7 @@ fn cleanup_migrated_legacy_install_dir(legacy_dir: &Path) {
         "Uninstall.exe",
         "README.md",
         "LICENSE",
+        INSTALL_MANIFEST_FILE_NAME,
         "shihab_native_host_launcher.cmd",
         "com.shihab.mehedi.idm.json",
         "com.shihab.mehedi.idm.firefox.json",
@@ -2005,6 +2717,15 @@ pub(crate) fn apply_unelevated_post_machine_install_cleanup(
     for legacy_dir in &legacy_dirs {
         cleanup_migrated_legacy_install_dir(legacy_dir);
         migrated = true;
+    }
+
+    if let Some(ref dd) = data_dir {
+        let self_exe = current_module_path();
+        let _ = cleanup_stale_update_staging_dirs(
+            dd,
+            opts.cleanup_stage_dir.as_deref(),
+            self_exe.as_deref(),
+        );
     }
 
     if !updated_files.is_empty() || !updated_dirs.is_empty() {
@@ -2590,6 +3311,7 @@ pub fn validate_and_cleanup_uninstall_fallback_dir(
         "Uninstall.exe",
         "README.md",
         "LICENSE",
+        INSTALL_MANIFEST_FILE_NAME,
         "shihab_native_host_launcher.cmd",
         "com.shihab.mehedi.idm.json",
         "com.shihab.mehedi.idm.firefox.json",
@@ -2941,6 +3663,14 @@ fn run_silent_install(opts: &SetupOptions) -> i32 {
             Ok(0) | Ok(2) => {
                 if !opts.no_registry {
                     let _ = apply_unelevated_post_machine_install_cleanup(&clean_dir, opts);
+                } else if !is_process_elevated()
+                    && let Some(ref dd) = get_app_data_dir()
+                {
+                    let _ = cleanup_stale_update_staging_dirs(
+                        dd,
+                        opts.cleanup_stage_dir.as_deref(),
+                        Some(&self_exe),
+                    );
                 }
             }
             Ok(code) => {
@@ -3430,6 +4160,10 @@ fn known_folder_wide(folder_id: &GUID) -> Option<Vec<u16>> {
         strip_trailing_seps_in_place(&mut out);
         Some(out)
     }
+}
+
+fn ascii_starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 fn strip_trailing_seps_in_place(units: &mut Vec<u16>) {

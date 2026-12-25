@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::{
     AppConfig, BridgeStatusReply, CategoryRule, DEFAULT_CONTEXT_MENU_CSV, DebridAccount,
@@ -28,10 +28,16 @@ use mhs_engine::{
     sanitize_media_cdn_url,
 };
 use mhs_media::{
-    AutoUpdater, DebridManager, GoogleDriveResolver, HelperDownloadUpdate, HelperTool,
-    MediaHelpersManager, ReleaseCheckOptions, RssFeedManager, UpdateCheckResult,
-    YouTubeInnerTubeResolver, YouTubeStreamsReply, is_poisoned_web_googlevideo_url,
-    select_best_stream_pair, stamp_last_update_check_utc,
+    AutoUpdater, DebridManager, GoogleDriveResolver, HelperDownloadUpdate, HelperTool, InstallMode,
+    MediaHelpersManager, PinnedVerifiedInstaller, ReleaseCatalogEntry, ReleaseCatalogResult,
+    ReleaseCheckOptions, RssFeedManager, UpdateCheckResult, UpdateCleanupReport, UpdateIntent,
+    UpdateNotificationDecision, VersionHistoryFile, VersionSwitchDirection,
+    YouTubeInnerTubeResolver, YouTubeStreamsReply, apply_portable_in_place_swap,
+    classify_version_switch, compare_semver, evaluate_auto_update_notification, is_newer_version,
+    is_poisoned_web_googlevideo_url, load_version_history, measure_update_staging_bytes,
+    normalize_version_string, previous_switch_version, record_version_switch, save_version_history,
+    schedule_delete_tree_on_reboot, select_best_stream_pair, stamp_last_update_check_utc,
+    tidy_old_update_artifacts,
 };
 use mhs_muxer::{ExtractRequest, SafeArchiveExtractor, SubfolderMode};
 use mhs_net::{
@@ -515,6 +521,7 @@ pub struct AppKernel {
     update_status: RwLock<UpdateStatusView>,
     latest_update_result: RwLock<Option<UpdateCheckResult>>,
     update_check_in_flight: AtomicBool,
+    release_catalog_in_flight: AtomicBool,
     update_install_in_flight: AtomicBool,
     update_cancel_token: Mutex<Option<CancellationToken>>,
     crawl_cancel_tokens: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -549,6 +556,17 @@ impl AppKernel {
         store: Arc<StateStore>,
         loopback_policy: LoopbackPolicy,
         runtime_handle: Option<tokio::runtime::Handle>,
+    ) -> MhsResult<Arc<Self>> {
+        Self::with_store_runtime_and_updater(store, loopback_policy, runtime_handle, None)
+    }
+
+    /// Initializes `AppKernel` with an explicit [`AutoUpdater`] factory override (useful for
+    /// deterministic mock-server integration tests).
+    pub fn with_store_runtime_and_updater(
+        store: Arc<StateStore>,
+        loopback_policy: LoopbackPolicy,
+        runtime_handle: Option<tokio::runtime::Handle>,
+        auto_updater_override: Option<Arc<AutoUpdater>>,
     ) -> MhsResult<Arc<Self>> {
         let mut cfg = store.load_config()?;
         let items = store.load_downloads()?;
@@ -609,7 +627,8 @@ impl AppKernel {
         let media_helpers = Arc::new(MediaHelpersManager::new(store.base_dir(), policy.clone()));
         let debrid_manager = Arc::new(DebridManager::new(policy.clone(), vault.clone()));
         let rss_manager = Arc::new(RssFeedManager::new(policy.clone()));
-        let auto_updater = Arc::new(AutoUpdater::new(policy.clone()));
+        let auto_updater =
+            auto_updater_override.unwrap_or_else(|| Arc::new(AutoUpdater::new(policy.clone())));
         #[cfg(feature = "torrent")]
         let torrent_service = Arc::new(TorrentService::with_policy_and_limiter(
             cfg.clone(),
@@ -632,7 +651,22 @@ impl AppKernel {
 
         let theme_registry = ThemeRegistry::new(Some(store.base_dir()));
         let free_disk_cache = FreeDiskCache::new();
-        let update_status = UpdateStatusView::default();
+        let mut update_status = UpdateStatusView {
+            current_version: auto_updater.current_version(),
+            ..UpdateStatusView::default()
+        };
+        let initial_history = load_version_history(store.base_dir());
+        update_status.install_mode = auto_updater.install_mode();
+        update_status.staging_bytes = std::env::current_exe()
+            .ok()
+            .map(|exe| measure_update_staging_bytes(&exe, store.base_dir()))
+            .unwrap_or(0);
+        update_status.previous_version =
+            previous_switch_version(&initial_history, &update_status.current_version);
+        update_status.rolled_back_mode = initial_history.rolled_back_mode;
+        update_status.rollback_baseline_version =
+            (!initial_history.rollback_baseline_version.trim().is_empty())
+                .then(|| initial_history.rollback_baseline_version.clone());
 
         let kernel = Arc::new(Self {
             store,
@@ -664,6 +698,7 @@ impl AppKernel {
             update_status: RwLock::new(update_status),
             latest_update_result: RwLock::new(None),
             update_check_in_flight: AtomicBool::new(false),
+            release_catalog_in_flight: AtomicBool::new(false),
             update_install_in_flight: AtomicBool::new(false),
             update_cancel_token: Mutex::new(None),
             crawl_cancel_tokens: Mutex::new(HashMap::new()),
@@ -1008,6 +1043,54 @@ impl AppKernel {
                         let _ = kernel.apply_verified_update_async().await;
                     });
                 }
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::FetchReleaseCatalog {
+                include_prereleases,
+            } => {
+                if let (Some(rt), Some(kernel)) =
+                    (self.effective_runtime_handle(), self.upgrade_self())
+                    && self
+                        .release_catalog_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    rt.spawn(async move {
+                        let _guard = AtomicFlagResetGuard(&kernel.release_catalog_in_flight);
+                        let _ = kernel
+                            .fetch_release_catalog_async(include_prereleases)
+                            .await;
+                    });
+                }
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::SwitchToVersion {
+                tag_name,
+                allow_reinstall,
+            } => {
+                let (Some(rt), Some(kernel)) =
+                    (self.effective_runtime_handle(), self.upgrade_self())
+                else {
+                    return Err(MhsError::Internal(
+                        "background runtime unavailable for version switch".into(),
+                    ));
+                };
+                if self
+                    .update_install_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    rt.spawn(async move {
+                        let _guard = AtomicFlagResetGuard(&kernel.update_install_in_flight);
+                        let _ = kernel
+                            .switch_to_version_async(&tag_name, allow_reinstall)
+                            .await;
+                    });
+                }
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::CleanUpdateStaging => {
+                let _ = self.clean_update_staging();
                 Ok(CommandOutcome::None)
             }
             EngineCommand::ShowMainWindow => {
@@ -1391,7 +1474,19 @@ impl AppKernel {
                 {
                     tok.cancel();
                 }
-                self.set_update_install_state(UpdateInstallState::Idle, None);
+                {
+                    let mut st = self
+                        .update_status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.checking = false;
+                    st.install_state = UpdateInstallState::Idle;
+                    st.last_error = None;
+                    st.target_version = None;
+                    st.target_direction = None;
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.publish_snapshot_immediate();
                 Ok(CommandOutcome::None)
             }
             EngineCommand::RegisterNativeHost {
@@ -1439,6 +1534,18 @@ impl AppKernel {
                 let _ = self.modify_config(|cfg| {
                     cfg.skipped_update_version.clear();
                 });
+                let data_dir = self.store.base_dir();
+                let mut history = load_version_history(data_dir);
+                let changed = !history.rollback_notified_version.is_empty()
+                    || !history.last_update_notification_utc.is_empty()
+                    || !history.last_notified_version.is_empty();
+                if changed {
+                    history.rollback_notified_version.clear();
+                    history.last_update_notification_utc.clear();
+                    history.last_notified_version.clear();
+                    let _ = save_version_history(data_dir, &history);
+                }
+                self.hydrate_update_status_from_disk(std::env::current_exe().ok().as_deref());
                 Ok(CommandOutcome::None)
             }
             EngineCommand::RunNetworkDiagnostics { request_id } => {
@@ -3277,8 +3384,79 @@ impl AppKernel {
             .await
     }
 
-    /// Queries GitHub Releases for updates, updates `UpdateStatusView`, and stamps `last_update_check_utc`.
+    /// Refreshes local disk metadata (`install_mode`, `staging_bytes`, `previous_version`,
+    /// `rolled_back_mode`, `rollback_baseline_version`) inside [`UpdateStatusView`] and publishes a snapshot.
+    pub fn hydrate_update_status_from_disk(&self, exe_path: Option<&Path>) {
+        let data_dir = self.store.base_dir();
+        let history = load_version_history(data_dir);
+        let install_mode = self.auto_updater.install_mode();
+        let staging_bytes = exe_path
+            .map(|exe| measure_update_staging_bytes(exe, data_dir))
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|exe| measure_update_staging_bytes(&exe, data_dir))
+                    .unwrap_or(0)
+            });
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_ver = st.current_version.clone();
+            st.install_mode = install_mode;
+            st.staging_bytes = staging_bytes;
+            st.previous_version = previous_switch_version(&history, &cur_ver);
+            st.rolled_back_mode = history.rolled_back_mode;
+            st.rollback_baseline_version = (!history.rollback_baseline_version.trim().is_empty())
+                .then(|| history.rollback_baseline_version.clone());
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+    }
+
+    /// Purges leftover update staging directories and `*.old` binaries for the running executable,
+    /// refreshes `staging_bytes` in [`UpdateStatusView`], and publishes an immediate snapshot.
+    pub fn clean_update_staging(&self) -> UpdateCleanupReport {
+        if let Ok(exe) = std::env::current_exe() {
+            self.clean_update_staging_for_exe(&exe)
+        } else {
+            let fallback = self.store.base_dir().join("mdm.exe");
+            self.clean_update_staging_for_exe(&fallback)
+        }
+    }
+
+    /// Purges leftover update staging directories and `*.old` binaries relative to `exe_path`,
+    /// refreshes `staging_bytes` in [`UpdateStatusView`], and publishes an immediate snapshot.
+    pub fn clean_update_staging_for_exe(&self, exe_path: &Path) -> UpdateCleanupReport {
+        let data_dir = self.store.base_dir();
+        let report = tidy_old_update_artifacts(exe_path, data_dir);
+        let remaining_bytes = measure_update_staging_bytes(exe_path, data_dir);
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.staging_bytes = remaining_bytes;
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+        report
+    }
+
+    /// Queries GitHub Releases for updates, updates `UpdateStatusView`, enforces the notification
+    /// cadence policy (1x per new release for rolled-back users; 4-day gap for latest-track users;
+    /// always immediate on manual check), and stamps `last_update_check_utc`.
     pub async fn check_for_updates(&self, ignore_skipped: bool) -> MhsResult<UpdateCheckResult> {
+        self.check_for_updates_at(ignore_skipped, Utc::now()).await
+    }
+
+    /// Deterministic-timestamp variant of [`Self::check_for_updates`] for policy evaluation and tests.
+    pub async fn check_for_updates_at(
+        &self,
+        ignore_skipped: bool,
+        now_utc: DateTime<Utc>,
+    ) -> MhsResult<UpdateCheckResult> {
         let prev_status = self
             .update_status
             .read()
@@ -3326,6 +3504,34 @@ impl AppKernel {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
 
+        let data_dir = self.store.base_dir();
+        let mut history = load_version_history(data_dir);
+        let history_before = history.clone();
+        let mut should_notify = false;
+        if res.ok && !res.latest_version.trim().is_empty() {
+            let is_not_skipped_up_to_date =
+                !is_newer_version(&res.latest_version, &res.current_version);
+            if res.update_available || is_not_skipped_up_to_date {
+                let decision = evaluate_auto_update_notification(
+                    &mut history,
+                    &res.current_version,
+                    &res.latest_version,
+                    now_utc,
+                    ignore_skipped,
+                );
+                if history != history_before {
+                    let _ = save_version_history(data_dir, &history);
+                }
+                should_notify =
+                    res.update_available && decision == UpdateNotificationDecision::Notify;
+            }
+        }
+
+        let current_status = self
+            .update_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         self.set_update_status(UpdateStatusView {
             update_available: res.update_available,
             current_version: res.current_version.clone(),
@@ -3339,11 +3545,17 @@ impl AppKernel {
             } else {
                 UpdateInstallState::Failed(res.error_message.clone())
             },
+            install_mode: res.install_mode,
+            previous_version: previous_switch_version(&history, &res.current_version),
+            rolled_back_mode: history.rolled_back_mode,
+            rollback_baseline_version: (!history.rollback_baseline_version.trim().is_empty())
+                .then(|| history.rollback_baseline_version.clone()),
+            ..current_status
         });
         let _ = self.modify_config(|live_cfg| {
             stamp_last_update_check_utc(live_cfg);
         });
-        if res.ok && res.update_available {
+        if should_notify {
             self.snapshot_bus
                 .emit_event(UiEvent::UpdateAvailableNotified {
                     latest_version: res.latest_version.clone(),
@@ -3352,6 +3564,288 @@ impl AppKernel {
                 });
         }
         Ok(res)
+    }
+
+    /// Fetches the multi-release GitHub catalog and populates [`UpdateStatusView`] with
+    /// available releases, install mode, staging footprint, and version history state.
+    pub async fn fetch_release_catalog_async(
+        &self,
+        include_prereleases: Option<bool>,
+    ) -> MhsResult<ReleaseCatalogResult> {
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.fetching_releases = true;
+            st.last_error = None;
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+
+        let cfg = self.config_snapshot();
+        let catalog = match self
+            .auto_updater
+            .list_releases(&cfg, include_prereleases)
+            .await
+        {
+            Ok(cat) => cat,
+            Err(err) => {
+                let msg = err.to_string();
+                {
+                    let mut st = self
+                        .update_status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.fetching_releases = false;
+                    st.last_error = Some(msg);
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.publish_snapshot_immediate();
+                return Err(err);
+            }
+        };
+
+        let data_dir = self.store.base_dir();
+        let history = load_version_history(data_dir);
+        let staging_bytes = std::env::current_exe()
+            .ok()
+            .map(|exe| measure_update_staging_bytes(&exe, data_dir))
+            .unwrap_or(0);
+
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.fetching_releases = false;
+            st.current_version = catalog.current_version.clone();
+            st.install_mode = catalog.install_mode;
+            st.staging_bytes = staging_bytes;
+            st.previous_version = previous_switch_version(&history, &catalog.current_version);
+            st.rolled_back_mode = history.rolled_back_mode;
+            st.rollback_baseline_version = (!history.rollback_baseline_version.trim().is_empty())
+                .then(|| history.rollback_baseline_version.clone());
+            if catalog.ok {
+                st.available_releases = catalog.releases.clone();
+                st.last_error = None;
+            } else if !catalog.error_message.is_empty() {
+                st.last_error = Some(catalog.error_message.clone());
+            }
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+        Ok(catalog)
+    }
+
+    /// Downloads, verifies (`SEC-10`), and explicitly switches to any official GitHub release
+    /// (`Upgrade`, `Rollback`, or `Reinstall`) with zero-bloat Portable swap or Setup handoff.
+    pub async fn switch_to_version_async(
+        &self,
+        tag_name: &str,
+        allow_reinstall: bool,
+    ) -> MhsResult<String> {
+        let trimmed_tag = tag_name.trim();
+        if trimmed_tag.is_empty() {
+            let msg = "Target release tag cannot be empty.".to_string();
+            self.set_update_install_state(
+                UpdateInstallState::Failed(msg.clone()),
+                Some(msg.clone()),
+            );
+            return Err(MhsError::Internal(msg));
+        }
+
+        let mut catalog_entries = self
+            .update_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .available_releases
+            .clone();
+        let mut selected = find_catalog_entry(&catalog_entries, trimmed_tag).cloned();
+        if selected.is_none() {
+            let fetched = self.fetch_release_catalog_async(None).await?;
+            if fetched.ok {
+                catalog_entries = fetched.releases;
+                selected = find_catalog_entry(&catalog_entries, trimmed_tag).cloned();
+            }
+            if selected.is_none() && !self.config_snapshot().update_include_prereleases {
+                let fetched_pre = self.fetch_release_catalog_async(Some(true)).await?;
+                if fetched_pre.ok {
+                    catalog_entries = fetched_pre.releases;
+                    selected = find_catalog_entry(&catalog_entries, trimmed_tag).cloned();
+                }
+            }
+        }
+
+        let Some(entry) = selected else {
+            let msg = format!("Release '{trimmed_tag}' was not found in GitHub Releases.");
+            self.set_update_install_state(
+                UpdateInstallState::Failed(msg.clone()),
+                Some(msg.clone()),
+            );
+            return Err(MhsError::NotFound(msg));
+        };
+
+        let current_ver = normalize_version_string(&self.auto_updater.current_version());
+        let direction = entry
+            .direction
+            .unwrap_or_else(|| classify_version_switch(&entry.version, &current_ver));
+        if direction == VersionSwitchDirection::Reinstall && !allow_reinstall {
+            let msg = format!(
+                "Version v{} is already installed; enable reinstall to proceed.",
+                entry.version
+            );
+            self.set_update_install_state(
+                UpdateInstallState::Failed(msg.clone()),
+                Some(msg.clone()),
+            );
+            return Err(MhsError::Internal(msg));
+        }
+        if entry.primary_asset.is_none() {
+            let msg = format!(
+                "Release {} does not contain a compatible {:?} package asset.",
+                entry.tag_name, entry.install_mode
+            );
+            self.set_update_install_state(
+                UpdateInstallState::Failed(msg.clone()),
+                Some(msg.clone()),
+            );
+            return Err(MhsError::NotFound(msg));
+        }
+
+        let total_expected = entry
+            .primary_asset
+            .as_ref()
+            .and_then(|a| u64::try_from(a.size).ok())
+            .unwrap_or(0);
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.checking = false;
+            st.target_version = Some(entry.version.clone());
+            st.target_direction = Some(direction);
+            st.install_state = UpdateInstallState::Downloading {
+                bytes_received: 0,
+                total_bytes: total_expected,
+            };
+            st.last_error = None;
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+
+        let cancel_tok = CancellationToken::new();
+        {
+            let mut guard = self
+                .update_cancel_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.replace(cancel_tok.clone()) {
+                prev.cancel();
+            }
+        }
+
+        let cfg = self.config_snapshot();
+        let progress_cb = self.make_update_progress_callback();
+        let dl_fut = self.auto_updater.download_catalog_entry_with_intent(
+            &entry,
+            &cfg,
+            self.store.base_dir(),
+            UpdateIntent::ExplicitVersionSwitch {
+                target_tag: &entry.tag_name,
+            },
+            Some(&progress_cb),
+        );
+        let pinned = tokio::select! {
+            biased;
+            _ = cancel_tok.cancelled() => {
+                {
+                    let mut st = self
+                        .update_status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.checking = false;
+                    st.install_state = UpdateInstallState::Idle;
+                    st.last_error = None;
+                    st.target_version = None;
+                    st.target_direction = None;
+                }
+                self.snapshot_bus.advance_state_epoch();
+                self.publish_snapshot_immediate();
+                return Err(MhsError::Cancelled);
+            }
+            res = dl_fut => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                    return Err(err);
+                }
+            }
+        };
+        let _ = self
+            .update_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        if let Err(err) = self.prepare_for_version_handoff().await {
+            let msg = err.to_string();
+            self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+            return Err(err);
+        }
+
+        self.set_update_install_state(UpdateInstallState::Swapping, None);
+        self.snapshot_bus
+            .emit_event(UiEvent::UpdateDownloadProgress {
+                bytes_received: total_expected,
+                total_bytes: total_expected,
+                stage: "Swapping".to_string(),
+            });
+
+        let latest_known = self.compute_latest_known_version(&catalog_entries, &current_ver);
+        let launched_path = match execute_verified_package_handoff_raw(
+            pinned,
+            entry.install_mode,
+            &current_ver,
+            &entry.version,
+            direction,
+            Some(&latest_known),
+            self.store.base_dir(),
+            |history| self.sync_skipped_version_after_switch(history, direction),
+        ) {
+            Ok((path, history)) => {
+                let remaining_bytes = std::env::current_exe()
+                    .ok()
+                    .map(|exe| measure_update_staging_bytes(&exe, self.store.base_dir()))
+                    .unwrap_or(0);
+                let mut st = self
+                    .update_status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.staging_bytes = remaining_bytes;
+                st.previous_version = previous_switch_version(&history, &current_ver);
+                st.rolled_back_mode = history.rolled_back_mode;
+                st.rollback_baseline_version =
+                    (!history.rollback_baseline_version.trim().is_empty())
+                        .then(|| history.rollback_baseline_version.clone());
+                path
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                return Err(err);
+            }
+        };
+
+        self.set_update_install_state(UpdateInstallState::ReadyToRestart, None);
+        self.request_ui_shutdown();
+        Ok(format!(
+            "Version v{} ({direction:?}) verified and launched ({}).",
+            entry.version,
+            launched_path.display()
+        ))
     }
 
     /// Downloads, verifies SHA-256 over a pinned handle (`SEC-10`), and launches the verified
@@ -3393,13 +3887,22 @@ impl AppKernel {
             .as_ref()
             .and_then(|a| u64::try_from(a.size).ok())
             .unwrap_or(0);
-        self.set_update_install_state(
-            UpdateInstallState::Downloading {
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.checking = false;
+            st.target_version = Some(check.latest_version.clone());
+            st.target_direction = Some(VersionSwitchDirection::Upgrade);
+            st.install_state = UpdateInstallState::Downloading {
                 bytes_received: 0,
                 total_bytes: total_expected,
-            },
-            None,
-        );
+            };
+            st.last_error = None;
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
 
         let cancel_tok = CancellationToken::new();
         {
@@ -3412,8 +3915,96 @@ impl AppKernel {
             }
         }
 
+        let progress_cb = self.make_update_progress_callback();
+        let dl_fut = self.auto_updater.download_and_verify_with_progress(
+            &check,
+            &cfg,
+            self.store.base_dir(),
+            Some(&progress_cb),
+        );
+        let pinned = tokio::select! {
+            biased;
+            _ = cancel_tok.cancelled() => {
+                self.set_update_install_state(UpdateInstallState::Idle, None);
+                return Err(MhsError::Cancelled);
+            }
+            res = dl_fut => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                    return Err(err);
+                }
+            }
+        };
+        let _ = self
+            .update_cancel_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        if let Err(err) = self.prepare_for_version_handoff().await {
+            let msg = err.to_string();
+            self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+            return Err(err);
+        }
+
+        self.set_update_install_state(UpdateInstallState::Swapping, None);
+        self.snapshot_bus
+            .emit_event(UiEvent::UpdateDownloadProgress {
+                bytes_received: total_expected,
+                total_bytes: total_expected,
+                stage: "Swapping".to_string(),
+            });
+
+        let launched_path = match execute_verified_package_handoff_raw(
+            pinned,
+            check.install_mode,
+            &check.current_version,
+            &check.latest_version,
+            VersionSwitchDirection::Upgrade,
+            Some(&check.latest_version),
+            self.store.base_dir(),
+            |history| {
+                self.sync_skipped_version_after_switch(history, VersionSwitchDirection::Upgrade)
+            },
+        ) {
+            Ok((path, history)) => {
+                let remaining_bytes = std::env::current_exe()
+                    .ok()
+                    .map(|exe| measure_update_staging_bytes(&exe, self.store.base_dir()))
+                    .unwrap_or(0);
+                let mut st = self
+                    .update_status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.staging_bytes = remaining_bytes;
+                st.previous_version = previous_switch_version(&history, &check.current_version);
+                st.rolled_back_mode = history.rolled_back_mode;
+                st.rollback_baseline_version =
+                    (!history.rollback_baseline_version.trim().is_empty())
+                        .then(|| history.rollback_baseline_version.clone());
+                path
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                return Err(err);
+            }
+        };
+
+        self.set_update_install_state(UpdateInstallState::ReadyToRestart, None);
+        self.request_ui_shutdown();
+        Ok(format!(
+            "Update v{} verified ({}) and launched.",
+            check.latest_version,
+            launched_path.display()
+        ))
+    }
+
+    fn make_update_progress_callback(&self) -> impl Fn(u64, u64) + Send + Sync + 'static {
         let kernel_weak = self.self_weak.get().cloned();
-        let progress_cb = move |bytes_received: u64, total_bytes: u64| {
+        move |bytes_received: u64, total_bytes: u64| {
             if let Some(ref weak) = kernel_weak
                 && let Some(kernel) = weak.upgrade()
             {
@@ -3446,54 +4037,115 @@ impl AppKernel {
                     });
                 kernel.publish_snapshot_coalesced();
             }
-        };
+        }
+    }
 
-        let dl_fut = self.auto_updater.download_and_verify_with_progress(
-            &check,
-            &cfg,
-            self.store.base_dir(),
-            Some(&progress_cb),
-        );
-        let pinned = tokio::select! {
-            biased;
-            _ = cancel_tok.cancelled() => {
-                self.set_update_install_state(UpdateInstallState::Idle, None);
-                return Err(MhsError::Cancelled);
-            }
-            res = dl_fut => match res {
-                Ok(p) => p,
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
-                    return Err(err);
+    async fn prepare_for_version_handoff(&self) -> MhsResult<()> {
+        self.persist_debouncer.clear_pending();
+
+        let (cancelled_ids, handles) = {
+            let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids = Vec::with_capacity(active.active.len());
+            let mut handles = Vec::with_capacity(active.active.len());
+            for (id, mut entry) in active.active.drain() {
+                entry.cancel.cancel();
+                ids.push(id);
+                if let Some(h) = entry.join_handle.take() {
+                    handles.push(h);
                 }
             }
+            active.latest_run_ids.clear();
+            (ids, handles)
         };
-        let _ = self
-            .update_cancel_token
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
 
-        let launch_args =
-            build_verified_update_launch_args(check.install_mode, &check.current_version);
-        let needs_runas = verified_update_needs_elevation(check.install_mode);
-        if let Err(err) = pinned.launch_with(|exe| {
-            spawn_detached_shell_execute(exe, &launch_args, needs_runas)
-                .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))
-        }) {
-            let msg = err.to_string();
-            self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
-            return Err(err);
+        if !handles.is_empty() {
+            let mut pending = handles;
+            let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+                for h in &mut pending {
+                    let _ = h.await;
+                }
+            })
+            .await;
+            for h in pending {
+                if !h.is_finished() {
+                    h.abort();
+                }
+            }
         }
 
-        self.set_update_install_state(UpdateInstallState::ReadyToRestart, None);
-        self.request_ui_shutdown();
-        Ok(format!(
-            "Update v{} verified ({}) and launched.",
-            check.latest_version,
-            pinned.path().display()
-        ))
+        if !cancelled_ids.is_empty() {
+            let cfg = self.config_snapshot();
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                for id in &cancelled_ids {
+                    sched.mark_item_finished(id, &cfg);
+                }
+            }
+            {
+                let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                for id in &cancelled_ids {
+                    if let Some(it) = items.get_mut(id)
+                        && it.status() != DownloadStatus::Completed
+                    {
+                        let label = format!("Paused ({:.1}%)", it.percent());
+                        it.set_status(DownloadStatus::Paused, &label);
+                    }
+                }
+            }
+        }
+
+        self.flush_downloads_now()?;
+        self.flush_config_now()?;
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
+        Ok(())
+    }
+
+    fn sync_skipped_version_after_switch(
+        &self,
+        history: &VersionHistoryFile,
+        direction: VersionSwitchDirection,
+    ) {
+        match direction {
+            VersionSwitchDirection::Rollback => {
+                if !history.rollback_baseline_version.trim().is_empty() {
+                    let baseline = history.rollback_baseline_version.clone();
+                    let _ = self.modify_config(|cfg| {
+                        cfg.skipped_update_version = baseline;
+                    });
+                }
+            }
+            VersionSwitchDirection::Upgrade => {
+                if !history.rolled_back_mode {
+                    let _ = self.modify_config(|cfg| {
+                        cfg.skipped_update_version.clear();
+                    });
+                }
+            }
+            VersionSwitchDirection::Reinstall => {}
+        }
+    }
+
+    fn compute_latest_known_version(
+        &self,
+        catalog_entries: &[ReleaseCatalogEntry],
+        current_ver: &str,
+    ) -> String {
+        let mut best = normalize_version_string(current_ver);
+        for entry in catalog_entries {
+            if !entry.is_prerelease
+                && compare_semver(&entry.version, &best) == std::cmp::Ordering::Greater
+            {
+                best = normalize_version_string(&entry.version);
+            }
+        }
+        if let Some(ref latest) = self.latest_update_result()
+            && !latest.latest_version.trim().is_empty()
+            && compare_semver(&latest.latest_version, &best) == std::cmp::Ordering::Greater
+        {
+            best = normalize_version_string(&latest.latest_version);
+        }
+        best
     }
 
     fn set_update_install_state(
@@ -6687,17 +7339,42 @@ pub fn check_for_updates_blocking(
 }
 
 /// Builds command-line arguments for launching a verified update package (`InstalledSetup` passes
-/// `--shihab-install-dir`, `--shihab-updated-from`, and `--shihab-wait-pid` alongside Inno flags).
+/// `--shihab-install-dir`, `--shihab-updated-from`, and `--shihab-wait-pid` alongside Inno flags;
+/// `Portable` passes `--shihab-updated-from` for in-place relaunch cleanup).
 pub fn build_verified_update_launch_args_for_dir(
     install_mode: mhs_media::InstallMode,
     install_dir: Option<&Path>,
     current_version: &str,
     current_pid: u32,
 ) -> String {
+    build_verified_update_launch_args_with_stage(
+        install_mode,
+        install_dir,
+        current_version,
+        current_pid,
+        None,
+    )
+}
+
+/// Builds command-line arguments for launching a verified update package, optionally passing
+/// `--shihab-cleanup-stage <stage_dir>` for `v2.2.0+` `InstalledSetup` installers.
+pub fn build_verified_update_launch_args_with_stage(
+    install_mode: mhs_media::InstallMode,
+    install_dir: Option<&Path>,
+    current_version: &str,
+    current_pid: u32,
+    cleanup_stage_dir: Option<&Path>,
+) -> String {
     match install_mode {
         mhs_media::InstallMode::InstalledSetup => {
             let pid_str = current_pid.to_string();
             let dir_str = install_dir
+                .and_then(|p| p.to_str())
+                .map(strip_verbatim_prefix)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let stage_str = cleanup_stage_dir
                 .and_then(|p| p.to_str())
                 .map(strip_verbatim_prefix)
                 .map(str::trim)
@@ -6718,10 +7395,48 @@ pub fn build_verified_update_launch_args_for_dir(
                 args.push("--shihab-install-dir");
                 args.push(dir);
             }
+            if let Some(ref stage) = stage_str {
+                args.push("--shihab-cleanup-stage");
+                args.push(stage);
+            }
             mhs_win32::build_windows_command_line(&args)
         }
-        mhs_media::InstallMode::Portable => String::new(),
+        mhs_media::InstallMode::Portable => {
+            let trimmed = current_version.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                mhs_win32::build_windows_command_line(&["--shihab-updated-from", trimmed])
+            }
+        }
     }
+}
+
+fn target_supports_cleanup_stage_flag(target_version: &str) -> bool {
+    compare_semver(target_version, "2.2.0") != std::cmp::Ordering::Less
+}
+
+fn find_catalog_entry<'a>(
+    releases: &'a [ReleaseCatalogEntry],
+    query: &str,
+) -> Option<&'a ReleaseCatalogEntry> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = releases
+        .iter()
+        .find(|r| r.tag_name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact);
+    }
+    let norm = normalize_version_string(trimmed);
+    if norm == "0.0.0" {
+        return None;
+    }
+    releases
+        .iter()
+        .find(|r| normalize_version_string(&r.version) == norm)
 }
 
 fn verified_update_needs_elevation(install_mode: mhs_media::InstallMode) -> bool {
@@ -6771,23 +7486,262 @@ fn verified_update_needs_elevation(install_mode: mhs_media::InstallMode) -> bool
     }
 }
 
-fn build_verified_update_launch_args(
-    install_mode: mhs_media::InstallMode,
+#[allow(clippy::too_many_arguments)]
+fn execute_verified_package_handoff_raw<F>(
+    pinned: PinnedVerifiedInstaller,
+    install_mode: InstallMode,
     current_version: &str,
-) -> String {
-    let exe_parent = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    build_verified_update_launch_args_for_dir(
-        install_mode,
-        exe_parent.as_deref(),
-        current_version,
-        std::process::id(),
-    )
+    target_version: &str,
+    direction: VersionSwitchDirection,
+    latest_known_version: Option<&str>,
+    data_dir: &Path,
+    on_history_saved: F,
+) -> MhsResult<(PathBuf, VersionHistoryFile)>
+where
+    F: FnOnce(&VersionHistoryFile),
+{
+    let stage_dir_owned = pinned
+        .stage_dir()
+        .map(Path::to_path_buf)
+        .or_else(|| pinned.path().parent().map(Path::to_path_buf));
+
+    match install_mode {
+        InstallMode::Portable => {
+            let current_exe = std::env::current_exe().map_err(MhsError::Io)?;
+            let stage_dir = stage_dir_owned
+                .as_deref()
+                .ok_or_else(|| MhsError::Internal("missing update staging directory".into()))?;
+            let swapped_exe = apply_portable_in_place_swap(pinned, &current_exe, stage_dir)?;
+            let history = record_version_switch(
+                data_dir,
+                current_version,
+                target_version,
+                direction,
+                latest_known_version,
+            )?;
+            on_history_saved(&history);
+            let launch_args = build_verified_update_launch_args_for_dir(
+                InstallMode::Portable,
+                current_exe.parent(),
+                current_version,
+                std::process::id(),
+            );
+            spawn_detached_shell_execute(&swapped_exe, &launch_args, false)
+                .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
+            Ok((swapped_exe, history))
+        }
+        InstallMode::InstalledSetup => {
+            let exe_parent = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let supports_cleanup_flag = target_supports_cleanup_stage_flag(target_version);
+            let cleanup_arg = supports_cleanup_flag
+                .then_some(stage_dir_owned.as_deref())
+                .flatten();
+            let launch_args = build_verified_update_launch_args_with_stage(
+                InstallMode::InstalledSetup,
+                exe_parent.as_deref(),
+                current_version,
+                std::process::id(),
+                cleanup_arg,
+            );
+            let needs_runas = verified_update_needs_elevation(InstallMode::InstalledSetup);
+            let staged_path = pinned.path().to_path_buf();
+            pinned.launch_with(|exe| {
+                spawn_detached_shell_execute(exe, &launch_args, needs_runas)
+                    .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))
+            })?;
+            drop(pinned);
+            if !supports_cleanup_flag && let Some(ref stage_dir) = stage_dir_owned {
+                let _ = schedule_delete_tree_on_reboot(stage_dir);
+            }
+            let history = record_version_switch(
+                data_dir,
+                current_version,
+                target_version,
+                direction,
+                latest_known_version,
+            )?;
+            on_history_saved(&history);
+            Ok((staged_path, history))
+        }
+    }
+}
+
+fn sync_store_skipped_version_after_switch(
+    store: &StateStore,
+    history: &VersionHistoryFile,
+    direction: VersionSwitchDirection,
+) {
+    if let Ok(mut live_cfg) = store.load_config() {
+        match direction {
+            VersionSwitchDirection::Rollback => {
+                if !history.rollback_baseline_version.trim().is_empty() {
+                    live_cfg.skipped_update_version = history.rollback_baseline_version.clone();
+                    let _ = store.save_config(&live_cfg);
+                }
+            }
+            VersionSwitchDirection::Upgrade => {
+                if !history.rolled_back_mode && !live_cfg.skipped_update_version.is_empty() {
+                    live_cfg.skipped_update_version.clear();
+                    let _ = store.save_config(&live_cfg);
+                }
+            }
+            VersionSwitchDirection::Reinstall => {}
+        }
+    }
+}
+
+/// Lists available GitHub Releases pre-Tokio using `AutoUpdater::list_releases`.
+pub fn list_releases_blocking(
+    cfg: &AppConfig,
+    include_prereleases: Option<bool>,
+) -> Result<ReleaseCatalogResult, String> {
+    let cfg_owned = cfg.clone();
+    run_blocking_on_current_thread_rt(move || {
+        Box::pin(async move {
+            let nic = Arc::new(NicBindingManager::new(
+                cfg_owned.bound_network_adapter.clone(),
+            ));
+            let policy =
+                NetworkPolicyManager::with_components(cfg_owned.clone(), nic, LoopbackPolicy::Deny);
+            let updater = AutoUpdater::new(policy);
+            updater
+                .list_releases(&cfg_owned, include_prereleases)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    })?
+}
+
+/// Downloads, SEC-10 verifies, and switches to (or verifies only) any official GitHub Release tag pre-Tokio.
+pub fn switch_to_version_blocking(
+    store: &StateStore,
+    cfg: &AppConfig,
+    tag_name: &str,
+    allow_reinstall: bool,
+    verify_only: bool,
+) -> Result<String, String> {
+    let base_dir = store.base_dir().to_path_buf();
+    let cfg_owned = cfg.clone();
+    let tag_owned = tag_name.trim().to_string();
+    if tag_owned.is_empty() {
+        return Err("Target release tag cannot be empty.".to_string());
+    }
+    let outcome = run_blocking_on_current_thread_rt(move || {
+        Box::pin(async move {
+            let nic = Arc::new(NicBindingManager::new(
+                cfg_owned.bound_network_adapter.clone(),
+            ));
+            let policy =
+                NetworkPolicyManager::with_components(cfg_owned.clone(), nic, LoopbackPolicy::Deny);
+            let updater = AutoUpdater::new(policy);
+            let mut catalog = updater
+                .list_releases(&cfg_owned, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !catalog.ok {
+                return Err(catalog.error_message);
+            }
+            let mut selected = find_catalog_entry(&catalog.releases, &tag_owned).cloned();
+            if selected.is_none() && !cfg_owned.update_include_prereleases {
+                let pre_cat = updater
+                    .list_releases(&cfg_owned, Some(true))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if pre_cat.ok {
+                    catalog = pre_cat;
+                    selected = find_catalog_entry(&catalog.releases, &tag_owned).cloned();
+                }
+            }
+            let Some(entry) = selected else {
+                return Err(format!(
+                    "Release '{tag_owned}' was not found in GitHub Releases."
+                ));
+            };
+            let current_ver = normalize_version_string(&updater.current_version());
+            let direction = entry
+                .direction
+                .unwrap_or_else(|| classify_version_switch(&entry.version, &current_ver));
+            if direction == VersionSwitchDirection::Reinstall && !allow_reinstall {
+                return Err(format!(
+                    "Version v{} is already installed; enable reinstall to proceed.",
+                    entry.version
+                ));
+            }
+            let pinned = updater
+                .download_catalog_entry_with_intent(
+                    &entry,
+                    &cfg_owned,
+                    &base_dir,
+                    UpdateIntent::ExplicitVersionSwitch {
+                        target_tag: &entry.tag_name,
+                    },
+                    None,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if verify_only {
+                return Ok((
+                    format!(
+                        "SHA-256 Verified : OK ({})\nTarget Version   : v{} ({direction:?})\nStaged Package   : {}",
+                        pinned.expected_sha256(),
+                        entry.version,
+                        pinned.path().display()
+                    ),
+                    None,
+                ));
+            }
+            let mut latest_known = current_ver.clone();
+            for rel in &catalog.releases {
+                if !rel.is_prerelease
+                    && compare_semver(&rel.version, &latest_known) == std::cmp::Ordering::Greater
+                {
+                    latest_known = normalize_version_string(&rel.version);
+                }
+            }
+            let (launched_path, history) = execute_verified_package_handoff_raw(
+                pinned,
+                entry.install_mode,
+                &current_ver,
+                &entry.version,
+                direction,
+                Some(&latest_known),
+                &base_dir,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((
+                format!(
+                    "Version v{} ({direction:?}) verified and launched ({}).",
+                    entry.version,
+                    launched_path.display()
+                ),
+                Some((history, direction)),
+            ))
+        })
+    })??;
+    if let Some((ref history, direction)) = outcome.1 {
+        sync_store_skipped_version_after_switch(store, history, direction);
+    }
+    Ok(outcome.0)
+}
+
+/// Purges leftover update staging directories and `*.old` binaries pre-Tokio, returning the cleanup
+/// report and remaining staging footprint in bytes.
+pub fn clean_update_staging_blocking(
+    store: &StateStore,
+) -> Result<(UpdateCleanupReport, u64), String> {
+    let data_dir = store.base_dir();
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| data_dir.join("mdm.exe"));
+    let report = tidy_old_update_artifacts(&exe_path, data_dir);
+    let remaining = measure_update_staging_bytes(&exe_path, data_dir);
+    Ok((report, remaining))
 }
 
 /// Checks for updates, downloads & pins the release package with SHA-256 verification (`SEC-10`),
-/// and either stops cleanly when `verify_only == true` or launches the verified installer while held pinned.
+/// and either stops cleanly when `verify_only == true` or applies the verified update
+/// (Portable in-place swap or InstalledSetup handoff).
 pub fn download_verify_and_apply_update_blocking(
     store: &StateStore,
     cfg: &AppConfig,
@@ -6795,7 +7749,7 @@ pub fn download_verify_and_apply_update_blocking(
 ) -> Result<String, String> {
     let base_dir = store.base_dir().to_path_buf();
     let cfg_owned = cfg.clone();
-    run_blocking_on_current_thread_rt(move || {
+    let outcome = run_blocking_on_current_thread_rt(move || {
         Box::pin(async move {
             let nic = Arc::new(NicBindingManager::new(
                 cfg_owned.bound_network_adapter.clone(),
@@ -6817,9 +7771,9 @@ pub fn download_verify_and_apply_update_blocking(
                 return Err(check.error_message);
             }
             if !check.update_available {
-                return Ok(format!(
-                    "Already running latest version v{}.",
-                    check.current_version
+                return Ok((
+                    format!("Already running latest version v{}.", check.current_version),
+                    None,
                 ));
             }
             let pinned = updater
@@ -6827,28 +7781,40 @@ pub fn download_verify_and_apply_update_blocking(
                 .await
                 .map_err(|e| e.to_string())?;
             if verify_only {
-                return Ok(format!(
-                    "SHA-256 Verified : OK ({})\nStaged Package   : {}",
-                    pinned.expected_sha256(),
-                    pinned.path().display()
+                return Ok((
+                    format!(
+                        "SHA-256 Verified : OK ({})\nStaged Package   : {}",
+                        pinned.expected_sha256(),
+                        pinned.path().display()
+                    ),
+                    None,
                 ));
             }
-            let launch_args =
-                build_verified_update_launch_args(check.install_mode, &check.current_version);
-            let needs_runas = verified_update_needs_elevation(check.install_mode);
-            pinned
-                .launch_with(|exe| {
-                    spawn_detached_shell_execute(exe, &launch_args, needs_runas)
-                        .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(format!(
-                "Update v{} verified ({}) and launched.",
-                check.latest_version,
-                pinned.path().display()
+            let (launched_path, history) = execute_verified_package_handoff_raw(
+                pinned,
+                check.install_mode,
+                &check.current_version,
+                &check.latest_version,
+                VersionSwitchDirection::Upgrade,
+                Some(&check.latest_version),
+                &base_dir,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((
+                format!(
+                    "Update v{} verified ({}) and launched.",
+                    check.latest_version,
+                    launched_path.display()
+                ),
+                Some(history),
             ))
         })
-    })?
+    })??;
+    if let Some(ref history) = outcome.1 {
+        sync_store_skipped_version_after_switch(store, history, VersionSwitchDirection::Upgrade);
+    }
+    Ok(outcome.0)
 }
 
 /// Validates raw `.torrent` bytes using canonical/lenient bencode & metadata rules.

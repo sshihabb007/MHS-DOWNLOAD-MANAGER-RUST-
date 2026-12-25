@@ -34,7 +34,8 @@ use std::time::Instant;
 
 use mhs_app::{
     AddDownloadRequest, AppKernel, DownloadRowView, EngineCommand, UiEvent, UiSnapshot,
-    UpdateCheckResult, UpdateStatusView,
+    UpdateCheckResult, UpdateStatusView, VersionSwitchDirection, classify_version_switch,
+    normalize_version_string,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
@@ -711,6 +712,7 @@ impl UiRouter {
             DialogId::Options => {
                 let mut dlg = OptionsDialog::new(cfg, self.base_dir.as_deref());
                 dlg.set_available_adapters(enumerate_live_adapter_names());
+                dlg.sync_update_status(&self.latest_update_status);
                 ActiveDialog::Options(Box::new(dlg))
             }
             DialogId::Scheduler => {
@@ -907,6 +909,55 @@ impl UiRouter {
         self.after_dialog_opened();
     }
 
+    pub fn open_updater_for_switch(&mut self, tag_name: &str, allow_reinstall: bool) {
+        let cur_ver = if self.latest_update_status.current_version.trim().is_empty() {
+            env!("CARGO_PKG_VERSION").to_string()
+        } else {
+            self.latest_update_status.current_version.clone()
+        };
+        let norm_target = normalize_version_string(tag_name);
+        let matched = self
+            .latest_update_status
+            .available_releases
+            .iter()
+            .find(|r| {
+                r.tag_name.eq_ignore_ascii_case(tag_name.trim())
+                    || normalize_version_string(&r.version).eq_ignore_ascii_case(&norm_target)
+                    || normalize_version_string(&r.tag_name).eq_ignore_ascii_case(&norm_target)
+            })
+            .cloned();
+        let direction = matched
+            .as_ref()
+            .and_then(|r| r.direction)
+            .unwrap_or_else(|| {
+                let d = classify_version_switch(&norm_target, &cur_ver);
+                if allow_reinstall && d == VersionSwitchDirection::Reinstall {
+                    VersionSwitchDirection::Reinstall
+                } else {
+                    d
+                }
+            });
+        let mode = matched
+            .as_ref()
+            .map(|r| r.install_mode)
+            .unwrap_or(self.latest_update_status.install_mode);
+
+        self.latest_update_status.target_version = Some(norm_target);
+        self.latest_update_status.target_direction = Some(direction);
+        self.latest_update_status.last_error = None;
+
+        let dlg = AutoUpdaterDialog::for_version_switch(
+            tag_name,
+            &cur_ver,
+            direction,
+            mode,
+            matched.as_ref(),
+        );
+        self.active_id = Some(DialogId::AutoUpdater);
+        self.active = Some(ActiveDialog::AutoUpdater(Box::new(dlg)));
+        self.after_dialog_opened();
+    }
+
     pub fn sync_from_snapshot(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
         self.latest_update_status = snapshot.update_status.clone();
         self.cached_items = snapshot.items.clone();
@@ -922,6 +973,9 @@ impl UiRouter {
                         .collect();
                     dlg.update_from_row(row, (!pieces.is_empty()).then_some(pieces.as_slice()));
                 }
+            }
+            Some(ActiveDialog::Options(dlg)) => {
+                dlg.sync_update_status(&snapshot.update_status);
             }
             Some(ActiveDialog::AutoUpdater(dlg)) => {
                 dlg.apply_update_status(&snapshot.update_status);
@@ -1718,6 +1772,15 @@ impl UiRouter {
                 if let Some(ref mut active) = self.active
                     && active.handle_tab_click(x, y, hit.rect)
                 {
+                    if let ActiveDialog::Options(d) = active
+                        && d.active_tab() == OptionsTab::UpdatesP2p
+                        && d.should_auto_fetch_releases()
+                    {
+                        d.mark_catalog_fetch_started();
+                        outcome.commands.push(EngineCommand::FetchReleaseCatalog {
+                            include_prereleases: Some(d.draft.update_include_prereleases),
+                        });
+                    }
                     self.focused_id = None;
                     self.select_default_focus();
                 }
@@ -2129,12 +2192,23 @@ impl UiRouter {
                 TabNavKey::Right
             })
         {
+            let mut cmds = Vec::new();
+            if let ActiveDialog::Options(d) = active
+                && d.active_tab() == OptionsTab::UpdatesP2p
+                && d.should_auto_fetch_releases()
+            {
+                d.mark_catalog_fetch_started();
+                cmds.push(EngineCommand::FetchReleaseCatalog {
+                    include_prereleases: Some(d.draft.update_include_prereleases),
+                });
+            }
             self.focused_id = None;
             self.select_default_focus();
             self.refresh_hits();
             return ModalInteractionOutcome {
                 handled: true,
                 needs_render: true,
+                commands: cmds,
                 ..Default::default()
             };
         }
@@ -2275,6 +2349,7 @@ impl UiRouter {
 
         let mut close_now = false;
         let mut reopen_focus = false;
+        let mut open_switch_updater: Option<(String, bool, UpdateStatusView)> = None;
 
         match active {
             ActiveDialog::AddDownload(d) => {
@@ -2443,6 +2518,7 @@ impl UiRouter {
                             | "ctx_cancel"
                             | "dp_cancel"
                             | "arch_close"
+                            | "vsw_cancel"
                             | "help_ok"
                     );
                     if is_cancel {
@@ -2496,6 +2572,9 @@ impl UiRouter {
                                 Some(d.download_panels_modal.apply_to_draft(&mut d.draft))
                             }
                             (OptionsSubModalKind::HostLimits, "hl_done") => Some(Ok(())),
+                            (OptionsSubModalKind::VersionSwitchConfirm, "vsw_confirm") => {
+                                Some(d.confirm_version_switch())
+                            }
                             _ => None,
                         };
                         if let Some(Ok(())) = apply_res {
@@ -2519,6 +2598,21 @@ impl UiRouter {
                     reopen_focus = true;
                 }
                 drain_options_side_effects_into_outcome(d, &mut outcome);
+                if let Some((tag, allow_reinstall)) =
+                    outcome.commands.iter().find_map(|c| match c {
+                        EngineCommand::SwitchToVersion {
+                            tag_name,
+                            allow_reinstall,
+                        } => Some((tag_name.clone(), *allow_reinstall)),
+                        _ => None,
+                    })
+                {
+                    if self.standalone_mode {
+                        close_now = true;
+                    } else {
+                        open_switch_updater = Some((tag, allow_reinstall, d.update_status.clone()));
+                    }
+                }
             }
             ActiveDialog::Scheduler(d) => match btn_id {
                 "sch_start" => {
@@ -2747,17 +2841,48 @@ impl UiRouter {
                         d.stage,
                         AutoUpdaterStage::Downloading { .. }
                             | AutoUpdaterStage::VerifyingSha256
+                            | AutoUpdaterStage::Swapping
                             | AutoUpdaterStage::ReadyToRestart
                     ) =>
                 {
                     d.start_install_and_restart();
-                    outcome.commands.push(EngineCommand::ApplyVerifiedUpdate);
+                    if d.explicit_switch_tag.is_some()
+                        || d.direction != VersionSwitchDirection::Upgrade
+                    {
+                        let tag = d
+                            .explicit_switch_tag
+                            .clone()
+                            .filter(|t| !t.trim().is_empty())
+                            .or_else(|| {
+                                let t = d.update_info.tag_name.trim();
+                                (!t.is_empty()).then(|| t.to_string())
+                            })
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "v{}",
+                                    normalize_version_string(&d.update_info.latest_version)
+                                )
+                            });
+                        outcome.commands.push(EngineCommand::SwitchToVersion {
+                            tag_name: tag,
+                            allow_reinstall: d.direction == VersionSwitchDirection::Reinstall,
+                        });
+                    } else {
+                        outcome.commands.push(EngineCommand::ApplyVerifiedUpdate);
+                    }
                 }
                 _ => {}
             },
         }
 
-        if close_now {
+        if let Some((tag, allow_reinstall, dlg_status)) = open_switch_updater {
+            if self.latest_update_status.available_releases.is_empty()
+                && !dlg_status.available_releases.is_empty()
+            {
+                self.latest_update_status = dlg_status;
+            }
+            self.open_updater_for_switch(&tag, allow_reinstall);
+        } else if close_now {
             self.close();
             outcome.closed = true;
         } else if reopen_focus {
@@ -2874,6 +2999,7 @@ impl ActiveDialog {
                 Some(OptionsSubModalKind::DownloadPanels) => Some("dp_ok"),
                 Some(OptionsSubModalKind::ArchivePasswords) => Some("arch_close"),
                 Some(OptionsSubModalKind::HostLimits) => Some("hl_done"),
+                Some(OptionsSubModalKind::VersionSwitchConfirm) => Some("vsw_confirm"),
                 Some(OptionsSubModalKind::OptionsHelp) => Some("help_ok"),
                 None => Some("opt_ok"),
             },
@@ -2994,6 +3120,7 @@ impl ActiveDialog {
                 Some(
                     OptionsSubModalKind::Keys
                     | OptionsSubModalKind::ContextMenu
+                    | OptionsSubModalKind::VersionSwitchConfirm
                     | OptionsSubModalKind::OptionsHelp,
                 ) => {}
                 None => match d.active_tab() {
@@ -4151,6 +4278,32 @@ fn drain_options_side_effects_into_outcome(
             OptionsSideEffect::ResetSkippedVersion => {
                 outcome.commands.push(EngineCommand::ResetSkippedVersion);
             }
+            OptionsSideEffect::RefreshReleaseCatalog {
+                include_prereleases,
+            } => {
+                outcome.commands.push(EngineCommand::FetchReleaseCatalog {
+                    include_prereleases: Some(include_prereleases),
+                });
+            }
+            OptionsSideEffect::SwitchToVersion {
+                tag_name,
+                allow_reinstall,
+            } => {
+                outcome.commands.push(EngineCommand::SwitchToVersion {
+                    tag_name,
+                    allow_reinstall,
+                });
+            }
+            OptionsSideEffect::CleanUpdateStaging => {
+                outcome.commands.push(EngineCommand::CleanUpdateStaging);
+            }
+            OptionsSideEffect::OpenExternalUrl(url) => {
+                if let Ok(parsed) = validate_external_uri(&url, false)
+                    && parsed.scheme().eq_ignore_ascii_case("https")
+                {
+                    outcome.open_url_request = Some(url);
+                }
+            }
             OptionsSideEffect::ReloadThemes { .. } => {
                 outcome.reload_themes_requested = true;
             }
@@ -4204,6 +4357,32 @@ fn drain_options_side_effects_into_action(d: &mut OptionsDialog, out: &mut Activ
             }
             OptionsSideEffect::ResetSkippedVersion => {
                 out.commands.push(EngineCommand::ResetSkippedVersion);
+            }
+            OptionsSideEffect::RefreshReleaseCatalog {
+                include_prereleases,
+            } => {
+                out.commands.push(EngineCommand::FetchReleaseCatalog {
+                    include_prereleases: Some(include_prereleases),
+                });
+            }
+            OptionsSideEffect::SwitchToVersion {
+                tag_name,
+                allow_reinstall,
+            } => {
+                out.commands.push(EngineCommand::SwitchToVersion {
+                    tag_name,
+                    allow_reinstall,
+                });
+            }
+            OptionsSideEffect::CleanUpdateStaging => {
+                out.commands.push(EngineCommand::CleanUpdateStaging);
+            }
+            OptionsSideEffect::OpenExternalUrl(url) => {
+                if let Ok(parsed) = validate_external_uri(&url, false)
+                    && parsed.scheme().eq_ignore_ascii_case("https")
+                {
+                    out.open_url_request = Some(url);
+                }
             }
             OptionsSideEffect::ReloadThemes { .. } => {
                 out.reload_themes_requested = true;
@@ -4377,6 +4556,7 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
 
     let snap = kernel.snapshot();
     main_win.sync_snapshot_state(&snap, &cfg);
+    popup_mgr.sync_snapshot(&snap, &cfg);
     if let Some((dirty_marker_path, summary)) = kernel.take_prior_crash_info() {
         main_win.open_crash_recovery(snap.items.clone(), dirty_marker_path, summary);
     }
@@ -4947,6 +5127,14 @@ fn pump_desktop_cycle(
         main_win.reload_available_themes(refreshed_names);
     }
     for cmd in popup_cmds {
+        if let EngineCommand::SwitchToVersion {
+            ref tag_name,
+            allow_reinstall,
+        } = cmd
+        {
+            main_win.open_updater_for_switch(tag_name, allow_reinstall);
+            main_win.show_and_activate();
+        }
         if matches!(cmd, EngineCommand::Shutdown) {
             main_win.request_exit();
         }

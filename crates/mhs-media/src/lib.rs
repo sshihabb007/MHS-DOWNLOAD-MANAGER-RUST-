@@ -27,7 +27,15 @@ pub use rss::{
     extract_episode_identity_key,
 };
 pub use updater::{
-    AutoUpdater, DEFAULT_REPO_SLUG, GitHubReleaseAsset, InstallMode, PinnedVerifiedInstaller,
-    ReleaseCheckOptions, UpdateCheckResult, compare_semver, is_newer_version,
-    normalize_version_string, stamp_last_update_check_utc, tidy_old_update_artifacts,
+    AutoUpdater, DEFAULT_REPO_SLUG, GitHubReleaseAsset, InstallMode,
+    LATEST_USER_NOTIFICATION_GAP_SECS, LEGACY_REPO_SLUG, MAX_VERSION_HISTORY_ENTRIES,
+    PinnedVerifiedInstaller, ReleaseCatalogEntry, ReleaseCatalogResult, ReleaseCheckOptions,
+    UpdateCheckResult, UpdateCleanupReport, UpdateIntent, UpdateNotificationDecision,
+    VERSION_HISTORY_FILE_NAME, VersionHistoryFile, VersionSwitchDirection, VersionSwitchRecord,
+    apply_portable_in_place_swap, classify_version_switch, compare_semver,
+    detect_current_install_mode, evaluate_auto_update_notification, is_newer_version,
+    load_version_history, measure_update_staging_bytes, normalize_version_string,
+    previous_switch_version, purge_stale_update_staging, record_version_switch, resolve_repo_slug,
+    save_version_history, schedule_delete_tree_on_reboot, stamp_last_update_check_utc,
+    tidy_old_update_artifacts,
 };

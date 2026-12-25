@@ -642,7 +642,7 @@ fn ascii_ends_with_ci(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-fn is_allowlisted_mhs_root_entry(name: &str, is_dir: bool) -> bool {
+pub fn is_allowlisted_mhs_root_entry(name: &str, is_dir: bool) -> bool {
     if is_dir {
         name.eq_ignore_ascii_case("extension") || ascii_starts_with_ci(name, ".shihab_stage_")
     } else {
@@ -650,6 +650,7 @@ fn is_allowlisted_mhs_root_entry(name: &str, is_dir: bool) -> bool {
             || name.eq_ignore_ascii_case("uninstall.exe")
             || name.eq_ignore_ascii_case("readme.md")
             || name.eq_ignore_ascii_case("license")
+            || name.eq_ignore_ascii_case("install_manifest.json")
             || name.eq_ignore_ascii_case("shihab_native_host_launcher.cmd")
             || name.eq_ignore_ascii_case("com.shihab.mehedi.idm.json")
             || name.eq_ignore_ascii_case("com.shihab.mehedi.idm.firefox.json")

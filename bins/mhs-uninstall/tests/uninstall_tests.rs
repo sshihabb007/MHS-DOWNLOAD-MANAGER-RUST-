@@ -10,8 +10,9 @@ use mhs_uninstall::{
     CleanupOutcome, UninstallOptions, cleanup_install_directory,
     cleanup_install_directory_with_locations_and_scheduler,
     cleanup_install_directory_with_scheduler, cleanup_user_data_directory, execute_uninstall,
-    is_owned_uninstall_dir_with_locations, is_safe_for_elevated_reboot_delete, is_safe_install_dir,
-    parse_args, run_uninstaller, send_graceful_exit_request,
+    is_allowlisted_mhs_root_entry, is_owned_uninstall_dir_with_locations,
+    is_safe_for_elevated_reboot_delete, is_safe_install_dir, parse_args, run_uninstaller,
+    send_graceful_exit_request,
 };
 
 static JUNCTION_GATE: Mutex<()> = Mutex::new(());
@@ -692,4 +693,76 @@ fn ownership_allowlist_and_elevated_reboot_delete_guards_hold() {
                 .join("Uninstall.exe")
         ));
     }
+}
+
+#[test]
+fn install_manifest_json_is_allowlisted_and_cleanly_removed_on_uninstall() {
+    assert!(is_allowlisted_mhs_root_entry(
+        "install_manifest.json",
+        false
+    ));
+    assert!(is_allowlisted_mhs_root_entry(
+        "INSTALL_MANIFEST.JSON",
+        false
+    ));
+    assert!(!is_allowlisted_mhs_root_entry(
+        "install_manifest.json",
+        true
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("MHS_With_Manifest");
+    std::fs::create_dir_all(install_dir.join("extension")).unwrap();
+    std::fs::write(install_dir.join("mdm.exe"), b"MZ-MDM").unwrap();
+    std::fs::write(install_dir.join("README.md"), b"readme").unwrap();
+    std::fs::write(install_dir.join("LICENSE"), b"mit").unwrap();
+    std::fs::write(
+        install_dir.join("install_manifest.json"),
+        br#"{"schema_version":1,"app_version":"2.2.0","relative_files":["mdm.exe"]}"#,
+    )
+    .unwrap();
+    std::fs::write(install_dir.join("extension").join("manifest.json"), b"{}").unwrap();
+
+    let outcome = cleanup_install_directory(&install_dir, None)
+        .expect("cleanup_install_directory removes install_manifest.json");
+    assert_eq!(
+        outcome,
+        CleanupOutcome {
+            skipped_self: false,
+            scheduled_reboot: false,
+            failures: 0,
+        }
+    );
+    assert!(!install_dir.join("install_manifest.json").exists());
+    assert!(
+        !install_dir.exists(),
+        "install_dir must be completely removed with zero leftovers"
+    );
+
+    // End-to-end check with the compiled Uninstall.exe binary.
+    let exe_path = Path::new(env!("CARGO_BIN_EXE_Uninstall"));
+    let target = tmp.path().join("BinUninstallWithManifest");
+    std::fs::create_dir_all(target.join("extension")).unwrap();
+    std::fs::write(target.join("mdm.exe"), b"MZ-MDM").unwrap();
+    std::fs::write(
+        target.join("install_manifest.json"),
+        br#"{"schema_version":1,"app_version":"2.2.0","relative_files":["mdm.exe"]}"#,
+    )
+    .unwrap();
+    std::fs::write(target.join("extension").join("manifest.json"), b"{}").unwrap();
+
+    let status = Command::new(exe_path)
+        .args([
+            "--shihab-silent",
+            "--shihab-no-registry",
+            "--shihab-install-dir",
+        ])
+        .arg(&target)
+        .status()
+        .expect("run Uninstall.exe with install_manifest.json");
+    assert!(status.success(), "Uninstall.exe failed: {status}");
+    assert!(
+        !target.exists(),
+        "target install dir with install_manifest.json must be removed"
+    );
 }

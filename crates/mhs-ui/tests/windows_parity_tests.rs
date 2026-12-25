@@ -3,8 +3,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mhs_app::{
-    DownloadRowView, EngineCommand, GitHubReleaseAsset, InstallMode, QueueSummaryView, UiSnapshot,
-    UpdateCheckResult,
+    DEFAULT_REPO_SLUG, DownloadRowView, EngineCommand, GitHubReleaseAsset, InstallMode,
+    QueueSummaryView, ReleaseCatalogEntry, UiEvent, UiSnapshot, UpdateCheckResult,
+    UpdateInstallState, UpdateStatusView, VersionSwitchDirection,
 };
 use mhs_core::models::{
     AppConfig, DownloadStatus, PairedRemoteDevice, SegmentChunk, SiteLoginCredential,
@@ -23,14 +24,14 @@ use mhs_ui::windows::{
     FloatingDropTarget, ImportExportDialog, KNOWN_BROWSERS, LanRemotePairingDialog, MAX_BATCH_URLS,
     MainWindow, MainWindowConfig, MainWindowController, MediaHelpersDialog, MediaHelpersTab,
     MenuBarId, NetworkDiagnosticsDialog, OPTIONS_DIALOG_HEIGHT_DIP, OPTIONS_DIALOG_WIDTH_DIP,
-    OptionsDialog, OptionsOutcome, OptionsTab, ProgressDialog, ProgressTab, PropertiesDialog,
-    ProxyBypassModal, QuickAddDialog, RegistrationDialog, RepaintTimerDirective,
-    RssFeedManagerDialog, SUPPORTED_LANGUAGES, SchedulerDialog, ShortcutKeysModal,
-    SiteGrabberDialog, SiteGrabberFilter, SiteLoginModal, SnoozeChoice, SpeedLimiterDialog,
-    SpeedTestDialog, TellAFriendDialog, TorrentInspectorDialog, TorrentInspectorTab,
-    TrayIconController, TrayIconState, TrayMenuCommand, UiRouter, WorkspacePillId,
-    run_bench_first_paint, validate_download_url, validate_hhmm, validate_http_only_url,
-    validate_port,
+    OptionsDialog, OptionsOutcome, OptionsSideEffect, OptionsSubModalKind, OptionsTab,
+    ProgressDialog, ProgressTab, PropertiesDialog, ProxyBypassModal, QuickAddDialog,
+    RegistrationDialog, RepaintTimerDirective, RssFeedManagerDialog, SUPPORTED_LANGUAGES,
+    SchedulerDialog, ShortcutKeysModal, SiteGrabberDialog, SiteGrabberFilter, SiteLoginModal,
+    SnoozeChoice, SpeedLimiterDialog, SpeedTestDialog, StandalonePopupManager, TellAFriendDialog,
+    TorrentInspectorDialog, TorrentInspectorTab, TrayIconController, TrayIconState,
+    TrayMenuCommand, UiRouter, WorkspacePillId, run_bench_first_paint, validate_download_url,
+    validate_hhmm, validate_http_only_url, validate_port,
 };
 use mhs_ui::{RectPx, ThemePaletteRuntime};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -630,7 +631,7 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
         ),
         (
             "about_repo",
-            "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER",
+            "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-",
         ),
     ] {
         let got = about
@@ -3480,7 +3481,7 @@ fn options_all_11_tabs_zero_banner_footer_overlap_and_autoscroll() {
         (OptionsTab::SitesLogins, "opt_add_login_quick"),
         (OptionsTab::DialUpVpn, "opt_tog:allow_private_lan"),
         (OptionsTab::DebridVault, "opt_purge_vault"),
-        (OptionsTab::UpdatesP2p, "opt_reset_skipped_ver"),
+        (OptionsTab::UpdatesP2p, "opt_tog:crash_mon"),
     ] {
         if let Some(dlg) = router.active_options_mut() {
             dlg.select_tab(tab);
@@ -3921,5 +3922,764 @@ fn options_all_side_effects_and_browse_targets_end_to_end() {
             .iter()
             .any(|c| c.default_folder == r"D:\Downloads\CustomCat"),
         "browsed category default_folder must persist"
+    );
+}
+
+fn sample_release_entry(
+    version: &str,
+    direction: VersionSwitchDirection,
+    is_current: bool,
+    is_latest: bool,
+    has_sha256: bool,
+    has_asset: bool,
+    install_mode: InstallMode,
+) -> ReleaseCatalogEntry {
+    let tag = format!("v{version}");
+    let base_url = format!("https://github.com/{DEFAULT_REPO_SLUG}");
+    let asset_name = match install_mode {
+        InstallMode::Portable => format!("MHS-Download-Manager-{version}-Portable-x64.exe"),
+        InstallMode::InstalledSetup => format!("MHS-Download-Manager-Setup-{version}-x64.exe"),
+    };
+    ReleaseCatalogEntry {
+        tag_name: tag.clone(),
+        version: version.to_string(),
+        release_title: format!("MHS Download Manager {tag}"),
+        release_notes: format!("## Highlights for {tag}\n- Zero-bloat verified release package"),
+        html_url: format!("{base_url}/releases/tag/{tag}"),
+        published_at: "2026-12-20T12:00:00Z".to_string(),
+        is_prerelease: false,
+        is_current,
+        is_latest,
+        direction: Some(direction),
+        install_mode,
+        primary_asset: has_asset.then(|| GitHubReleaseAsset {
+            name: asset_name.clone(),
+            size: 5_242_880,
+            browser_download_url: format!("{base_url}/releases/download/{tag}/{asset_name}"),
+            digest: if has_sha256 {
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }),
+        sha256_sums_asset: has_sha256.then(|| GitHubReleaseAsset {
+            name: "SHA256SUMS.txt".to_string(),
+            size: 256,
+            browser_download_url: format!("{base_url}/releases/download/{tag}/SHA256SUMS.txt"),
+            digest: String::new(),
+            ..Default::default()
+        }),
+        extension_zip_asset: None,
+    }
+}
+
+#[test]
+fn options_tab10_version_manager_catalog_modal_and_side_effects() {
+    let cfg = AppConfig {
+        update_repo_slug: "sshihabb007/MHS-DOWNLOAD-MANAGER".to_string(),
+        skipped_update_version: "2.3.0".to_string(),
+        ..Default::default()
+    };
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let bounds = mhs_ui::RectF::new(
+        0.0,
+        0.0,
+        OPTIONS_DIALOG_WIDTH_DIP,
+        OPTIONS_DIALOG_HEIGHT_DIP,
+    );
+    let mut dl = DrawList::new();
+    let mut clip = MemoryClipboard::default();
+
+    let mut router = UiRouter::new();
+    router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 1. Clicking Tab 10 ("Updates & P2P") when catalog is empty auto-emits FetchReleaseCatalog!
+    let tab10_rect = router
+        .active_options()
+        .expect("options open")
+        .tab_strip
+        .tab_rects()[OptionsTab::UpdatesP2p as usize];
+    let tab_click = router.handle_left_click(
+        tab10_rect.center().x,
+        tab10_rect.center().y,
+        &cfg,
+        &mut clip,
+    );
+    assert!(
+        tab_click
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::FetchReleaseCatalog { .. })),
+        "switching to Tab 10 with empty catalog must auto-emit FetchReleaseCatalog"
+    );
+
+    // Loading state renders gracefully while fetching_releases == true
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Loading GitHub releases..."));
+    assert!(
+        dl.contains_text(DEFAULT_REPO_SLUG),
+        "legacy default slug must render as Rust repo {DEFAULT_REPO_SLUG}"
+    );
+    assert!(
+        dl.contains_text("notify every 4 days"),
+        "auto-check label must reflect 4-day notification cadence"
+    );
+
+    // 2. Sync populated catalog (Upgrade v2.3.0, Current v2.2.0, Rollback v2.1.0, Missing SHA v2.0.0)
+    let releases = vec![
+        sample_release_entry(
+            "2.3.0",
+            VersionSwitchDirection::Upgrade,
+            false,
+            true,
+            true,
+            true,
+            InstallMode::InstalledSetup,
+        ),
+        sample_release_entry(
+            "2.2.0",
+            VersionSwitchDirection::Reinstall,
+            true,
+            false,
+            true,
+            true,
+            InstallMode::InstalledSetup,
+        ),
+        sample_release_entry(
+            "2.1.0",
+            VersionSwitchDirection::Rollback,
+            false,
+            false,
+            true,
+            true,
+            InstallMode::InstalledSetup,
+        ),
+        sample_release_entry(
+            "2.0.0",
+            VersionSwitchDirection::Rollback,
+            false,
+            false,
+            false,
+            true,
+            InstallMode::InstalledSetup,
+        ),
+    ];
+    let mut snap = sample_snapshot(0);
+    snap.update_status = UpdateStatusView {
+        update_available: true,
+        current_version: "2.2.0".to_string(),
+        latest_version: Some("2.3.0".to_string()),
+        available_releases: releases,
+        fetching_releases: false,
+        staging_bytes: 5_242_880,
+        previous_version: Some("2.1.0".to_string()),
+        install_mode: InstallMode::InstalledSetup,
+        rolled_back_mode: true,
+        rollback_baseline_version: Some("2.2.0".to_string()),
+        ..Default::default()
+    };
+    router.sync_from_snapshot(&snap, &cfg);
+
+    // Render and verify status strip, staging bytes, Rolled Back badge, and zero overlapping rects
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Installed: v2.2.0 (Setup)"));
+    assert!(dl.contains_text("Staging: 5.00 MB"));
+    assert!(dl.contains_text("Rolled Back"));
+    assert!(dl.contains_text("SHA-256 Verified"));
+    assert!(dl.contains_text("Upgrade to v2.3.0"));
+    assert!(dl.contains_text("Quick Rollback to v2.1.0"));
+
+    // Verify top action bar buttons have non-empty, non-overlapping hit rects
+    let action_ids = [
+        "opt_check_updates",
+        "opt_refresh_releases",
+        "opt_clean_staging",
+        "opt_reset_skipped_ver",
+    ];
+    let action_rects: Vec<mhs_ui::RectF> = action_ids
+        .iter()
+        .map(|id| {
+            let r = router
+                .find_hit_rect(id)
+                .unwrap_or_else(|| panic!("expected hitbox for {id}"));
+            assert!(r.width > 40.0 && r.height > 18.0, "empty rect for {id}");
+            r
+        })
+        .collect();
+    for pair in action_rects.windows(2) {
+        assert!(
+            pair[0].right() <= pair[1].x + 0.5,
+            "action bar buttons overlap: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Verify [Clean Staging] & [Refresh Versions] & [GitHub Notes] side effects
+    let clean_c = router.find_hit_rect("opt_clean_staging").unwrap().center();
+    let clean_out = router.handle_left_click(clean_c.x, clean_c.y, &cfg, &mut clip);
+    assert!(
+        clean_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CleanUpdateStaging)),
+        "Clean Staging must emit EngineCommand::CleanUpdateStaging"
+    );
+
+    let refresh_c = router
+        .find_hit_rect("opt_refresh_releases")
+        .unwrap()
+        .center();
+    let refresh_out = router.handle_left_click(refresh_c.x, refresh_c.y, &cfg, &mut clip);
+    assert!(
+        refresh_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::FetchReleaseCatalog { .. })),
+        "Refresh Versions must emit EngineCommand::FetchReleaseCatalog"
+    );
+    // Re-sync catalog after clicking refresh (which set fetching_releases=true locally)
+    router.sync_from_snapshot(&snap, &cfg);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // Scroll down slightly so the release info strip and dynamic action row are completely visible
+    let _ = router.handle_wheel_at(-4.0, bounds.width - 28.0, bounds.height * 0.5);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // [GitHub Notes] emits HTTPS open_url_request
+    let notes_c = router
+        .find_hit_rect("opt_rel_github_notes")
+        .expect("opt_rel_github_notes hitbox")
+        .center();
+    let notes_out = router.handle_left_click(notes_c.x, notes_c.y, &cfg, &mut clip);
+    assert_eq!(
+        notes_out.open_url_request.as_deref(),
+        Some("https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.3.0")
+    );
+
+    // 3. Selecting each row changes dynamic action button text (Reinstall / Rollback / Disabled missing SHA-256)
+    let click_row =
+        |router: &mut UiRouter, dl: &mut DrawList, row_idx: usize, clip: &mut MemoryClipboard| {
+            let r = router
+                .find_hit_rect(&format!("opt_rel_row:{row_idx}"))
+                .unwrap_or_else(|| panic!("row {row_idx} hitbox"))
+                .center();
+            router.handle_left_click(r.x, r.y, &cfg, clip);
+            dl.clear();
+            router.build_draw_list(bounds, &palette, dl).unwrap();
+        };
+
+    // Row 1: Current v2.2.0 -> Reinstall v2.2.0
+    click_row(&mut router, &mut dl, 1, &mut clip);
+    assert!(dl.contains_text("Reinstall v2.2.0"));
+    assert!(router.find_hit_rect("opt_rel_switch").is_some());
+
+    // Row 3: v2.0.0 missing SHA-256 -> Missing SHA-256 badge AND switch button disabled (no active hitbox)
+    click_row(&mut router, &mut dl, 3, &mut clip);
+    assert!(dl.contains_text("Missing SHA-256"));
+    assert!(dl.contains_text("Rollback to v2.0.0"));
+    assert!(
+        router.find_hit_rect("opt_rel_switch").is_none(),
+        "switch button must be disabled cleanly when release lacks SHA-256"
+    );
+
+    // Row 2: Rollback v2.1.0 -> Rollback to v2.1.0 (enabled)
+    click_row(&mut router, &mut dl, 2, &mut clip);
+    assert!(dl.contains_text("Rollback to v2.1.0"));
+    assert!(dl.contains_text("SHA-256 Verified"));
+
+    // 4. Clicking [Quick Rollback to v2.1.0] opens VersionSwitchConfirm modal for previous_version
+    let qrb_c = router
+        .find_hit_rect("opt_quick_rollback")
+        .expect("opt_quick_rollback hitbox")
+        .center();
+    router.handle_left_click(qrb_c.x, qrb_c.y, &cfg, &mut clip);
+    assert_eq!(
+        router.active_options().and_then(|d| d.active_sub_modal),
+        Some(OptionsSubModalKind::VersionSwitchConfirm)
+    );
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("ROLLBACK"));
+    assert!(dl.contains_text("v2.2.0  ->  v2.1.0"));
+    assert!(dl.contains_text("only be notified once"));
+    assert!(
+        dl.contains_text("Legacy Setup (< v2.2.0)"),
+        "Setup rollback to < v2.2.0 must show reboot/v2.2.0+ cleanup note"
+    );
+
+    // Clicking Cancel closes VersionSwitchConfirm cleanly without emitting SwitchToVersion
+    let cancel_c = router
+        .find_hit_rect("vsw_cancel")
+        .expect("vsw_cancel hitbox")
+        .center();
+    let cancel_out = router.handle_left_click(cancel_c.x, cancel_c.y, &cfg, &mut clip);
+    assert!(cancel_out.commands.is_empty());
+    assert_eq!(
+        router.active_options().and_then(|d| d.active_sub_modal),
+        None
+    );
+
+    // 5. Clicking dynamic [Rollback to v2.1.0] opens confirm modal; confirming emits SwitchToVersion
+    // AND transitions UiRouter straight into AutoUpdaterDialog in Rollback switch-progress mode!
+    let sw_c = router
+        .find_hit_rect("opt_rel_switch")
+        .expect("opt_rel_switch hitbox")
+        .center();
+    router.handle_left_click(sw_c.x, sw_c.y, &cfg, &mut clip);
+    assert_eq!(
+        router.active_options().and_then(|d| d.active_sub_modal),
+        Some(OptionsSubModalKind::VersionSwitchConfirm)
+    );
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    let confirm_c = router
+        .find_hit_rect("vsw_confirm")
+        .expect("vsw_confirm hitbox")
+        .center();
+    let confirm_out = router.handle_left_click(confirm_c.x, confirm_c.y, &cfg, &mut clip);
+    assert!(
+        confirm_out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::SwitchToVersion {
+                tag_name,
+                allow_reinstall: false
+            } if tag_name == "v2.1.0"
+        )),
+        "confirming VersionSwitchConfirm must emit EngineCommand::SwitchToVersion for v2.1.0"
+    );
+    assert_eq!(
+        router.active_id(),
+        Some(DialogId::AutoUpdater),
+        "confirming version switch must open AutoUpdaterDialog in switch-progress mode"
+    );
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Rolling Back to v2.1.0"));
+    assert!(dl.contains_text("Downloading v2.1.0"));
+
+    // Verify direct OptionsDialog side-effect emission on confirm_version_switch()
+    let mut direct_dlg = OptionsDialog::new(&cfg, None);
+    direct_dlg.sync_update_status(&snap.update_status);
+    direct_dlg.selected_release_index = Some(1); // v2.2.0 Reinstall
+    assert!(direct_dlg.open_version_switch_confirm_for_selected());
+    direct_dlg.confirm_version_switch().unwrap();
+    let effs = direct_dlg.take_side_effects();
+    assert!(effs.contains(&OptionsSideEffect::SwitchToVersion {
+        tag_name: "v2.2.0".to_string(),
+        allow_reinstall: true,
+    }));
+}
+
+#[test]
+fn auto_updater_dialog_renders_rollback_reinstall_phases_and_rust_fallback_url() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let bounds = mhs_ui::RectF::new(0.0, 0.0, 560.0, 440.0);
+    let mut dl = DrawList::new();
+
+    // Fallback GitHub URL points to the Rust repo
+    let blank = AutoUpdaterDialog::new(UpdateCheckResult::default());
+    assert_eq!(
+        blank.github_release_url(),
+        Some("https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases")
+    );
+
+    // Rollback flow: Downloading -> Verifying SHA-256 -> Swapping & Cleaning -> Restarting
+    let rb_entry = sample_release_entry(
+        "2.0.1",
+        VersionSwitchDirection::Rollback,
+        false,
+        false,
+        true,
+        true,
+        InstallMode::Portable,
+    );
+    let mut rb_dlg = AutoUpdaterDialog::for_version_switch(
+        "v2.0.1",
+        "2.2.0",
+        VersionSwitchDirection::Rollback,
+        InstallMode::Portable,
+        Some(&rb_entry),
+    );
+    rb_dlg.apply_download_progress(2_621_440, 5_242_880, "Downloading");
+    assert!(rb_dlg.is_downloading());
+    dl.clear();
+    rb_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Version Rollback"));
+    assert!(dl.contains_text("Rolling Back to v2.0.1"));
+    assert!(dl.contains_text("Downloading v2.0.1"));
+    assert!(dl.contains_text("Cancel Download"));
+
+    rb_dlg.apply_download_progress(5_242_880, 5_242_880, "VerifyingSha256");
+    assert_eq!(rb_dlg.stage, AutoUpdaterStage::VerifyingSha256);
+    dl.clear();
+    rb_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Verifying SHA-256..."));
+
+    rb_dlg.apply_download_progress(5_242_880, 5_242_880, "Swapping");
+    assert_eq!(rb_dlg.stage, AutoUpdaterStage::Swapping);
+    dl.clear();
+    rb_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Swapping & Cleaning Old Files..."));
+
+    rb_dlg.apply_download_progress(5_242_880, 5_242_880, "ReadyToRestart");
+    assert_eq!(rb_dlg.stage, AutoUpdaterStage::ReadyToRestart);
+    dl.clear();
+    rb_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Restarting..."));
+
+    // Reinstall flow & Cancel during download
+    let mut re_dlg = AutoUpdaterDialog::for_version_switch(
+        "v2.2.0",
+        "2.2.0",
+        VersionSwitchDirection::Reinstall,
+        InstallMode::Portable,
+        None,
+    );
+    dl.clear();
+    re_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Reinstall Version"));
+    assert!(dl.contains_text("Reinstalling v2.2.0"));
+    assert!(matches!(
+        re_dlg.cancel_or_close_command(),
+        Some(EngineCommand::CancelUpdate)
+    ));
+    assert_eq!(re_dlg.stage, AutoUpdaterStage::UpdateAvailable);
+
+    // Verify UiEvent::UpdateDownloadProgress drives Swapping live through UiRouter
+    let cfg = AppConfig::default();
+    let mut router = UiRouter::new();
+    router.open_updater_for_switch("v2.0.1", false);
+    assert!(router.handle_ui_event(&UiEvent::UpdateDownloadProgress {
+        bytes_received: 100,
+        total_bytes: 100,
+        stage: "Swapping".to_string(),
+    }));
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Swapping & Cleaning Old Files..."));
+    let _ = cfg;
+}
+
+#[test]
+fn standalone_popup_manager_syncs_update_status_into_options_popup() {
+    let _guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
+    let cfg = AppConfig::default();
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let tmp = std::env::temp_dir().join("mhs_ui_popup_update_sync_test");
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let mut mgr = StandalonePopupManager::new_hidden_for_test(true, palette, &cfg, tmp.clone())
+        .expect("create hidden popup manager");
+    mgr.open_options(&cfg, Some(OptionsTab::UpdatesP2p as usize));
+    assert!(mgr.has_options_popup());
+
+    // Opening directly on Tab 10 queues FetchReleaseCatalog
+    let (init_cmds, _) = mgr.pump_events_and_render(&cfg);
+    assert!(
+        init_cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::FetchReleaseCatalog { .. })),
+        "opening standalone Options directly on Tab 10 must emit FetchReleaseCatalog"
+    );
+
+    // Syncing a snapshot while progress_popups is empty must still update options_popup!
+    let mut snap = sample_snapshot(0);
+    snap.update_status = UpdateStatusView {
+        current_version: "2.2.0".to_string(),
+        staging_bytes: 1_048_576,
+        previous_version: Some("2.1.0".to_string()),
+        rolled_back_mode: true,
+        available_releases: vec![sample_release_entry(
+            "2.1.0",
+            VersionSwitchDirection::Rollback,
+            false,
+            false,
+            true,
+            true,
+            InstallMode::Portable,
+        )],
+        ..Default::default()
+    };
+    mgr.sync_snapshot(&snap, &cfg);
+    let synced = mgr
+        .options_update_status_snapshot()
+        .expect("options popup still open");
+    assert_eq!(synced.staging_bytes, 1_048_576);
+    assert_eq!(synced.previous_version.as_deref(), Some("2.1.0"));
+    assert!(synced.rolled_back_mode);
+    assert_eq!(synced.available_releases.len(), 1);
+    mgr.render_all_for_test()
+        .expect("render standalone options popup cleanly");
+
+    mgr.close_all();
+    pump_thread_messages();
+    drop(mgr);
+    if ole_ok {
+        unsafe {
+            OleUninitialize();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn explicit_upgrade_retry_swapping_snapshot_and_tab10_banner_resolution_regressions() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let bounds = mhs_ui::RectF::new(0.0, 0.0, 560.0, 440.0);
+    let opt_bounds = mhs_ui::RectF::new(
+        0.0,
+        0.0,
+        OPTIONS_DIALOG_WIDTH_DIP,
+        OPTIONS_DIALOG_HEIGHT_DIP,
+    );
+    let mut dl = DrawList::new();
+    let mut clip = MemoryClipboard::default();
+
+    // 1. Explicit non-latest Upgrade (v2.0.0 -> v2.1.0 when v2.3.0 is latest_result):
+    //    cancel + Idle snapshot with target_version=None must NOT clobber v2.1.0 with v2.3.0,
+    //    and retrying via `upd_now` must emit SwitchToVersion(v2.1.0), NOT ApplyVerifiedUpdate!
+    let cfg = AppConfig::default();
+    let rel_210 = sample_release_entry(
+        "2.1.0",
+        VersionSwitchDirection::Upgrade,
+        false,
+        false,
+        true,
+        true,
+        InstallMode::Portable,
+    );
+    let rel_230 = sample_release_entry(
+        "2.3.0",
+        VersionSwitchDirection::Upgrade,
+        false,
+        true,
+        true,
+        true,
+        InstallMode::Portable,
+    );
+    let latest_230_check = rel_230.to_update_check_result("2.0.0");
+
+    let mut router = UiRouter::new();
+    let mut snap = sample_snapshot(0);
+    snap.update_status = UpdateStatusView {
+        update_available: true,
+        current_version: "2.0.0".to_string(),
+        latest_version: Some("2.3.0".to_string()),
+        latest_result: Some(latest_230_check.clone()),
+        available_releases: vec![rel_230.clone(), rel_210.clone()],
+        install_mode: InstallMode::Portable,
+        ..Default::default()
+    };
+    router.sync_from_snapshot(&snap, &cfg);
+    router.open_updater_for_switch("v2.1.0", false);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Updating to v2.1.0"));
+
+    // Click Cancel Download (upd_later)
+    let cancel_c = router
+        .find_hit_rect("upd_later")
+        .expect("upd_later hitbox")
+        .center();
+    let cancel_out = router.handle_left_click(cancel_c.x, cancel_c.y, &cfg, &mut clip);
+    assert!(
+        cancel_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CancelUpdate))
+    );
+
+    // Kernel clears target_version/target_direction on CancelUpdate and publishes Idle snapshot
+    snap.update_status.target_version = None;
+    snap.update_status.target_direction = None;
+    snap.update_status.install_state = UpdateInstallState::Idle;
+    router.sync_from_snapshot(&snap, &cfg);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(
+        dl.contains_text("v2.0.0 -> v2.1.0"),
+        "cancelling explicit non-latest upgrade must preserve v2.1.0 and not clobber with v2.3.0"
+    );
+
+    // Clicking upd_now retries SwitchToVersion("v2.1.0"), NOT ApplyVerifiedUpdate
+    let retry_c = router
+        .find_hit_rect("upd_now")
+        .expect("upd_now hitbox")
+        .center();
+    let retry_out = router.handle_left_click(retry_c.x, retry_c.y, &cfg, &mut clip);
+    assert!(
+        retry_out.commands.iter().any(|c| matches!(
+            c,
+            EngineCommand::SwitchToVersion {
+                tag_name,
+                allow_reinstall: false
+            } if tag_name == "v2.1.0"
+        )),
+        "retrying explicit upgrade must emit SwitchToVersion(v2.1.0), got {:?}",
+        retry_out.commands
+    );
+
+    // 2. UpdateInstallState::Swapping in snapshot preserves Swapping stage & disables Options switch button
+    snap.update_status.target_version = Some("2.1.0".to_string());
+    snap.update_status.target_direction = Some(VersionSwitchDirection::Upgrade);
+    snap.update_status.install_state = UpdateInstallState::Swapping;
+    router.sync_from_snapshot(&snap, &cfg);
+    dl.clear();
+    router.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Swapping & Cleaning Old Files..."));
+
+    let mut opt_swapping = OptionsDialog::new(&cfg, None);
+    opt_swapping.select_tab(OptionsTab::UpdatesP2p);
+    opt_swapping.sync_update_status(&snap.update_status);
+    assert!(
+        !opt_swapping.open_version_switch_confirm_for_selected(),
+        "OptionsDialog must block starting another switch while UpdateInstallState::Swapping"
+    );
+
+    // 3. Manual Check / Refresh Versions / Clean Staging in Tab 10 resolve status_banner cleanly
+    let mut opt_router = UiRouter::new();
+    opt_router.open(DialogId::Options, &cfg, None);
+    opt_router
+        .active_options_mut()
+        .unwrap()
+        .select_tab(OptionsTab::UpdatesP2p);
+    dl.clear();
+    opt_router
+        .build_draw_list(opt_bounds, &palette, &mut dl)
+        .unwrap();
+
+    // Click Check for Updates Now... -> Checking banner -> Up-to-date snapshot resolves banner!
+    let chk_c = opt_router
+        .find_hit_rect("opt_check_updates")
+        .expect("opt_check_updates")
+        .center();
+    opt_router.handle_left_click(chk_c.x, chk_c.y, &cfg, &mut clip);
+    assert_eq!(
+        opt_router
+            .active_options()
+            .and_then(|d| d.status_banner.as_ref())
+            .map(|(m, _)| m.as_str()),
+        Some("Checking GitHub Releases for software updates...")
+    );
+    let mut up_to_date_snap = sample_snapshot(0);
+    up_to_date_snap.update_status = UpdateStatusView {
+        update_available: false,
+        current_version: "2.2.0".to_string(),
+        checking: false,
+        latest_result: Some(UpdateCheckResult {
+            ok: true,
+            update_available: false,
+            current_version: "2.2.0".to_string(),
+            latest_version: "2.2.0".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    opt_router.sync_from_snapshot(&up_to_date_snap, &cfg);
+    let (msg, is_err) = opt_router
+        .active_options()
+        .and_then(|d| d.status_banner.as_ref())
+        .expect("resolved banner after up-to-date check");
+    assert!(!is_err);
+    assert!(
+        msg.contains("up to date") && msg.contains("v2.2.0"),
+        "expected up-to-date banner, got: {msg}"
+    );
+
+    // Manual check failure resolves to error banner
+    opt_router.handle_left_click(chk_c.x, chk_c.y, &cfg, &mut clip);
+    let mut err_snap = sample_snapshot(0);
+    err_snap.update_status = UpdateStatusView {
+        checking: false,
+        last_error: Some("GitHub API rate limit exceeded".to_string()),
+        ..Default::default()
+    };
+    opt_router.sync_from_snapshot(&err_snap, &cfg);
+    let (msg, is_err) = opt_router
+        .active_options()
+        .and_then(|d| d.status_banner.as_ref())
+        .expect("resolved error banner");
+    assert!(is_err);
+    assert!(msg.contains("GitHub API rate limit exceeded"));
+
+    // Clean Staging resolves banner with remaining bytes
+    let cln_c = opt_router
+        .find_hit_rect("opt_clean_staging")
+        .expect("opt_clean_staging")
+        .center();
+    opt_router.handle_left_click(cln_c.x, cln_c.y, &cfg, &mut clip);
+    let mut cleaned_snap = sample_snapshot(0);
+    cleaned_snap.update_status.staging_bytes = 0;
+    opt_router.sync_from_snapshot(&cleaned_snap, &cfg);
+    let (msg, is_err) = opt_router
+        .active_options()
+        .and_then(|d| d.status_banner.as_ref())
+        .expect("resolved clean staging banner");
+    assert!(!is_err);
+    assert!(msg.contains("0 B"));
+
+    // Refresh Versions resolves banner with loaded release count
+    let ref_c = opt_router
+        .find_hit_rect("opt_refresh_releases")
+        .expect("opt_refresh_releases")
+        .center();
+    opt_router.handle_left_click(ref_c.x, ref_c.y, &cfg, &mut clip);
+    let mut loaded_snap = sample_snapshot(0);
+    loaded_snap.update_status.fetching_releases = false;
+    loaded_snap.update_status.available_releases = vec![rel_230, rel_210];
+    opt_router.sync_from_snapshot(&loaded_snap, &cfg);
+    let (msg, is_err) = opt_router
+        .active_options()
+        .and_then(|d| d.status_banner.as_ref())
+        .expect("resolved refresh banner");
+    assert!(!is_err);
+    assert!(msg.contains("Loaded 2 GitHub releases"));
+
+    // 4. properties_about dialogs default empty/legacy slug to Rust repo while preserving custom slugs
+    for raw_slug in ["", "sshihabb007/MHS-DOWNLOAD-MANAGER"] {
+        let legacy_cfg = AppConfig {
+            update_repo_slug: raw_slug.to_string(),
+            ..Default::default()
+        };
+        let expected_repo = format!("https://github.com/{DEFAULT_REPO_SLUG}");
+        assert_eq!(
+            AboutDialog::new(&legacy_cfg, false, 0).repo_url,
+            expected_repo
+        );
+        assert_eq!(RegistrationDialog::new(&legacy_cfg).repo_url, expected_repo);
+        assert_eq!(TellAFriendDialog::new(&legacy_cfg).repo_url, expected_repo);
+    }
+    let custom_cfg = AppConfig {
+        update_repo_slug: "myorg/custom-mdm-fork".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        AboutDialog::new(&custom_cfg, false, 0).repo_url,
+        "https://github.com/myorg/custom-mdm-fork"
+    );
+    assert_eq!(
+        RegistrationDialog::new(&custom_cfg).repo_url,
+        "https://github.com/myorg/custom-mdm-fork"
+    );
+    assert_eq!(
+        TellAFriendDialog::new(&custom_cfg).repo_url,
+        "https://github.com/myorg/custom-mdm-fork"
     );
 }

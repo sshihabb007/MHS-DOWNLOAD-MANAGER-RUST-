@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use mhs_app::{
     AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry, DownloadRowView, EngineCommand,
-    UiSnapshot, try_validate_local_torrent_file_path,
+    UiSnapshot, UpdateStatusView, try_validate_local_torrent_file_path,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::format::{SPEED_UNIT_BITS_PER_SEC, normalize_speed_unit};
@@ -675,6 +675,7 @@ pub struct StandalonePopupManager {
     palette: ThemePaletteRuntime,
     downloads_root: PathBuf,
     base_dir: Option<PathBuf>,
+    latest_update_status: UpdateStatusView,
     next_probe_id: AtomicU64,
     visible_windows: bool,
     allow_system_dialogs: bool,
@@ -714,6 +715,7 @@ impl StandalonePopupManager {
             palette,
             downloads_root,
             base_dir,
+            latest_update_status: UpdateStatusView::default(),
             next_probe_id: AtomicU64::new(1),
             visible_windows: true,
             allow_system_dialogs: true,
@@ -800,6 +802,15 @@ impl StandalonePopupManager {
         self.options_popup.as_ref().is_some_and(|w| !w.is_closed())
     }
 
+    pub fn options_update_status_snapshot(&self) -> Option<UpdateStatusView> {
+        let win = self.options_popup.as_ref()?;
+        if win.is_closed() {
+            return None;
+        }
+        let st = win.inner.borrow();
+        st.router.active_options().map(|d| d.update_status.clone())
+    }
+
     pub fn take_reload_themes_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_reload_themes)
     }
@@ -808,15 +819,28 @@ impl StandalonePopupManager {
         if let Some(ref mut existing) = self.options_popup
             && !existing.is_closed()
         {
+            let mut auto_fetch: Option<bool> = None;
             {
                 let mut st = existing.inner.borrow_mut();
                 if let Some(ActiveDialog::Options(dlg)) = st.router.active_dialog_mut() {
                     dlg.set_available_adapters(enumerate_live_adapter_names());
+                    dlg.sync_update_status(&self.latest_update_status);
                     if let Some(idx) = initial_tab {
-                        dlg.select_tab(OptionsTab::from_index(idx));
+                        let tab = OptionsTab::from_index(idx);
+                        dlg.select_tab(tab);
+                        if tab == OptionsTab::UpdatesP2p && dlg.should_auto_fetch_releases() {
+                            dlg.mark_catalog_fetch_started();
+                            auto_fetch = Some(dlg.draft.update_include_prereleases);
+                        }
                     }
                     st.needs_render = true;
                 }
+            }
+            if let Some(include_pre) = auto_fetch {
+                self.pending_commands
+                    .push(EngineCommand::FetchReleaseCatalog {
+                        include_prereleases: Some(include_pre),
+                    });
             }
             if self.visible_windows {
                 existing.show_and_activate();
@@ -827,8 +851,17 @@ impl StandalonePopupManager {
 
         let mut dlg = OptionsDialog::new(cfg, self.base_dir.as_deref());
         dlg.set_available_adapters(enumerate_live_adapter_names());
+        dlg.sync_update_status(&self.latest_update_status);
         if let Some(idx) = initial_tab {
-            dlg.select_tab(OptionsTab::from_index(idx));
+            let tab = OptionsTab::from_index(idx);
+            dlg.select_tab(tab);
+            if tab == OptionsTab::UpdatesP2p && dlg.should_auto_fetch_releases() {
+                dlg.mark_catalog_fetch_started();
+                self.pending_commands
+                    .push(EngineCommand::FetchReleaseCatalog {
+                        include_prereleases: Some(dlg.draft.update_include_prereleases),
+                    });
+            }
         }
         let chrome_cfg = ChromeWindowConfig {
             title: OPTIONS_DIALOG_TITLE.to_string(),
@@ -1368,7 +1401,17 @@ impl StandalonePopupManager {
     }
 
     pub fn sync_snapshot(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
-        let _ = cfg;
+        self.latest_update_status = snapshot.update_status.clone();
+        if let Some(ref mut win) = self.options_popup
+            && !win.is_closed()
+        {
+            {
+                let mut st = win.inner.borrow_mut();
+                st.router.sync_from_snapshot(snapshot, cfg);
+                st.needs_render = true;
+            }
+            invalidate_hwnd(win.hwnd());
+        }
         if self.progress_popups.is_empty() {
             return;
         }

@@ -2142,3 +2142,190 @@ async fn med07_mcp_remove_downloads_delete_file_requires_exact_full_id() {
     );
     assert!(!offline_file.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_manager_cli_versions_switch_version_and_clean_updates() {
+    use mhs_app::{
+        GitHubReleaseAsset, InstallMode, ReleaseCatalogEntry, ReleaseCatalogResult,
+        VersionSwitchDirection,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, _kernel) = make_test_kernel(&tmp);
+
+    let mock_catalog = ReleaseCatalogResult {
+        ok: true,
+        current_version: "2.2.0".to_string(),
+        install_mode: InstallMode::Portable,
+        releases: vec![
+            ReleaseCatalogEntry {
+                tag_name: "v2.3.0".to_string(),
+                version: "2.3.0".to_string(),
+                release_title: "v2.3.0 Release".to_string(),
+                release_notes: "Faster downloads".to_string(),
+                html_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.3.0".to_string(),
+                published_at: "2026-12-24T12:00:00Z".to_string(),
+                is_prerelease: false,
+                is_current: false,
+                is_latest: true,
+                direction: Some(VersionSwitchDirection::Upgrade),
+                install_mode: InstallMode::Portable,
+                primary_asset: Some(GitHubReleaseAsset {
+                    name: "MHS-Download-Manager-Portable-2.3.0-x64.exe".to_string(),
+                    size: 5_242_880,
+                    browser_download_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.3.0/MHS-Download-Manager-Portable-2.3.0-x64.exe".to_string(),
+                    ..Default::default()
+                }),
+                sha256_sums_asset: Some(GitHubReleaseAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: 128,
+                    browser_download_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.3.0/SHA256SUMS.txt".to_string(),
+                    ..Default::default()
+                }),
+                extension_zip_asset: None,
+            },
+            ReleaseCatalogEntry {
+                tag_name: "v2.0.1".to_string(),
+                version: "2.0.1".to_string(),
+                release_title: "v2.0.1 Legacy".to_string(),
+                release_notes: "Earlier release".to_string(),
+                html_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/tag/v2.0.1".to_string(),
+                published_at: "2026-11-10T10:00:00Z".to_string(),
+                is_prerelease: false,
+                is_current: false,
+                is_latest: false,
+                direction: Some(VersionSwitchDirection::Rollback),
+                install_mode: InstallMode::Portable,
+                primary_asset: Some(GitHubReleaseAsset {
+                    name: "MHS-Download-Manager-Portable-2.0.1-x64.exe".to_string(),
+                    size: 4_800_000,
+                    browser_download_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases/download/v2.0.1/MHS-Download-Manager-Portable-2.0.1-x64.exe".to_string(),
+                    ..Default::default()
+                }),
+                sha256_sums_asset: None,
+                extension_zip_asset: None,
+            },
+        ],
+        error_message: String::new(),
+    };
+
+    let cat_for_hook = mock_catalog.clone();
+    let cli_opts = CliExecOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(1),
+        list_releases_hook: Some(Arc::new(move |_inc_pre| Ok(cat_for_hook.clone()))),
+        switch_version_hook: Some(Arc::new(|tag, allow_reinstall, verify_only| {
+            Ok(format!(
+                "mock-switch tag={tag} reinstall={allow_reinstall} verify_only={verify_only}"
+            ))
+        })),
+        ..Default::default()
+    };
+
+    // 1. Seed a real leftover update staging directory inside store.base_dir()/updates/stage_cli
+    let stage_dir = store.base_dir().join("updates").join("stage_cli_01");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("Setup-2.0.1.exe"), vec![0x77u8; 3072]).unwrap();
+
+    // 2. `versions --json` reports releases, directions, asset sizes, SHA-256 flags, and stagingBytes
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let versions_json_cmd =
+        CliCommand::from_raw_args(&["versions".to_string(), "--json".to_string()]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&versions_json_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let v_json: Value = serde_json::from_slice(&out).expect("valid versions JSON");
+    assert_eq!(v_json["ok"], json!(true));
+    assert_eq!(v_json["currentVersion"], json!("2.2.0"));
+    assert_eq!(v_json["installMode"], json!("Portable"));
+    assert!(v_json["stagingBytes"].as_u64().unwrap() >= 3072);
+    let rels = v_json["releases"].as_array().unwrap();
+    assert_eq!(rels.len(), 2);
+    assert_eq!(rels[0]["tagName"], json!("v2.3.0"));
+    assert_eq!(rels[0]["direction"], json!("upgrade"));
+    assert_eq!(rels[0]["assetSize"], json!(5_242_880));
+    assert_eq!(rels[0]["hasSha256"], json!(true));
+    assert_eq!(rels[1]["tagName"], json!("v2.0.1"));
+    assert_eq!(rels[1]["direction"], json!("rollback"));
+    assert_eq!(rels[1]["hasSha256"], json!(false));
+
+    // `versions` text table output
+    out.clear();
+    err.clear();
+    let versions_txt_cmd = CliCommand::from_raw_args(&["versions".to_string()]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&versions_txt_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let versions_txt = String::from_utf8(out.clone()).unwrap();
+    assert!(versions_txt.contains("v2.3.0") && versions_txt.contains("upgrade"));
+    assert!(versions_txt.contains("v2.0.1") && versions_txt.contains("rollback"));
+
+    // 3. `switch-version` missing tag fails cleanly with exit 1
+    out.clear();
+    err.clear();
+    let missing_tag_cmd =
+        CliCommand::from_raw_args(&["switch-version".to_string(), "--json".to_string()]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&missing_tag_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        1
+    );
+    let miss_json: Value = serde_json::from_slice(&out).expect("missing tag JSON");
+    assert_eq!(miss_json["ok"], json!(false));
+
+    // 4. `switch-version v2.0.1 --verify-only --json` dispatches cleanly
+    out.clear();
+    err.clear();
+    let sw_verify_cmd = CliCommand::from_raw_args(&[
+        "switch-version".to_string(),
+        "v2.0.1".to_string(),
+        "--verify-only".to_string(),
+        "--json".to_string(),
+    ]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&sw_verify_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let sw_json: Value = serde_json::from_slice(&out).expect("switch-version JSON");
+    assert_eq!(sw_json["ok"], json!(true));
+    assert_eq!(sw_json["tag"], json!("v2.0.1"));
+    assert_eq!(sw_json["verifyOnly"], json!(true));
+    assert!(
+        sw_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("verify_only=true")
+    );
+
+    // 5. Real unhooked `clean-updates --json` removes stage_cli_01 and reclaims bytes -> 0 B remaining
+    out.clear();
+    err.clear();
+    let clean_cmd = CliCommand::from_raw_args(&["clean-updates".to_string(), "--json".to_string()]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&clean_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let clean_json: Value = serde_json::from_slice(&out).expect("clean-updates JSON");
+    assert_eq!(clean_json["ok"], json!(true));
+    assert!(clean_json["filesRemoved"].as_u64().unwrap() >= 1);
+    assert!(clean_json["dirsRemoved"].as_u64().unwrap() >= 1);
+    assert!(clean_json["bytesReclaimed"].as_u64().unwrap() >= 3072);
+    assert_eq!(clean_json["remainingStagingBytes"], json!(0));
+    assert!(!stage_dir.exists());
+    assert!(!store.base_dir().join("updates").exists());
+
+    // 6. `--help` lists all three new version-manager commands
+    out.clear();
+    let help_cmd = CliCommand::from_raw_args(&["help".to_string()]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&help_cmd, &cli_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let help_txt = String::from_utf8(out).unwrap();
+    assert!(help_txt.contains("versions"));
+    assert!(help_txt.contains("switch-version"));
+    assert!(help_txt.contains("clean-updates"));
+}
