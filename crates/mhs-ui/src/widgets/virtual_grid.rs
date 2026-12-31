@@ -174,6 +174,7 @@ pub struct VirtualGrid {
     layout_dirty: bool,
     last_viewport: Option<(RectF, u32)>,
     last_viewport_height: f32,
+    last_visible_len: usize,
 }
 
 impl Default for VirtualGrid {
@@ -289,6 +290,7 @@ impl VirtualGrid {
             layout_dirty: true,
             last_viewport: None,
             last_viewport_height: 0.0,
+            last_visible_len: usize::MAX,
         }
     }
 
@@ -999,8 +1001,12 @@ impl VirtualGrid {
             && visible_len <= self.row_pool.len()
             && self.root_node.is_some()
         {
-            // Keep `taffy` row rects synchronized without rebuilding the tree.
-            self.update_visible_taffy_rects(viewport, visible_len, scale);
+            if self.last_visible_len != visible_len
+                || self.row_rects.len() != visible_len.min(self.row_pool.len())
+            {
+                self.update_visible_taffy_rects(viewport, visible_len, scale);
+                self.last_visible_len = visible_len;
+            }
             return;
         }
 
@@ -1089,6 +1095,7 @@ impl VirtualGrid {
         self.layout_dirty = false;
         self.last_viewport = Some((viewport, scale_key));
         self.update_visible_taffy_rects(viewport, visible_len, scale);
+        self.last_visible_len = visible_len;
     }
 
     fn update_visible_taffy_rects(&mut self, viewport: RectF, visible_len: usize, scale: f32) {

@@ -505,6 +505,15 @@ impl StateStore {
         atomic_write_json_restricted(&self.downloads_path, &db_ref)
     }
 
+    /// Returns the in-memory cached `bridge.token` when already loaded or persisted (zero disk I/O).
+    pub fn cached_bridge_token(&self) -> Option<String> {
+        self.last_persisted_bridge_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|tok| tok.as_str().to_string())
+    }
+
     /// Loads or creates the 64-char lowercase hex `bridge.token` (UTF-8 without BOM, restricted NTFS DACL).
     pub fn load_or_create_bridge_token(&self) -> MhsResult<String> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,19 +528,14 @@ impl StateStore {
         if self.bridge_token_path.exists()
             && let Some(existing) = self.try_read_existing_bridge_token()
         {
-            let first_check = {
-                let last = self
-                    .last_persisted_bridge_token
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                last.is_none()
-            };
-            if first_check {
+            let mut last = self
+                .last_persisted_bridge_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_none() {
                 let _ = mhs_win32::acl::apply_restricted_file_acl(&self.bridge_token_path);
-                let mut last = self
-                    .last_persisted_bridge_token
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if last.as_ref().map(|z| z.as_str()) != Some(existing.as_str()) {
                 *last = Some(existing.clone());
             }
             return Ok(existing.as_str().to_string());

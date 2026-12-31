@@ -19,6 +19,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
     RemoveDirectoryW, SetFileAttributesW, WriteFile,
 };
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+    SHFileOperationW,
+};
 
 use crate::error::{
     OwnedHandle, Win32Error, Win32Result, path_to_wide_null, strip_non_unc_verbatim_str,
@@ -659,4 +663,39 @@ pub fn open_pinned_read_only_no_inherit(path: &Path) -> Win32Result<File> {
 pub fn get_available_disk_bytes(dir: &Path) -> Win32Result<u64> {
     let info = check_disk_preflight(dir, 0)?;
     Ok(info.available_bytes)
+}
+
+/// Moves a file or directory to the Windows Recycle Bin via `SHFileOperationW` without UI prompts.
+///
+/// Refuses paths containing NTFS reparse points or junctions.
+pub fn move_to_recycle_bin(path: &Path) -> Win32Result<()> {
+    if has_reparse_point_in_path(path) {
+        return Err(Win32Error::ReparsePointDetected(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    let normalized = get_long_path_no_verbatim(path)?;
+    let mut double_null = path_to_wide_null(&normalized)?;
+    double_null.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: double_null.as_ptr(),
+        pTo: ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: ptr::null_mut(),
+        lpszProgressTitle: ptr::null(),
+    };
+
+    // SAFETY: `pFrom` is double-NUL-terminated UTF-16 and lives across `SHFileOperationW`.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(Win32Error::from_win32_code(
+            "SHFileOperationW(FO_DELETE)",
+            rc as u32,
+        ));
+    }
+    Ok(())
 }

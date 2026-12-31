@@ -1878,7 +1878,7 @@ fn delete_archive_file_safely(archive_path: &Path) {
     if !archive_path.exists() || mhs_win32::has_reparse_point_in_path(archive_path) {
         return;
     }
-    if trash::delete(archive_path).is_err() {
+    if mhs_win32::move_to_recycle_bin(archive_path).is_err() {
         let _ = fs::remove_file(archive_path);
     }
 }

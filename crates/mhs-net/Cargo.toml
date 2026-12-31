@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 mhs-core.workspace = true
 mhs-win32.workspace = true
+arc-swap.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 hickory-resolver.workspace = true

@@ -5403,6 +5403,10 @@ struct MainWindowInner {
     draw_list: DrawList,
     tray: Option<TrayIconController>,
     drop_target: Option<FloatingDropTarget>,
+    drop_target_enabled: bool,
+    prefer_warp: bool,
+    last_synced_snapshot_gen: u64,
+    last_synced_config_ptr: usize,
     dropped_inbox: Arc<Mutex<Vec<DroppedTarget>>>,
     clipboard_registered: bool,
     hotkey_registered: bool,
@@ -5501,7 +5505,10 @@ impl MainWindow {
         } else {
             None
         };
-        let drop_target = if config.enable_drop_target {
+        let drop_target = if config.enable_drop_target
+            && app_cfg.show_floating_drop_target
+            && (config.visible || config.start_minimized)
+        {
             let mut dt = FloatingDropTarget::new(
                 app_cfg.drop_target_x,
                 app_cfg.drop_target_y,
@@ -5509,9 +5516,7 @@ impl MainWindow {
                 config.prefer_warp,
             )?;
             dt.set_owner_hwnd(hwnd);
-            dt.set_visible(
-                app_cfg.show_floating_drop_target && (config.visible || config.start_minimized),
-            );
+            dt.set_visible(true);
             Some(dt)
         } else {
             None
@@ -5573,6 +5578,10 @@ impl MainWindow {
             draw_list,
             tray,
             drop_target,
+            drop_target_enabled: config.enable_drop_target,
+            prefer_warp: config.prefer_warp,
+            last_synced_snapshot_gen: 0,
+            last_synced_config_ptr: 0,
             dropped_inbox,
             clipboard_registered,
             hotkey_registered,
@@ -5888,31 +5897,38 @@ impl MainWindow {
         st.latest_config = cfg;
     }
 
-    /// Syncs controller, tray tooltip, floating drop target, and timer policy from `snapshot` + `cfg`
-    /// without automatically presenting Direct2D frames while hidden or minimized.
-    pub fn sync_snapshot_state(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
+    /// Syncs controller, tray tooltip, floating drop target, and timer policy from shared `Arc`s
+    /// without cloning `UiSnapshot` or `AppConfig` and without presenting frames while hidden/minimized.
+    pub fn sync_snapshot_arc(&mut self, snapshot: Arc<UiSnapshot>, cfg: Arc<AppConfig>) {
         let mut ops = Vec::new();
         {
             let mut st_guard = self.inner.borrow_mut();
             let st = &mut *st_guard;
-            st.latest_snapshot = Arc::new(snapshot.clone());
-            st.latest_config = Arc::new(cfg.clone());
-            let dir = st.controller.sync_from_snapshot(snapshot, cfg);
+            let snap_gen = snapshot.generation;
+            let cfg_ptr = Arc::as_ptr(&cfg) as usize;
+            st.latest_snapshot = Arc::clone(&snapshot);
+            st.latest_config = Arc::clone(&cfg);
+            let dir = st.controller.sync_from_snapshot(&snapshot, &cfg);
+            st.last_synced_snapshot_gen = snap_gen;
+            st.last_synced_config_ptr = cfg_ptr;
             let main_vis = st.controller.visible && !st.controller.minimized;
+            if cfg.show_floating_drop_target {
+                st.ensure_drop_target();
+            }
             let dt_vis = st.drop_target.is_some() && cfg.show_floating_drop_target;
             st.controller.drop_target_state.visible = dt_vis;
             let unit = st.controller.speed_unit;
             if let Some(ref mut tray) = st.tray {
                 tray.state.main_window_visible = main_vis;
                 tray.state.set_drop_target_visible(dt_vis);
-                if let Some(tip) = tray.prepare_tooltip_update(snapshot, unit) {
+                if let Some(tip) = tray.prepare_tooltip_update(&snapshot, unit) {
                     ops.push(DeferredWin32Op::TrayTooltip(tip));
                 }
             }
             let hwnd = st.hwnd;
             st.drain_drop_target_events(hwnd, &mut ops);
             if let Some(ref mut dt) = st.drop_target {
-                dt.update_from_snapshot(snapshot, unit, &st.palette);
+                dt.update_from_snapshot(&snapshot, unit, &st.palette);
             }
             if st.registered_hotkey_spec.trim() != cfg.global_hotkey_spec.trim() {
                 ops.push(DeferredWin32Op::SyncGlobalHotkey {
@@ -5927,6 +5943,12 @@ impl MainWindow {
         if !ops.is_empty() {
             execute_deferred_win32_ops(&self.inner, ops);
         }
+    }
+
+    /// Syncs controller, tray tooltip, floating drop target, and timer policy from `snapshot` + `cfg`
+    /// without automatically presenting Direct2D frames while hidden or minimized.
+    pub fn sync_snapshot_state(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
+        self.sync_snapshot_arc(Arc::new(snapshot.clone()), Arc::new(cfg.clone()));
     }
 
     pub fn drain_engine_commands(&mut self) -> Vec<EngineCommand> {
@@ -6025,6 +6047,9 @@ impl MainWindow {
                         st.apply_timer_directive(dir);
                         ops.push(DeferredWin32Op::TrimWorkingSet);
                         let show_dt = st.latest_config.show_floating_drop_target;
+                        if show_dt {
+                            st.ensure_drop_target();
+                        }
                         if let Some(ref mut dt) = st.drop_target {
                             let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
                             ops.push(DeferredWin32Op::DropTargetVisible {
@@ -6040,6 +6065,9 @@ impl MainWindow {
                             st.apply_timer_directive(dir);
                             ops.push(DeferredWin32Op::TrimWorkingSet);
                             let show_dt = st.latest_config.show_floating_drop_target;
+                            if show_dt {
+                                st.ensure_drop_target();
+                            }
                             if let Some(ref mut dt) = st.drop_target {
                                 let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
                                 ops.push(DeferredWin32Op::DropTargetVisible {
@@ -6324,6 +6352,18 @@ impl MainWindowInner {
         }
     }
 
+    fn ensure_drop_target(&mut self) -> Option<&mut FloatingDropTarget> {
+        if self.drop_target.is_none() && self.drop_target_enabled {
+            let x = self.latest_config.drop_target_x;
+            let y = self.latest_config.drop_target_y;
+            if let Ok(dt) = FloatingDropTarget::new(x, y, self.palette.clone(), self.prefer_warp) {
+                dt.set_owner_hwnd(self.hwnd);
+                self.drop_target = Some(dt);
+            }
+        }
+        self.drop_target.as_mut()
+    }
+
     fn flush_controller_side_effects(&mut self, hwnd: HWND, ops: &mut Vec<DeferredWin32Op>) {
         if let Some(txt) = self.controller.take_pending_clipboard_text() {
             ops.push(DeferredWin32Op::SetClipboard(txt));
@@ -6331,6 +6371,9 @@ impl MainWindowInner {
         if let Some(vis) = self.controller.take_pending_toggle_drop_target() {
             if let Some(ref mut tray) = self.tray {
                 tray.state.set_drop_target_visible(vis);
+            }
+            if vis {
+                self.ensure_drop_target();
             }
             if let Some(ref mut dt) = self.drop_target {
                 let (dt_hwnd, dt_vis) = dt.prepare_visible(vis);
@@ -6405,6 +6448,9 @@ impl MainWindowInner {
             });
             ops.push(DeferredWin32Op::TrimWorkingSet);
             let show_dt = self.latest_config.show_floating_drop_target;
+            if show_dt {
+                self.ensure_drop_target();
+            }
             if let Some(ref mut dt) = self.drop_target {
                 let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
                 ops.push(DeferredWin32Op::DropTargetVisible {
@@ -6430,8 +6476,16 @@ impl MainWindowInner {
         dpi: f32,
         tray_tip_out: &mut Option<TrayIconSnapshot>,
     ) -> MhsResult<()> {
-        let directive = self.controller.sync_from_snapshot(snapshot, cfg);
-        self.apply_timer_directive(directive);
+        let cfg_ptr = cfg as *const AppConfig as usize;
+        if snapshot.generation == 0
+            || self.last_synced_snapshot_gen != snapshot.generation
+            || self.last_synced_config_ptr != cfg_ptr
+        {
+            let directive = self.controller.sync_from_snapshot(snapshot, cfg);
+            self.apply_timer_directive(directive);
+            self.last_synced_snapshot_gen = snapshot.generation;
+            self.last_synced_config_ptr = cfg_ptr;
+        }
 
         if let Some(ref mut tray) = self.tray {
             tray.state.main_window_visible = self.controller.visible && !self.controller.minimized;
@@ -6539,6 +6593,9 @@ impl MainWindowInner {
                     });
                     ops.push(DeferredWin32Op::TrimWorkingSet);
                     let show_dt = self.latest_config.show_floating_drop_target;
+                    if show_dt {
+                        self.ensure_drop_target();
+                    }
                     if let Some(ref mut dt) = self.drop_target {
                         let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
                         ops.push(DeferredWin32Op::DropTargetVisible {
@@ -6563,7 +6620,6 @@ impl MainWindowInner {
                         self.apply_timer_directive(RepaintTimerDirective::Stop);
                     } else {
                         self.needs_render = true;
-                        ops.push(DeferredWin32Op::Invalidate(hwnd));
                     }
                     Some(LRESULT(0))
                 } else if wparam.0 == COMPLETION_COALESCE_TIMER_ID {
@@ -6574,7 +6630,6 @@ impl MainWindowInner {
                         .is_some()
                     {
                         self.needs_render = true;
-                        ops.push(DeferredWin32Op::Invalidate(hwnd));
                     }
                     self.sync_coalesce_timer();
                     Some(LRESULT(0))
@@ -6590,19 +6645,24 @@ impl MainWindowInner {
                 }
                 let cfg = Arc::clone(&self.latest_config);
                 let snap = Arc::clone(&self.latest_snapshot);
-                let dir = self.controller.sync_from_snapshot(&snap, &cfg);
-                self.apply_timer_directive(dir);
-                if let Some(ref mut tray) = self.tray
-                    && let Some(tip) =
-                        tray.prepare_tooltip_update(&snap, self.controller.speed_unit)
+                let cfg_ptr = Arc::as_ptr(&cfg) as usize;
+                if snap.generation == 0
+                    || self.last_synced_snapshot_gen != snap.generation
+                    || self.last_synced_config_ptr != cfg_ptr
                 {
-                    ops.push(DeferredWin32Op::TrayTooltip(tip));
+                    let dir = self.controller.sync_from_snapshot(&snap, &cfg);
+                    self.apply_timer_directive(dir);
+                    self.last_synced_snapshot_gen = snap.generation;
+                    self.last_synced_config_ptr = cfg_ptr;
+                    if let Some(ref mut tray) = self.tray
+                        && let Some(tip) =
+                            tray.prepare_tooltip_update(&snap, self.controller.speed_unit)
+                    {
+                        ops.push(DeferredWin32Op::TrayTooltip(tip));
+                    }
                 }
                 self.flush_controller_side_effects(hwnd, ops);
                 self.needs_render = true;
-                if self.controller.visible && !self.controller.minimized {
-                    ops.push(DeferredWin32Op::Invalidate(hwnd));
-                }
                 Some(LRESULT(0))
             }
             WM_APP_TRAY => {
@@ -6872,6 +6932,9 @@ impl MainWindowInner {
                 self.controller.drop_target_state.visible = next_vis;
                 if let Some(ref mut tray) = self.tray {
                     tray.state.set_drop_target_visible(next_vis);
+                }
+                if next_vis {
+                    self.ensure_drop_target();
                 }
                 if let Some(ref mut dt) = self.drop_target {
                     let (dt_hwnd, vis) = dt.prepare_visible(next_vis);

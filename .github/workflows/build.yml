@@ -303,15 +303,13 @@ jobs:
             Copy-Item -LiteralPath $BuiltPortableZip -Destination $StagedPortableZip -Force
           }
 
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
           if (Test-Path -LiteralPath $StagedExtZip) {
             Remove-Item -LiteralPath $StagedExtZip -Force
           }
-          [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            (Join-Path $PWD "extension"),
-            $StagedExtZip,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $false)
+          & cargo run --release --locked --bin mhs-xtask -- package-extension --src (Join-Path $PWD "extension") --out $StagedExtZip
+          if ($LASTEXITCODE -ne 0) {
+            throw "mhs-xtask package-extension failed with exit code $LASTEXITCODE"
+          }
 
           # Guarantee strictly ONE Setup .exe exists in release-dist
           $SetupFilesCount = @(Get-ChildItem -Path (Join-Path $PWD "release-dist") -Filter "*Setup*.exe").Count

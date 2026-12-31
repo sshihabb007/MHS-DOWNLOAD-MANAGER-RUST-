@@ -4555,7 +4555,7 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
         StandalonePopupManager::new(options.prefer_warp, palette, &cfg, options.base_dir.clone())?;
 
     let snap = kernel.snapshot();
-    main_win.sync_snapshot_state(&snap, &cfg);
+    main_win.sync_snapshot_arc(Arc::clone(&snap), Arc::clone(&cfg));
     popup_mgr.sync_snapshot(&snap, &cfg);
     if let Some((dirty_marker_path, summary)) = kernel.take_prior_crash_info() {
         main_win.open_crash_recovery(snap.items.clone(), dirty_marker_path, summary);
@@ -5116,7 +5116,7 @@ fn pump_desktop_cycle(
     let current_snap = kernel.snapshot();
     if current_snap.generation != *last_gen {
         *last_gen = current_snap.generation;
-        main_win.sync_snapshot_state(&current_snap, &current_cfg);
+        main_win.sync_snapshot_arc(Arc::clone(&current_snap), Arc::clone(&current_cfg));
         popup_mgr.sync_snapshot(&current_snap, &current_cfg);
     }
 

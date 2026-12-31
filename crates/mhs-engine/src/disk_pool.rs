@@ -12,11 +12,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::map_win32;
 
-/// Default bounded disk pool queue depth (`128` in-flight operations, e.g. `<= 32 MiB` at 256 KiB/chunk).
-pub const DEFAULT_DISK_QUEUE_CAPACITY: usize = 128;
+/// Default bounded disk pool queue depth (`64` in-flight operations, `<= 32 MiB` at 512 KiB/chunk).
+pub const DEFAULT_DISK_QUEUE_CAPACITY: usize = 64;
 
-/// Target chunk size (`256 KiB`) buffered per segment before dispatching to [`OverlappedDiskPool`].
-pub const DISK_WRITE_CHUNK_BYTES: usize = 256 * 1024;
+/// Target chunk size (`512 KiB`) buffered per segment before dispatching to [`OverlappedDiskPool`].
+pub const DISK_WRITE_CHUNK_BYTES: usize = 512 * 1024;
 
 enum DiskOp {
     OpenOrCreate {

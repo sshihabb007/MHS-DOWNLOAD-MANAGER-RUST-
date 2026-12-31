@@ -774,12 +774,12 @@ impl SnapshotBus {
     }
 
     /// Commits a pre-built snapshot only if `epoch >= committed_epoch`, rejecting stale out-of-order builds.
-    pub fn publish_at_epoch(&self, mut snap: UiSnapshot, epoch: u64) -> Option<u64> {
+    pub fn publish_at_epoch(&self, snap: UiSnapshot, epoch: u64) -> Option<u64> {
         let _build_guard = self
             .build_commit_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let committed = self.try_commit_at_epoch_locked(&mut snap, epoch, false);
+        let committed = self.try_commit_at_epoch_locked(snap, epoch, false);
         drop(_build_guard);
         if let Some(new_gen) = committed {
             self.invoke_wakeup_hook(new_gen);
@@ -797,9 +797,9 @@ impl SnapshotBus {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let epoch = self.current_state_epoch();
-        let mut snap = build();
+        let snap = build();
         let committed = self
-            .try_commit_at_epoch_locked(&mut snap, epoch, true)
+            .try_commit_at_epoch_locked(snap, epoch, true)
             .unwrap_or_else(|| self.load().generation);
         drop(_build_guard);
         self.invoke_wakeup_hook(committed);
@@ -899,7 +899,7 @@ impl SnapshotBus {
 
     fn try_commit_at_epoch_locked(
         &self,
-        snap: &mut UiSnapshot,
+        mut snap: UiSnapshot,
         epoch: u64,
         clamp_to_committed: bool,
     ) -> Option<u64> {
@@ -916,7 +916,7 @@ impl SnapshotBus {
         commit_st.committed_epoch = effective_epoch;
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         snap.generation = new_gen;
-        self.snapshots.store(Arc::new(snap.clone()));
+        self.snapshots.store(Arc::new(snap));
         let _ = self.watch_tx.send(new_gen);
         drop(commit_st);
 

@@ -424,7 +424,13 @@ async fn handle_proxy_request(
                     return;
                 }
                 let mut upstream_io = upstream.stream;
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                let _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut client_io,
+                    &mut upstream_io,
+                    128 * 1024,
+                    128 * 1024,
+                )
+                .await;
             }
         });
 

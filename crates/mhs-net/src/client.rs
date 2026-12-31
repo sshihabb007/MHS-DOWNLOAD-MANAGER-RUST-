@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -102,7 +103,7 @@ pub type SecretUnsealer = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Coordinates DNS mode, VPN NIC binding, proxy/PAC routing, and HTTP/2 client pool eviction (`SEC-09`).
 pub struct NetworkPolicyManager {
-    config: Arc<RwLock<AppConfig>>,
+    config: Arc<ArcSwap<AppConfig>>,
     nic_manager: Arc<NicBindingManager>,
     resolver: Arc<HickorySsrfResolver>,
     pac_evaluator: Arc<PacEvaluator>,
@@ -174,7 +175,7 @@ impl NetworkPolicyManager {
     ) -> Arc<Self> {
         let nic_epoch = nic_manager.epoch();
         let mgr = Arc::new(Self {
-            config: Arc::new(RwLock::new(config)),
+            config: Arc::new(ArcSwap::from_pointee(config)),
             nic_manager,
             resolver,
             pac_evaluator: Arc::new(PacEvaluator::new()),
@@ -326,18 +327,15 @@ impl NetworkPolicyManager {
     /// Updates the active configuration snapshot, syncing NIC binding, DNS resolver, and evicting pools.
     pub fn update_config(&self, cfg: AppConfig) {
         let adapter = cfg.bound_network_adapter.clone();
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        self.config.store(Arc::new(cfg.clone()));
         self.resolver.update_config(cfg);
         self.nic_manager.set_bound_adapter(adapter);
         self.evict_pools_and_caches();
     }
 
-    /// Returns a cloned snapshot of the current [`AppConfig`].
-    pub fn config_snapshot(&self) -> AppConfig {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// Returns a lock-free shared snapshot of the current [`AppConfig`].
+    pub fn config_snapshot(&self) -> Arc<AppConfig> {
+        self.config.load_full()
     }
 
     /// Returns the shared [`NicBindingManager`].
@@ -372,12 +370,12 @@ impl NetworkPolicyManager {
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .pool_max_idle_per_host(32)
+            .pool_max_idle_per_host(128)
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(15))
+            .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+            .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
             .http2_adaptive_window(true)
-            .no_gzip()
-            .no_deflate()
             .no_hickory_dns()
             .dns_resolver(self.resolver.clone())
     }

@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use mhs_core::error::{MhsError, MhsResult};
 use windows::Win32::Graphics::DirectWrite::{
@@ -178,15 +179,20 @@ pub struct FontCache {
     ellipsis_cache_hits: u64,
 }
 
+static CACHED_DEFAULT_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
 impl FontCache {
-    /// Creates a [`FontCache`] from an existing [`IDWriteFactory`], probing system fonts for
-    /// `Segoe UI Variable Text` with automatic fallback to `Segoe UI`.
+    /// Creates a [`FontCache`] from an existing [`IDWriteFactory`], probing system fonts once per
+    /// process for `Segoe UI Variable Text` with automatic fallback to `Segoe UI`.
     pub fn new(factory: IDWriteFactory) -> Self {
-        let default_family = if system_font_exists(&factory, FONT_FAMILY_SEGOE_UI_VARIABLE) {
-            FONT_FAMILY_SEGOE_UI_VARIABLE.to_string()
-        } else {
-            FONT_FAMILY_SEGOE_UI.to_string()
-        };
+        let default_family = (*CACHED_DEFAULT_FONT_FAMILY.get_or_init(|| {
+            if system_font_exists(&factory, FONT_FAMILY_SEGOE_UI_VARIABLE) {
+                FONT_FAMILY_SEGOE_UI_VARIABLE
+            } else {
+                FONT_FAMILY_SEGOE_UI
+            }
+        }))
+        .to_string();
         Self {
             factory,
             default_family,
@@ -229,10 +235,13 @@ impl FontCache {
         self.utf16_scratch.clear();
     }
 
-    /// Creates ClearType RGB natural rendering params suitable for `ID2D1DeviceContext`.
-    pub fn create_cleartype_rendering_params(&self) -> MhsResult<IDWriteRenderingParams> {
+    /// Creates ClearType RGB natural rendering params directly from `factory` without
+    /// enumerating the system font collection.
+    pub fn create_cleartype_rendering_params_for(
+        factory: &IDWriteFactory,
+    ) -> MhsResult<IDWriteRenderingParams> {
         let params = unsafe {
-            self.factory.CreateCustomRenderingParams(
+            factory.CreateCustomRenderingParams(
                 1.8,
                 0.5,
                 1.0,
@@ -242,9 +251,14 @@ impl FontCache {
         };
         match params {
             Ok(p) => Ok(p),
-            Err(_) => unsafe { self.factory.CreateRenderingParams() }
+            Err(_) => unsafe { factory.CreateRenderingParams() }
                 .map_err(|e| MhsError::Internal(format!("CreateRenderingParams failed: {e}"))),
         }
+    }
+
+    /// Creates ClearType RGB natural rendering params suitable for `ID2D1DeviceContext`.
+    pub fn create_cleartype_rendering_params(&self) -> MhsResult<IDWriteRenderingParams> {
+        Self::create_cleartype_rendering_params_for(&self.factory)
     }
 
     /// Retrieves or builds a cached [`IDWriteTextFormat`] for `style` and `effective_rtl`.

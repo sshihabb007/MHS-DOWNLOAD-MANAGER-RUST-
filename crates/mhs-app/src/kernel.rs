@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Local, Utc};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::{
@@ -494,7 +495,7 @@ impl ItemStore {
 pub struct AppKernel {
     store: Arc<StateStore>,
     vault: SecretsVault,
-    config: Arc<RwLock<AppConfig>>,
+    config: Arc<ArcSwap<AppConfig>>,
     items: Arc<RwLock<ItemStore>>,
     policy: Arc<NetworkPolicyManager>,
     download_policy: Arc<NetworkPolicyManager>,
@@ -671,7 +672,7 @@ impl AppKernel {
         let kernel = Arc::new(Self {
             store,
             vault,
-            config: Arc::new(RwLock::new(cfg)),
+            config: Arc::new(ArcSwap::from_pointee(cfg)),
             items: Arc::new(RwLock::new(ItemStore::from_vec(items))),
             policy,
             download_policy,
@@ -903,12 +904,9 @@ impl AppKernel {
         &self.theme_registry
     }
 
-    /// Returns a cloned snapshot of the active [`AppConfig`].
-    pub fn config_snapshot(&self) -> AppConfig {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// Returns a lock-free shared snapshot of the active [`AppConfig`].
+    pub fn config_snapshot(&self) -> Arc<AppConfig> {
+        self.config.load_full()
     }
 
     /// Returns a cloned snapshot of all [`DownloadItem`] entries.
@@ -921,13 +919,8 @@ impl AppKernel {
 
     /// Resolves the active [`ThemePreset`] from [`ThemeRegistry`] matching `cfg.theme_name`.
     pub fn active_theme(&self) -> ThemePreset {
-        let name = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .theme_name
-            .clone();
-        self.theme_registry.resolve(&name)
+        let cfg = self.config.load();
+        self.theme_registry.resolve(&cfg.theme_name)
     }
 
     /// Executes an [`EngineCommand`] on the central command bus.
@@ -2547,7 +2540,7 @@ impl AppKernel {
 
     /// Evaluates periodic/cron queue schedules, quotas, and completion actions.
     pub fn tick_scheduler(&self) {
-        let mut cfg = self.config_snapshot();
+        let mut cfg = (*self.config_snapshot()).clone();
         let tick_res = {
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
             let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
@@ -2584,6 +2577,7 @@ impl AppKernel {
         for sync_queue in tick_res.sync_probes_due {
             self.spawn_periodic_sync_probe(sync_queue);
         }
+        let has_completions = !tick_res.completed_queues.is_empty();
         for completion in tick_res.completed_queues {
             if let Some(ref raw_cmd) = completion.run_command_when_done
                 && !raw_cmd.trim().is_empty()
@@ -2607,20 +2601,27 @@ impl AppKernel {
             self.snapshot_bus
                 .emit_event(UiEvent::QueueCompleted(completion));
         }
-        self.snapshot_bus.advance_state_epoch();
-        self.publish_snapshot_immediate();
+        let mutated = tick_res.config_mutated
+            || tick_res.wake_timer_updated
+            || !tick_res.items_to_pause.is_empty()
+            || !tick_res.items_to_start.is_empty()
+            || has_completions;
+        if mutated {
+            self.snapshot_bus.advance_state_epoch();
+            self.publish_snapshot_immediate();
+        }
     }
 
     /// Clears all persisted sign-ins, credentials, paired devices, and download secrets, rotating `bridge.token`.
     pub fn forget_all_sign_ins(&self) -> MhsResult<()> {
         {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cfg = self.config_snapshot();
+            let mut cfg = (*self.config_snapshot()).clone();
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
             SecretsVault::forget_all_sign_ins(&self.store, &mut cfg, items.as_mut_slice())?;
             drop(items);
 
-            *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+            self.config.store(Arc::new(cfg.clone()));
             self.policy.update_config(cfg.clone());
             self.download_policy.update_config(cfg.clone());
             #[cfg(feature = "torrent")]
@@ -2676,9 +2677,9 @@ impl AppKernel {
             panel_mini_mode: cfg.panel_mini_mode,
             panel_skip_auto_start: cfg.panel_skip_auto_start,
             min_video_size_kb: cfg.min_video_size_kb,
-            auto_capture_extensions: Some(cfg.auto_capture_extensions),
-            excluded_sites: Some(cfg.excluded_sites_space_separated),
-            excluded_addresses: Some(cfg.excluded_addresses_space_separated),
+            auto_capture_extensions: Some(cfg.auto_capture_extensions.clone()),
+            excluded_sites: Some(cfg.excluded_sites_space_separated.clone()),
+            excluded_addresses: Some(cfg.excluded_addresses_space_separated.clone()),
             prevent_key: Some(prevent_key),
             force_key: Some(force_key),
             capture_opened_files: cfg.capture_opened_files,
@@ -2879,7 +2880,7 @@ impl AppKernel {
 
     fn flush_config_now(&self) -> MhsResult<()> {
         let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = self.config_snapshot();
+        let mut cfg = (*self.config_snapshot()).clone();
         self.vault.seal_config_in_place(&mut cfg)?;
         self.store.save_config(&cfg)
     }
@@ -2911,13 +2912,13 @@ impl AppKernel {
         let (committed, result, services_changed) = {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let prev_cfg = self.config_snapshot();
-            let mut new_cfg = prev_cfg.clone();
+            let mut new_cfg = (*prev_cfg).clone();
             let (should_commit, result) = mutate(&mut new_cfg)?;
             let mut services_changed = false;
             if should_commit {
                 self.vault.seal_config_in_place(&mut new_cfg)?;
                 self.store.save_config(&new_cfg)?;
-                *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg.clone();
+                self.config.store(Arc::new(new_cfg.clone()));
                 self.policy.update_config(new_cfg.clone());
                 self.download_policy.update_config(new_cfg.clone());
                 #[cfg(feature = "torrent")]
@@ -3161,7 +3162,7 @@ impl AppKernel {
         let item_id = work_item.id.clone();
         let initial_file_name = work_item.file_name.clone();
         let initial_deferred_rename = work_item.deferred_rename_target.clone();
-        let mut work_cfg = self.config_snapshot();
+        let mut work_cfg = (*self.config_snapshot()).clone();
 
         if work_item.save_directory.trim().is_empty() {
             let cat = resolve_category_for_file(
@@ -4168,7 +4169,7 @@ impl AppKernel {
 
     /// Polls due RSS subscriptions, persists updated tracking/dedup state, and enqueues matched items.
     pub async fn poll_rss_feeds_once(&self) -> MhsResult<usize> {
-        let mut poll_cfg = self.config_snapshot();
+        let mut poll_cfg = (*self.config_snapshot()).clone();
         if poll_cfg.rss_feeds.is_empty() {
             return Ok(0);
         }
@@ -4800,21 +4801,17 @@ impl AppKernel {
         };
 
         let mut quota_tripped = false;
-        if delta_bytes > 0 {
-            let quota_enabled = self
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .quota_enabled;
-            if quota_enabled {
-                let mut cfg = self.config.write().unwrap_or_else(|e| e.into_inner());
-                if cfg.quota_enabled {
-                    let now_utc = Utc::now();
-                    record_quota_bytes(&mut cfg, delta_bytes, now_utc);
-                    if is_quota_exceeded(&cfg, now_utc) {
-                        quota_tripped = true;
-                    }
+        if delta_bytes > 0 && self.config.load().quota_enabled {
+            let now_utc = Utc::now();
+            self.config.rcu(|cur| {
+                let mut next = (**cur).clone();
+                if next.quota_enabled {
+                    record_quota_bytes(&mut next, delta_bytes, now_utc);
                 }
+                Arc::new(next)
+            });
+            if is_quota_exceeded(&self.config.load(), now_utc) {
+                quota_tripped = true;
             }
         }
 
@@ -5110,21 +5107,17 @@ impl AppKernel {
             };
 
             let mut quota_tripped = false;
-            if delta_bytes > 0 {
-                let quota_enabled = kernel
-                    .config
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .quota_enabled;
-                if quota_enabled {
-                    let mut cfg = kernel.config.write().unwrap_or_else(|e| e.into_inner());
-                    if cfg.quota_enabled {
-                        let now_utc = Utc::now();
-                        record_quota_bytes(&mut cfg, delta_bytes, now_utc);
-                        if is_quota_exceeded(&cfg, now_utc) {
-                            quota_tripped = true;
-                        }
+            if delta_bytes > 0 && kernel.config.load().quota_enabled {
+                let now_utc = Utc::now();
+                kernel.config.rcu(|cur| {
+                    let mut next = (**cur).clone();
+                    if next.quota_enabled {
+                        record_quota_bytes(&mut next, delta_bytes, now_utc);
                     }
+                    Arc::new(next)
+                });
+                if is_quota_exceeded(&kernel.config.load(), now_utc) {
+                    quota_tripped = true;
                 }
             }
 
@@ -5505,13 +5498,13 @@ impl AppKernel {
             queues,
             speed_limit_enabled: cfg.global_speed_limiter_enabled,
             speed_limit_kbps: cfg.global_speed_limit_kb,
-            speed_unit: cfg.default_speed_unit,
+            speed_unit: cfg.default_speed_unit.clone(),
             free_disk_bytes,
             browser_integration_enabled: cfg.browser_integration_enabled,
             automation_api_enabled: cfg.automation_api_enabled,
             pending_relay_count: self.relay_hub.pending_unclaimed_count(),
             update_status,
-            active_theme_name: cfg.theme_name,
+            active_theme_name: cfg.theme_name.clone(),
             ui_scale_percent: cfg.ui_scale_percent,
             shutting_down: self.shutting_down.load(Ordering::Acquire),
         }

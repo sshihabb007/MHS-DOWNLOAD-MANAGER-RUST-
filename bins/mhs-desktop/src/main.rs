@@ -171,7 +171,14 @@ fn run_entry(start_qpc: i64, qpc_freq: i64) -> MhsResult<i32> {
         return Ok(0);
     };
 
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(16)
+        .thread_name("mhs-rt")
         .enable_all()
         .build()?;
 

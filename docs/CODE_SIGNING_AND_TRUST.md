@@ -10,11 +10,11 @@ When a Windows executable (`.exe`) is downloaded from GitHub Releases onto a bra
 
 ### What Is Already Fixed in the Installer & Build Pipeline
 
-- **Clean executable `.text` section:** The installation payload is now stored in the non-executable Win32 `.rsrc` resource section (`RT_RCDATA`), dropping executable `.text` entropy from `~7.96` (packed/dropper-like) down to normal compiled IL (`~5.59` bits/byte).
-- **Dedicated payload-free `Uninstall.exe`:** Setup no longer self-copies its own installer executable onto disk.
-- **Standard `asInvoker` + UAC worker elevation:** Completely removed `OpenProcessToken` / `DuplicateTokenEx` / `CreateProcessWithTokenW` token manipulation and `IShellWindows` late-bound COM reflection.
-- **Native Win32 APIs everywhere:** Replaced `cmd.exe /c ... ping 127.0.0.1 ... del /f /q` self-deletion with `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`, replaced `WScript.Shell` reflection with strongly-typed `[ComImport] IShellLinkW` + `IPersistFile`, removed hidden `ie4uinit.exe` spawns, removed unused `powershell.exe` / `rundll32.exe` / `cmd.exe` strings from Setup, and replaced `Process.MainModule` (`PROCESS_VM_READ`) with `QueryFullProcessImageNameW` (`PROCESS_QUERY_LIMITED_INFORMATION`).
-- **Modern PE headers & provenance:** `/subsystemversion:6.00`, valid PE `CheckSum` stamped via `imagehlp.dll`, consistent Assembly metadata, and GitHub SLSA Build Provenance Attestations (`actions/attest-build-provenance`).
+- **Clean executable `.text` section:** The installation payload is stored in the non-executable Win32 `.rsrc` resource section (`RT_RCDATA`), keeping native Rust x64 `.text` Shannon entropy strictly below `6.5` bits/byte across `mdm.exe`, `Uninstall.exe`, and `Setup.exe`.
+- **Dedicated payload-free `Uninstall.exe`:** Setup never self-copies its installer executable onto disk.
+- **Standard `asInvoker` + UAC worker elevation:** Uses `asInvoker` manifests with targeted UAC elevation and zero token manipulation (`OpenProcessToken` / `DuplicateTokenEx` / `CreateProcessWithTokenW`) or late-bound shell reflection.
+- **100% Pure-Rust Native Win32 APIs:** Self-deletion uses `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`, shortcuts use typed Rust COM `IShellLinkW` + `IPersistFile`, process inspection uses `QueryFullProcessImageNameW` (`PROCESS_QUERY_LIMITED_INFORMATION`), and build/audit tooling (`bins/mhs-xtask`) is written in pure Rust with zero `.NET`/C# dependencies.
+- **Modern PE headers & provenance:** Static CRT (`+crt-static`), `/DYNAMICBASE`, `/NXCOMPAT`, `/HIGHENTROPYVA`, `/CETCOMPAT` (`DllCharacteristics = 0x8160`), valid PE `CheckSum` computed & stamped in pure Rust by `mhs-xtask`, remapped source paths, and GitHub SLSA Build Provenance Attestations (`actions/attest-build-provenance`).
 
 ---
 
@@ -25,7 +25,7 @@ Even a 100% clean PE executable will still trigger Chrome Safe Browsing *"Uncomm
 ### Option 1 (Recommended & Free for Public MIT Open Source): SignPath Foundation
 [SignPath Foundation](https://signpath.org/) provides **free** HSM-backed Authenticode code signing for open-source projects under OSI-approved licenses (including MIT) hosted publicly on GitHub, available worldwide.
 
-1. Apply at https://signpath.org/ for `sshihabb007/MHS-DOWNLOAD-MANAGER`.
+1. Apply at https://signpath.org/ for `sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-`.
 2. Once approved, connect the GitHub Actions integration (`signpath/github-action-submit-signing-request`) so CI signs `mdm.exe` and `Uninstall.exe` first, packages Setup, and signs `MHS-Download-Manager-Setup-*-x64.exe` and `MHS-Download-Manager-Portable-*-x64.exe`.
 
 ### Option 2: Microsoft Azure Artifact Signing (Trusted Signing)

@@ -1152,6 +1152,15 @@ fn is_valid_bridge_token(kernel: &AppKernel, provided: Option<&str>) -> bool {
     if candidate.is_empty() {
         return false;
     }
+    if let Some(cached) = kernel.store().cached_bridge_token() {
+        let cached = cached.trim();
+        if !cached.is_empty()
+            && candidate.len() == cached.len()
+            && bool::from(candidate.as_bytes().ct_eq(cached.as_bytes()))
+        {
+            return true;
+        }
+    }
     let Ok(expected) = kernel.store().load_or_create_bridge_token() else {
         return false;
     };

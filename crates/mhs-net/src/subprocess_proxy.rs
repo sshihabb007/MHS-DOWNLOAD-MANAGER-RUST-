@@ -1,8 +1,10 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
+
+use arc_swap::ArcSwap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -29,7 +31,7 @@ const PAC_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(crate) struct ProxyDeps {
-    pub config: Arc<RwLock<AppConfig>>,
+    pub config: Arc<ArcSwap<AppConfig>>,
     pub nic_manager: Arc<NicBindingManager>,
     pub resolver: Arc<HickorySsrfResolver>,
     pub pac_evaluator: Arc<PacEvaluator>,
@@ -236,11 +238,7 @@ async fn resolve_effective_route(
     if direct_only {
         return Ok(UpstreamRoute::Direct);
     }
-    let cfg = deps
-        .config
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let cfg = deps.config.load();
     let mode = cfg.proxy_mode.trim();
     let user = cfg.proxy_user.trim().to_string();
     let pass = Zeroizing::new(cfg.proxy_password.expose().to_string());

@@ -430,7 +430,7 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
     let legacy_raw_token = "legacy_v124_secret_token_9876543210";
     let legacy_hash = sha256_hex_lower(legacy_raw_token);
     {
-        let mut cfg = kernel.config_snapshot();
+        let mut cfg = (*kernel.config_snapshot()).clone();
         cfg.paired_remote_devices.push(PairedRemoteDevice {
             device_id: "dev-v124".to_string(),
             device_name: "Pixel 9 Pro".to_string(),
@@ -571,7 +571,7 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
 
     // 4b. Verify pairing ALSO accepts "device" payload field (Web UI path) in addition to "name" (extension path).
     {
-        let mut cfg = kernel.config_snapshot();
+        let mut cfg = (*kernel.config_snapshot()).clone();
         cfg.remote_pairing_code = "11223344".to_string();
         cfg.remote_pairing_expires_utc = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
         kernel.update_config(cfg).unwrap();
@@ -597,7 +597,7 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
         "not-a-date".to_string(),
         (Utc::now() - ChronoDuration::minutes(1)).to_rfc3339(),
     ] {
-        let mut cfg = kernel.config_snapshot();
+        let mut cfg = (*kernel.config_snapshot()).clone();
         cfg.remote_pairing_code = "87654321".to_string();
         cfg.remote_pairing_expires_utc = bad_exp;
         kernel.update_config(cfg).unwrap();
@@ -617,7 +617,7 @@ async fn d4_sec07_remote_ui_pairing_auth_csp_incognito_torrents_and_qr() {
 
     // Wait: 3 failed attempts recorded so far. Set a valid fresh code and pair with "name" (extension payload)!
     {
-        let mut cfg = kernel.config_snapshot();
+        let mut cfg = (*kernel.config_snapshot()).clone();
         cfg.remote_pairing_code = "24681357".to_string();
         cfg.remote_pairing_expires_utc = (Utc::now() + ChronoDuration::minutes(10)).to_rfc3339();
         kernel.update_config(cfg).unwrap();

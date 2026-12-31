@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 
 use crate::error::{MhsError, MhsResult};
 
-const IO_BUFFER_SIZE: usize = 65_536;
+const IO_BUFFER_SIZE: usize = 512 * 1024;
 
 /// Supported file integrity checksum algorithms matching `v1.2.4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

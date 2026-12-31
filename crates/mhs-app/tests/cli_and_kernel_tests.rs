@@ -767,7 +767,7 @@ async fn kernel_security_savedir_status_wire_schema_config_theme_and_forget_sign
     assert_eq!(obj["status"].as_str(), Some("Queued"));
 
     // UpdateConfig switches active_theme & persists
-    let mut updated_cfg: AppConfig = kernel.config_snapshot();
+    let mut updated_cfg: AppConfig = (*kernel.config_snapshot()).clone();
     updated_cfg.theme_name = "Midnight Nord".to_string();
     updated_cfg.ui_scale_percent = 125;
     updated_cfg.proxy_user = "proxyuser".to_string();

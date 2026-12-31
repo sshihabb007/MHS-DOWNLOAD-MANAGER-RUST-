@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 mhs-win32 = { workspace = true, default-features = false, features = ["installer-full"] }
 windows-sys.workspace = true
-zip.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true

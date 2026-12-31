@@ -333,11 +333,21 @@ impl DownloadPostProcessor {
 
         // Stage 5b: SHA-256 + `ShihabExpectedChecksum` verification (do NOT mark Completed yet)
         emit_rebuild_stage_progress(item, progress_cb.as_ref(), "Verifying checksum...");
-        let hash_path = final_target_path.clone();
-        let (sha256_hex, final_bytes) =
+        let precomputed_valid = !needs_audio_mux
+            && item.sha256_hex.len() == 64
+            && item.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && item.total_bytes >= 0;
+        let (sha256_hex, final_bytes) = if precomputed_valid
+            && let Ok(meta) = std::fs::metadata(&final_target_path)
+            && meta.len() == item.total_bytes as u64
+        {
+            (item.sha256_hex.clone(), meta.len())
+        } else {
+            let hash_path = final_target_path.clone();
             tokio::task::spawn_blocking(move || compute_file_sha256_and_len(&hash_path))
                 .await
-                .map_err(|e| MhsError::Internal(format!("checksum task panicked: {e}")))??;
+                .map_err(|e| MhsError::Internal(format!("checksum task panicked: {e}")))??
+        };
         let len_i64 = i64::try_from(final_bytes).unwrap_or(i64::MAX);
         item.total_bytes = len_i64;
         item.downloaded_bytes = len_i64;

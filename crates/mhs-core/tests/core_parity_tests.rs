@@ -1649,7 +1649,7 @@ fn app_config_allow_private_network_downloads_defaults_and_roundtrip() {
 
 #[test]
 fn app_config_default_rust_repo_slug_and_cross_version_compat() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "2.2.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "2.3.0");
     let default_cfg = AppConfig::default();
     assert_eq!(
         default_cfg.update_repo_slug,

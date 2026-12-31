@@ -1017,7 +1017,7 @@ async fn d2_all_17_bridge_routes_savedir_sanitization_api_gate_and_hooks() {
     assert_eq!(remove_act.status().as_u16(), 200);
 
     // Disable Automation API -> /shihab/api/* returns 403
-    let mut cfg = kernel.config_snapshot();
+    let mut cfg = (*kernel.config_snapshot()).clone();
     cfg.automation_api_enabled = false;
     kernel.update_config(cfg).expect("disable automation api");
 

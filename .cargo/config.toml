@@ -5,5 +5,7 @@ rustflags = [
     "-C", "link-arg=/NXCOMPAT",
     "-C", "link-arg=/HIGHENTROPYVA",
     "-C", "link-arg=/CETCOMPAT",
+    "-C", "link-arg=/OPT:REF",
+    "-C", "link-arg=/OPT:ICF",
     "-C", "link-arg=/ignore:4099",
 ]

@@ -2,7 +2,30 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v2.2.0` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+> **Live GitHub Releases:** [All Releases (`v2.3.0` → `v2.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER-RUST-/releases)
+
+---
+
+## [v2.3.0] — 2026-12-31
+
+### 100% Pure-Rust Codebase & Pure-Rust Release/Audit Tooling (`mhs-xtask`)
+- **Complete Legacy C# & `.NET` Elimination (`0` `.cs` files, `0` `Add-Type` calls)**:
+  - Removed all 71 archived `.cs` files under `src/` (`2.82 MiB`) and the obsolete C# golden generator script `scripts/generate_v124_goldens.ps1`.
+  - Introduced the 15th workspace member `bins/mhs-xtask` — a 100% pure-Rust release builder, PE `CheckSum` stamper, Win32 `RT_RCDATA` (`MHS_INSTALL_PAYLOAD`) embedder, Deflate level-9 ZIP packager + 18-entry payload verifier, and `SEC-11` PE hygiene auditor (zero `.NET`/C# `Add-Type` dependencies across `build.ps1`, `scripts/audit_pe_hygiene.ps1`, and `.github/workflows/build.yml`).
+  - Preserved a 100% pure-Rust standard allocator (zero C/C++ allocator crates or `cc` build scripts).
+
+### Full-Stack Binary Size, Startup, RAM, I/O & UI Optimizations
+- **Smaller, Cleaner Native PE Binaries (`Cargo.toml`, `.cargo/config.toml`, `mhs-win32`, `mhs-muxer`)**:
+  - Enabled MSVC linker `/OPT:REF` and `/OPT:ICF`, pruned unused crate features (`qrcode` without `image`, `reqwest` without unused `gzip`/`deflate`, narrowed `regex` Unicode tables, decoupled `Setup.exe` from UI `windows` features and `zip` `aes-crypto`/`time`), and replaced `trash` (which pulled a duplicate `windows 0.62` tree + `jiff`) with a native Win32 `SHFileOperationW` `move_to_recycle_bin` helper with reparse-point safety.
+  - Tuned per-crate `opt-level = 3` for tight byte-processing crates (`mhs-muxer`, `bytes`, `httparse`, crypto, deflate) while keeping async state machines compact at `opt-level = "s"`, cutting `mdm.exe` by **`-344 KiB` (`8.13 MiB` → `7.80 MiB`)** and `Setup.exe` by **`-122.5 KiB` (`5.04 MiB` → `4.92 MiB`)** while keeping all `SEC-11` PE entropy margins strictly `< 6.50`.
+- **Throughput, Lock-Free Config, Tokio & Disk/Checksum Pipeline (`mhs-app`, `mhs-net`, `mhs-engine`, `mhs-win32`, `mhs-storage`, `mhs-servers`, `mhs-core`)**:
+  - Migrated `AppKernel` and `NetworkPolicyManager` configuration reads to lock-free `ArcSwap<AppConfig>` (`load_full()` / `rcu`), eliminating per-request and per-frame `AppConfig` deep clones.
+  - Bounded the Tokio multi-thread runtime (`2..=6` workers, `max_blocking_threads(16)`), expanded HTTP/2 flow-control windows (`2 MiB` stream / `8 MiB` connection) and per-host idle pool (`128`), and upgraded VPN `LoopbackRelay` copy buffers from `8 KiB` → `128 KiB`.
+  - Cached a `thread_local!` manual-reset Win32 Event with synchronous completion fast paths in `SparsePartFile`, doubled `OverlappedDiskPool` chunk coalescing (`256 KiB` → `512 KiB`), raised `mhs-core` checksum I/O buffers (`64 KiB` → `512 KiB`), eliminated redundant full-file SHA-256 disk re-reads in `DownloadPostProcessor` when already hashed by `http_transfer`, and added a zero-disk-I/O in-memory `bridge.token` validation fast path.
+- **0% Idle CPU/GPU, Faster Startup & Lean Direct2D Frame Budget (`mhs-ui`, `mhs-app`)**:
+  - Guarded `AppKernel::tick_scheduler()` to publish UI snapshots only when scheduler state actually mutates (eliminating unconditional 5-second idle repaints), removed redundant `UiSnapshot` clones (`sync_snapshot_arc` + owned `SnapshotBus` commit), and eliminated redundant `InvalidateRect` double-renders and duplicate `sync_from_snapshot` passes.
+  - Cached the process-wide `Segoe UI Variable Text` font probe, removed the throwaway `FontCache::new` scan during D2D stack creation, lazily initialized `StandalonePopupManager` D2D resources and `FloatingDropTarget` on demand (cutting baseline working set by **`-4.0 MiB` (`-7.0%`)** on first-paint probe and avoiding 2 extra D3D11/D2D stacks on desktop startup), and skipped unchanged Taffy layout passes in `VirtualGrid` (`8.63 µs` / frame across `100,000` rows).
+  - Synchronized workspace crates, PE manifests, and Chromium/Firefox MV3 extension manifests to **`v2.3.0`** (`332` workspace tests passing, `0` clippy warnings, `SEC-11` PE hygiene passing).
 
 ---
 

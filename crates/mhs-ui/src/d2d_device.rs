@@ -1967,7 +1967,7 @@ fn build_device_stack(
     unsafe {
         device_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     }
-    if let Ok(params) = FontCache::new(dwrite_factory.clone()).create_cleartype_rendering_params() {
+    if let Ok(params) = FontCache::create_cleartype_rendering_params_for(dwrite_factory) {
         unsafe {
             device_context.SetTextRenderingParams(&params);
         }

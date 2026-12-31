@@ -679,7 +679,8 @@ pub struct StandalonePopupManager {
     next_probe_id: AtomicU64,
     visible_windows: bool,
     allow_system_dialogs: bool,
-    d2d: Rc<RefCell<PopupRenderResources>>,
+    prefer_warp: bool,
+    d2d: Option<Rc<RefCell<PopupRenderResources>>>,
 }
 
 impl Drop for StandalonePopupManager {
@@ -695,7 +696,6 @@ impl StandalonePopupManager {
         cfg: &AppConfig,
         base_dir: Option<PathBuf>,
     ) -> MhsResult<Self> {
-        let d2d = PopupRenderResources::new(prefer_warp)?;
         let fallback = base_dir
             .clone()
             .unwrap_or_else(super::default_store_base_dir)
@@ -719,7 +719,8 @@ impl StandalonePopupManager {
             next_probe_id: AtomicU64::new(1),
             visible_windows: true,
             allow_system_dialogs: true,
-            d2d,
+            prefer_warp,
+            d2d: None,
         })
     }
 
@@ -1033,14 +1034,24 @@ impl StandalonePopupManager {
         }
     }
 
+    fn ensure_d2d(&mut self) -> MhsResult<Rc<RefCell<PopupRenderResources>>> {
+        if let Some(ref existing) = self.d2d {
+            return Ok(Rc::clone(existing));
+        }
+        let created = PopupRenderResources::new(self.prefer_warp)?;
+        self.d2d = Some(Rc::clone(&created));
+        Ok(created)
+    }
+
     fn create_popup_window(
-        &self,
+        &mut self,
         kind: StandalonePopupKind,
         chrome_cfg: ChromeWindowConfig,
         dialog: ActiveDialog,
         cfg: &AppConfig,
         allow_system_dialogs: bool,
     ) -> MhsResult<StandalonePopupWindow> {
+        let d2d = self.ensure_d2d()?;
         let root = effective_downloads_root(cfg, &self.downloads_root);
         StandalonePopupWindow::create(
             kind,
@@ -1051,7 +1062,7 @@ impl StandalonePopupManager {
                 downloads_root: root,
                 base_dir: self.base_dir.clone(),
                 palette: self.palette.clone(),
-                d2d: Rc::clone(&self.d2d),
+                d2d,
                 allow_system_dialogs,
             },
         )

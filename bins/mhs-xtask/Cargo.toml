@@ -1,0 +1,17 @@
+[package]
+name = "mhs-xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mhs-xtask"
+path = "src/main.rs"
+
+[dependencies]
+sha2.workspace = true
+windows-sys.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile.workspace = true
